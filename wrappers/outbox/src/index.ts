@@ -122,9 +122,9 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     }
   }
 
-  private schedule({ url, actor }: GraffitiObjectBase, due: number) {
+  private schedule({ url, actor }: GraffitiObjectBase, due: number | null) {
     this.unloadWarning.add(url);
-    if (this.timers.has(url)) return;
+    if (due === null || this.timers.has(url)) return;
     this.timers.set(
       url,
       setTimeout(
@@ -134,7 +134,10 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
             // Check at execution time: this job may have waited behind other
             // uploads while the actor logged out or signed in again.
             const session = this.sessions.get(actor);
-            if (session) await this.flush(url, session);
+            if (session)
+              await this.store.lock(url, () =>
+                this.publish(url, session, true),
+              );
           }).catch((error) => {
             console.error("Graffiti background publication failed", error);
           });
@@ -161,7 +164,11 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
 
   // Called with the URL lock held. Persist 'started' before any network work:
   // after a failed upload or a refresh, cancellation must still finish that work.
-  private async publish(url: string, session: GraffitiSession) {
+  private async publish(
+    url: string,
+    session: GraffitiSession,
+    background = false,
+  ) {
     const pending = await this.store.get(url);
     if (pending && pending.post.object.actor !== session.actor)
       throw new GraffitiErrorForbidden();
@@ -169,8 +176,18 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     this.timers.delete(url);
     if (!pending) {
       this.unloadWarning.remove(url);
-      return this.options.graffiti.flush(url, session);
+      if (!background) await this.options.graffiti.flush(url, session);
+      return;
     }
+    // Another tab may have stopped retries or moved the deadline while this
+    // job was waiting. Check the cached decision with the URL lock held.
+    if (background && (pending.due === null || pending.due > Date.now())) {
+      this.schedule(pending.post.object, pending.due);
+      return;
+    }
+    // An explicit attempt takes over retrying. Save that before publication
+    // so neither a failure nor a refresh silently restarts background work.
+    if (!background) pending.due = null;
     try {
       pending.started = true;
       await this.store.update(pending);
@@ -179,11 +196,12 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
       await this.store.remove(url);
       this.unloadWarning.remove(url);
     } catch (error) {
-      // Save the retry deadline too, so refreshing does not restart a burst
-      // of failed uploads. An explicit flush still tries immediately.
-      pending.due = Date.now() + 5000;
-      await this.store.update(pending).catch(console.error);
-      this.schedule(pending.post.object, pending.due);
+      if (pending.due !== null) {
+        // Keep the background retry deadline across refreshes too.
+        pending.due = Date.now() + 5000;
+        await this.store.update(pending).catch(console.error);
+        this.schedule(pending.post.object, pending.due);
+      }
       throw error;
     }
   }

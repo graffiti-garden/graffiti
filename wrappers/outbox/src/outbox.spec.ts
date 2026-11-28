@@ -175,6 +175,7 @@ describe("Outbox", () => {
     );
     await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(0));
     const due = (await new OutboxStore(cacheName).get(object.url))!.due;
+    if (due === null) throw new Error("Expected a scheduled upload");
     await vi.advanceTimersByTimeAsync(due - Date.now() - 1);
     expect(postPrepared).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -228,18 +229,23 @@ describe("Outbox", () => {
     expect(postPrepared).toHaveBeenCalledTimes(1);
   });
 
-  test("a failed write retries automatically at its saved deadline after reopening", async () => {
-    const { graffiti, local, create, postPrepared } = setup();
+  test("a background failure retries automatically at its saved deadline after reopening", async () => {
+    const { graffiti, local, create, postPrepared, cacheName } = setup();
     const object = await graffiti.post({ value: {}, channels: [] }, session);
-    postPrepared.mockImplementationOnce(async (...args) => {
-      await local.postPrepared(...args);
-      throw new Error("response lost");
-    });
-    await expect(graffiti.flush(object.url, session)).rejects.toThrow(
-      "response lost",
+    const failure = new Error("Offline");
+    const report = vi.spyOn(console, "error").mockImplementation(() => {});
+    postPrepared.mockRejectedValueOnce(failure);
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() =>
+      expect(report).toHaveBeenCalledWith(
+        "Graffiti background publication failed",
+        failure,
+      ),
     );
+    const due = (await new OutboxStore(cacheName).get(object.url))!.due;
+    if (due === null) throw new Error("Expected a scheduled retry");
     vi.clearAllTimers(); // Close the original page before the retry.
-    await vi.advanceTimersByTimeAsync(2000);
+    vi.setSystemTime(due - 3000); // Reopen with three seconds left to wait.
     const restored = create();
     await restored.get(object, {}, session);
     await vi.advanceTimersByTimeAsync(2999);
@@ -249,6 +255,66 @@ describe("Outbox", () => {
     await restored.flush(object.url, session);
     expect(await local.get(object, {}, session)).toEqual(object);
     expect(postPrepared.mock.calls[1]).toEqual(postPrepared.mock.calls[0]);
+  });
+
+  test.each(["publication", "confirmation"] as const)(
+    "an explicit %s failure stays stopped across timers and refreshes until another flush",
+    async (stage) => {
+      const { graffiti, local, create, postPrepared, cacheName } = setup();
+      const object = await graffiti.post({ value: {}, channels: [] }, session);
+      await create().get(object, {}, session); // Another tab has scheduled it too.
+      const failure = new Error("Offline");
+      const attempt =
+        stage === "publication" ? postPrepared : vi.spyOn(local, "flush");
+      attempt.mockRejectedValueOnce(failure);
+      await expect(graffiti.flush(object.url, session)).rejects.toBe(failure);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(postPrepared).toHaveBeenCalledTimes(1);
+
+      vi.clearAllTimers(); // Close the previous pages, retaining Cache Storage.
+      const restored = create();
+      expect(await restored.get(object, {}, session)).toEqual(object);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(postPrepared).toHaveBeenCalledTimes(1);
+
+      await restored.flush(object.url, session);
+      expect(postPrepared).toHaveBeenCalledTimes(2);
+      expect(postPrepared.mock.calls[1]).toEqual(postPrepared.mock.calls[0]);
+      expect(await local.get(object, {}, session)).toEqual(object);
+      expect(await new OutboxStore(cacheName).all()).toEqual([]);
+    },
+  );
+
+  test("a background job already waiting for the URL lock respects a failed explicit flush", async () => {
+    const { graffiti, create, postPrepared, cacheName } = setup();
+    const object = await graffiti.post({ value: {}, channels: [] }, session);
+    await create().get(object, {}, session);
+    const release = Promise.withResolvers<void>();
+    const failure = new Error("Offline");
+    postPrepared.mockImplementationOnce(async () => {
+      await release.promise;
+      throw failure;
+    });
+    const rejected = expect(graffiti.flush(object.url, session)).rejects.toBe(
+      failure,
+    );
+    try {
+      await vi.waitFor(() => expect(postPrepared).toHaveBeenCalled());
+      await vi.advanceTimersByTimeAsync(1000);
+      // Ensure the other tab's timer has become a job waiting on this flush.
+      await vi.waitFor(async () => {
+        const { pending } = await navigator.locks.query();
+        expect(pending?.map((lock) => lock.name)).toContain(
+          `${cacheName}:post:${object.url}`,
+        );
+      });
+    } finally {
+      release.resolve();
+    }
+    await rejected;
+    await new OutboxStore(cacheName).lock(object.url, async () => {});
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(postPrepared).toHaveBeenCalledTimes(1);
   });
 
   test("background uploads are bounded, while flush can confirm an unrelated URL immediately", async () => {

@@ -7,7 +7,8 @@ import type { PreparedPost } from "./index.js";
 
 type Pending<Prepared> = {
   post: Prepared;
-  due: number;
+  // null leaves retrying to the caller, including after a refresh.
+  due: number | null;
   started: boolean;
   sequence: number;
 };
