@@ -10,6 +10,7 @@ export function mockCacheStorage() {
       match: vi.fn(async (key: string) => entries.get(key)?.clone()),
       put: vi.fn(async (key: string, response: Response) => { entries.set(key, response.clone()); }),
       delete: vi.fn(async (key: string) => entries.delete(key)),
+      keys: vi.fn(async () => [...entries.keys()].map(key => new Request(key))),
     };
   }
   const stores = new Map<string, ReturnType<typeof create>>();

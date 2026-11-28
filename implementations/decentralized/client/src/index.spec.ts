@@ -42,6 +42,7 @@ import { publicationPinTests, publicationPinIntegrationTests } from "./3-protoco
 import { verificationStateTests } from "./3-protocol/4-discovery/verification-state-tests";
 import { objectEncodingTests } from "./3-protocol/3-object-encoding-tests";
 import { GraffitiDecentralized } from "./3-protocol/5-graffiti";
+import { outboxTests } from "./3-protocol/5-outbox-tests";
 import { discoveryAsyncTests } from "./3-protocol/5-discovery-async-tests";
 import {
   DecentralizedTestEnvironment,
@@ -146,6 +147,7 @@ describe("GraffitiDecentralized Tests", () => {
   objectEncodingTests();
   readCacheTests(() => useGraffiti(), () => sessions);
   publicationPinIntegrationTests(environment, () => useGraffiti(), () => sessions);
+  outboxTests(environment, () => useGraffiti(), () => sessions);
 
   test.each([3, 4])("verifies records independently of invalid server label %i", async (label) => {
     const writer = useGraffiti();

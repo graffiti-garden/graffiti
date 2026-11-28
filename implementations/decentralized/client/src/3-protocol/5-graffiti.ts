@@ -142,6 +142,16 @@ const MESSAGE_LABEL_VALID = 1;
 const MESSAGE_LABEL_TRASH = 2;
 const MESSAGE_LABEL_INVALID = 4;
 
+/** Opaque, serializable publication data. Keep it unchanged between retries. */
+export interface GraffitiDecentralizedPreparedPost<Schema extends JSONSchema = {}> {
+  object: GraffitiObject<Schema>;
+  tags: Uint8Array[];
+  objectBytes: Uint8Array;
+  allowedTickets?: Uint8Array[];
+  storageBucketKey: string;
+  kind?: RecordKind;
+}
+
 export interface GraffitiDecentralizedOptions {
   identityCreatorEndpoint?: string;
   defaultInboxEndpoints?: string[];
@@ -251,6 +261,8 @@ export class GraffitiDecentralized implements Graffiti {
     // log out the used session
     for (const method of [
       "post",
+      "preparePost",
+      "postPrepared",
       "get",
       "delete",
       "postMedia",
@@ -541,12 +553,50 @@ export class GraffitiDecentralized implements Graffiti {
   post = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
     this.postRecord<Schema>(RECORD_KIND_OBJECT, ...args);
 
+  /** Compute the final URL and upload data without contacting storage or inboxes. */
+  preparePost = <Schema extends JSONSchema>(
+    ...args: Parameters<typeof Graffiti.prototype.post<Schema>>
+  ) => this.prepareRecord<Schema>(RECORD_KIND_OBJECT, ...args);
+
+  /** Retry the exact publication, retaining uploaded bytes after a partial failure. */
+  postPrepared = async (
+    prepared: GraffitiDecentralizedPreparedPost,
+    session: GraffitiSession,
+  ) => {
+    this.sessions.resolveSession(session);
+    if (
+      prepared.object.actor !== session.actor ||
+      decodeObjectUrl(prepared.object.url).actor !== session.actor
+    ) {
+      throw new GraffitiErrorForbidden("Cannot publish another actor's object");
+    }
+    // A retry must not revive a storage key this client has already seen deleted.
+    const known = await this.verification.read(prepared.object.url);
+    if (
+      known.some(entry =>
+        entry.storageKey === prepared.storageBucketKey && entry.status === "deleted",
+      )
+    ) return;
+    await this.publishPrepared(prepared, session, false);
+  };
+
   protected async postRecord<Schema extends JSONSchema>(
     kind: RecordKind | undefined,
     ...args: Parameters<typeof Graffiti.prototype.post<Schema>>
   ) {
+    const prepared = await this.prepareRecord<Schema>(kind, ...args);
+    // Ordinary posts (including media descriptors) keep their confirmed-write
+    // and rollback behavior. The outbox calls postPrepared instead.
+    await this.publishPrepared(prepared, args[1], true);
+    return prepared.object;
+  }
+
+  protected async prepareRecord<Schema extends JSONSchema>(
+    kind: RecordKind | undefined,
+    ...args: Parameters<typeof Graffiti.prototype.post<Schema>>
+  ): Promise<GraffitiDecentralizedPreparedPost<Schema>> {
     const [partialObject, session] = args;
-    const resolvedSession = this.sessions.resolveSession(session);
+    this.sessions.resolveSession(session);
 
     // Encode the object
     const { object, tags, objectBytes, allowedTickets } =
@@ -564,6 +614,24 @@ export class GraffitiDecentralized implements Graffiti {
       storageBucketKeyBytes,
     );
 
+    return {
+      object,
+      tags,
+      objectBytes,
+      storageBucketKey,
+      ...(allowedTickets ? { allowedTickets } : {}),
+      ...(kind === undefined ? {} : { kind }),
+    };
+  }
+
+  private async publishPrepared(
+    prepared: GraffitiDecentralizedPreparedPost,
+    session: GraffitiSession,
+    rollbackOnFailure: boolean,
+  ) {
+    const resolvedSession = this.sessions.resolveSession(session);
+    const { object, tags, objectBytes, allowedTickets, storageBucketKey, kind } =
+      prepared;
     // Store the object at the random key
     await this.storageBuckets.put(
       resolvedSession.storageBucket.serviceEndpoint,
@@ -584,14 +652,17 @@ export class GraffitiDecentralized implements Graffiti {
         kind,
       );
     } catch (error) {
-      await this.storageBuckets.delete(
-        resolvedSession.storageBucket.serviceEndpoint,
-        storageBucketKey,
-        resolvedSession.storageBucket.token,
-      ).catch((rollbackError) => console.error("Could not roll back stored object:", rollbackError));
+      if (rollbackOnFailure) {
+        await this.storageBuckets.delete(
+          resolvedSession.storageBucket.serviceEndpoint,
+          storageBucketKey,
+          resolvedSession.storageBucket.token,
+        ).catch((rollbackError) =>
+          console.error("Could not roll back stored object:", rollbackError),
+        );
+      }
       throw error;
     }
-    return object;
   }
 
   get = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) =>
@@ -1102,6 +1173,8 @@ export class GraffitiDecentralized implements Graffiti {
       [MESSAGE_DATA_STORAGE_BUCKET_KEY]: storageBucketKey,
     };
 
+    // Collect results in destination order, not completion order, so retries
+    // produce identical owner metadata even when inbox responses arrive late.
     const announcements: MessageMetadataAnnouncements = [];
     const toPin: { endpoint: string; token: string; id: string }[] = [];
     const allowed = object.allowed;
@@ -1164,15 +1237,17 @@ export class GraffitiDecentralized implements Graffiti {
             },
           );
 
-          announcements.push({
+          return {
             [MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]: messageId,
             [MESSAGE_DATA_ANNOUNCEMENT_ACTOR_KEY]: recipient,
-          });
+          };
         }),
       );
 
       for (const [index, result] of results.entries()) {
-        if (result.status === "rejected") {
+        if (result.status === "fulfilled") {
+          announcements.push(result.value);
+        } else {
           const recipient = allowed[index];
           console.error("Error sending to recipient:", recipient);
           console.error(result.reason);
@@ -1214,11 +1289,11 @@ export class GraffitiDecentralized implements Graffiti {
             [MESSAGE_OBJECT_KEY]: masked,
             [MESSAGE_METADATA_KEY]: dagCborEncode(metadata),
           });
-          announcements.push({
+          toPin.push({ endpoint: inbox.serviceEndpoint, token: inbox.token, id: messageId });
+          return {
             [MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]: messageId,
             [MESSAGE_DATA_ANNOUNCEMENT_ENDPOINT_KEY]: inbox.serviceEndpoint,
-          });
-          toPin.push({ endpoint: inbox.serviceEndpoint, token: inbox.token, id: messageId });
+          };
         }),
       );
 
@@ -1229,7 +1304,9 @@ export class GraffitiDecentralized implements Graffiti {
         throw failed.reason;
       }
       for (const [index, result] of results.entries()) {
-        if (result.status === "rejected") {
+        if (result.status === "fulfilled") {
+          announcements.push(result.value);
+        } else {
           const inbox = sharedInboxes[index];
           console.error("Error sending to inbox:", inbox);
           console.error(result.reason);

@@ -1,3 +1,4 @@
+import equal from "fast-deep-equal";
 import type {
   Graffiti,
   GraffitiObjectBase,
@@ -230,44 +231,79 @@ export class GraffitiLocalObjects {
   post = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
     this.postRecord<Schema>("object", ...args);
 
+  /** Prepare an object's final identity without writing it to the database. */
+  async preparePost<Schema extends JSONSchema>(
+    ...[partial, session]: Parameters<typeof Graffiti.prototype.post<Schema>>
+  ) {
+    const { value, channels, allowed } = structuredClone(partial);
+    return {
+      object: {
+        value,
+        channels,
+        ...(allowed ? { allowed } : {}),
+        actor: session.actor,
+        url: encodeObjectUrl(session.actor, randomBase64()),
+      } as GraffitiObject<Schema>,
+    };
+  }
+
+  /** Publish a prepared object; a retry neither changes its URL nor revives it. */
+  async postPrepared(
+    post: { object: GraffitiObjectBase },
+    session: GraffitiSession,
+  ) {
+    await this.storePrepared("object", post.object, session);
+  }
+
   async postRecord<Schema extends JSONSchema>(
     kind: "object" | "media",
     ...args: Parameters<typeof Graffiti.prototype.post<Schema>>
   ): Promise<GraffitiObject<Schema>> {
-    const [objectPartial, session] = args;
+    const { object } = await this.preparePost<Schema>(...args);
+    await this.storePrepared(kind, object, args[1]);
+    return object;
+  }
 
-    const actor = session.actor;
-    const id = randomBase64();
-    const url = encodeObjectUrl(actor, id);
-
-    const { value, channels, allowed } = objectPartial;
-    const object: GraffitiObjectData = {
-      kind,
-      value,
-      channels,
-      allowed,
-      lastModified: await this.getOperationClock(),
-      tombstone: false,
-    };
-
-    await (
-      await this.db
-    ).put({
-      _id: url,
-      ...object,
-    });
-
-    return {
-      channels: objectPartial.channels,
-      value: objectPartial.value,
-      ...(objectPartial.allowed
-        ? {
-            allowed: objectPartial.allowed,
-          }
-        : {}),
-      actor,
-      url,
-    } as GraffitiObject<Schema>;
+  private async storePrepared(
+    kind: "object" | "media",
+    object: GraffitiObjectBase,
+    session: GraffitiSession,
+  ) {
+    if (
+      object.actor !== session.actor ||
+      decodeObjectUrl(object.url).actor !== session.actor
+    ) {
+      throw new GraffitiErrorForbidden("Cannot publish another actor's object");
+    }
+    const { value, channels, allowed } = object;
+    const db = await this.db;
+    try {
+      await db.put({
+        _id: object.url,
+        kind,
+        value,
+        channels,
+        allowed,
+        lastModified: await this.getOperationClock(),
+        tombstone: false,
+      });
+    } catch (error) {
+      if (!(error && typeof error === "object" && "status" in error && error.status === 409)) {
+        throw error;
+      }
+      const existing = await db.get(object.url);
+      // A response can be lost after a successful write. Accept the same write,
+      // including if it has since been deleted, without overwriting anything.
+      if (
+        existing.kind !== kind ||
+        !equal(
+          { value: existing.value, channels: existing.channels, allowed: existing.allowed },
+          { value, channels, allowed },
+        )
+      ) {
+        throw new Error("A different object already exists at this URL");
+      }
+    }
   }
 
   protected async *discoverMeta<Schema extends JSONSchema>(
@@ -323,6 +359,9 @@ export class GraffitiLocalObjects {
       for (const row of result.rows) {
         const doc = row.doc;
         if (!doc || (doc.kind !== undefined && doc.kind !== "object")) continue;
+        // A publication arriving after the query's cutoff belongs to the next
+        // continuation, even if the view already includes it.
+        if (doc.lastModified >= startTime) continue;
 
         const url = doc._id;
 
