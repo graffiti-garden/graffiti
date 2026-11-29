@@ -148,7 +148,7 @@ describe("GraffitiDecentralized Tests", () => {
   readCacheTests(() => useGraffiti(), () => sessions);
   publicationPinIntegrationTests(environment, () => useGraffiti(), () => sessions);
 
-  test.each([3, 4])("verifies records independently of invalid server label %i", async (label) => {
+  test("encodes the record kind in announcement metadata", async () => {
     const writer = useGraffiti();
     const session = sessions[0];
     const object = await writer.post({ value: { text: "rollout check" }, channels: [], allowed: [] }, session);
@@ -163,10 +163,6 @@ describe("GraffitiDecentralized Tests", () => {
     const metadata = dagCborDecode(messages[0].m.m);
     expect(metadata).toHaveProperty("r", 0);
     expect(metadata).not.toHaveProperty("kind");
-    const messageId = messages[0].id;
-    // Labels can come from an older client or another device. Only this
-    // client's verification determines whether the record is valid.
-    await inboxes.label(personalInbox.serviceEndpoint, messageId, label, personalInbox.token);
     const read = useGraffiti().get(object.url, {}, { session });
     await expect(read).resolves.toEqual(object);
     await writer.delete(object.url, session);

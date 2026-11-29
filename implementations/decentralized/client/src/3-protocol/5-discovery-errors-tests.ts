@@ -8,7 +8,7 @@ import {
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiDecentralized } from "./5-graffiti";
 import { RECORD_KIND_KEY, RECORD_KIND_MEDIA, type RecordKind } from "./3-object-encoding";
-import type { LabeledMessage } from "../1-services/4-inboxes";
+import type { InboxMessage } from "../1-services/4-inboxes";
 import { GraffitiErrorUnauthorized } from "../1-services/utilities";
 
 const inboxEndpoint = "https://example.test/inbox";
@@ -27,8 +27,8 @@ class ValidationGraffiti extends CursorGraffiti {
   }
   async announcement(id: string, kind?: RecordKind) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { text: id }, channels: [channel] }, actor, kind);
-    const message: LabeledMessage<{}> = {
-      id, l: 0,
+    const message: InboxMessage<{}> = {
+      id,
       m: { o: encoded.object, t: encoded.tags, m: dagCborEncode({
         k: id, ...(kind === undefined ? {} : { [RECORD_KIND_KEY]: kind }),
       }) },
@@ -37,7 +37,7 @@ class ValidationGraffiti extends CursorGraffiti {
   }
 }
 
-function inboxPage(messages: LabeledMessage<{}>[]) {
+function inboxPage(messages: InboxMessage<{}>[]) {
   return new Response(new Uint8Array(dagCborEncode({
     results: messages, cursor: "after-messages", hasMore: false,
   })));
@@ -47,7 +47,7 @@ function checkpoint(cursor: string) {
   return JSON.parse(JSON.parse(cursor).cursors[inboxEndpoint]);
 }
 
-function serveMessages(graffiti: ValidationGraffiti, messages: LabeledMessage<{}>[]) {
+function serveMessages(graffiti: ValidationGraffiti, messages: InboxMessage<{}>[]) {
   vi.spyOn(graffiti.services.dids, "resolve").mockResolvedValue({
     id: actor,
     service: [{ id: "#graffitiStorageBucket", type: "GraffitiStorageBucket", serviceEndpoint: bucketEndpoint }],
@@ -175,7 +175,7 @@ export function discoveryErrorTests() {
         expect(read).toHaveBeenCalledTimes(attempts + 1);
       }
 
-      // Repeated failures never become a permanent invalid/deleted label.
+      // Repeated failures never become a permanent invalid/deleted state.
       read.mockResolvedValue(bytes);
       now += 60000;
       const recovered = await collectDiscovery(graffiti.continueDiscover<{}>(cursor));
@@ -229,20 +229,9 @@ export function discoveryErrorTests() {
 
       // Either half being lost must expire the cursor, rather than silently
       // dropping a retry or applying verification to unknown content.
-      caches(missing === "payload" ? "graffiti-inbox-messages-v1" : "graffiti-verification-state-v2").entries.clear();
+      caches(missing === "payload" ? "graffiti-inbox-messages-v2" : "graffiti-verification-state-v2").entries.clear();
       await expect(finishDiscovery(new ValidationGraffiti().continueDiscover<{}>(cursor)))
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
-    });
-
-    test.each([1, 2, 3, 4])("verifies announcements independently of inbox label %s", async label => {
-      const graffiti = new ValidationGraffiti();
-      const { message, bytes } = await graffiti.announcement("labeled");
-      message.l = label;
-      serveMessages(graffiti, [message]);
-      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
-      expect((await collectDiscovery(graffiti.discover<{}>([channel], {}))).entries)
-        .toEqual([{ object: message.m.o }]);
-      expect(read).toHaveBeenCalledTimes(1);
     });
 
     test("stores one payload and does not reuse verification for a replacement after eviction", async () => {
@@ -258,7 +247,7 @@ export function discoveryErrorTests() {
         scope: null, inbox: inboxEndpoint, id: message.id,
         digest: expect.any(String), storageKey: message.id, status: "verified",
       }]);
-      const cache = caches("graffiti-inbox-messages-v1");
+      const cache = caches("graffiti-inbox-messages-v2");
       expect(cache.entries.size).toBe(1);
       // Only the payload is lost. The surviving verification must remain
       // bound to its original body, even if a server later reuses the ID.
@@ -366,12 +355,10 @@ export function discoveryErrorTests() {
       const resolve = vi.mocked(graffiti.services.dids.resolve);
       if (failure === "DID lookup") resolve.mockRejectedValueOnce(new GraffitiErrorNotFound("Resolver offline"));
       else resolve.mockResolvedValueOnce({ id: actor });
-      const label = vi.spyOn(graffiti.inboxService, "label");
       vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
 
       const initial = await collectDiscovery(graffiti.discover<{}>([channel], {}));
       expect(initial.entries).toEqual([{ error: expect.any(Error), origin: inboxEndpoint }]);
-      expect(label).not.toHaveBeenCalled();
       now += 1000;
       expect((await collectDiscovery(graffiti.continueDiscover<{}>(initial.cursor))).entries)
         .toEqual([{ object: message.m.o }]);
@@ -449,7 +436,6 @@ export function discoveryErrorTests() {
       const { message, bytes } = await graffiti.announcement("object");
       serveMessages(graffiti, [message]);
       const forget = mockSession(graffiti);
-      vi.spyOn(graffiti.inboxService, "label").mockResolvedValue();
       const queryFetch = globalThis.fetch;
       let reads = 0;
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

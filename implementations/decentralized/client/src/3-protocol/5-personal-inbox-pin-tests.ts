@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectStream } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiDecentralized } from "./5-graffiti";
-import { PINNED_BY_ME_KEY, type LabeledMessage } from "../1-services/4-inboxes";
+import { PINNED_BY_ME_KEY, type InboxMessage } from "../1-services/4-inboxes";
 import { mockCacheStorage } from "./4-discovery/cache-tests";
 
 const actor = "did:web:recipient.test";
@@ -21,7 +21,7 @@ class PersonalPinGraffiti extends GraffitiDecentralized {
   override querySingleEndpoint = super.querySingleEndpoint;
   async announcement(id: string, pinned = false) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { id }, channels: [channel] }, author);
-    const message: LabeledMessage<{}> = { id, l: 0, [PINNED_BY_ME_KEY]: pinned,
+    const message: InboxMessage<{}> = { id, [PINNED_BY_ME_KEY]: pinned,
       m: { o: encoded.object, t: encoded.tags, m: dagCborEncode({ k: id }) } };
     return { message, bytes: encoded.objectBytes };
   }
@@ -42,7 +42,7 @@ function setup(graffiti: PersonalPinGraffiti, announcements: Awaited<ReturnType<
     if (!stored) throw new GraffitiErrorNotFound("Missing object");
     return stored.bytes;
   });
-  vi.spyOn(graffiti.services.inboxes, "label").mockResolvedValue();
+
   const pin = vi.spyOn(graffiti.services.inboxes, "pin").mockResolvedValue();
   const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
     const body = dagCborDecode(new Uint8Array(await new Response(init?.body).arrayBuffer()));
@@ -266,7 +266,7 @@ export function personalInboxPinTests() {
         await graffiti.services.verification.deleted(item.message.m.o.url, item.message.id);
         expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries).toEqual([]);
       } else {
-        if (change === "evicted") cache("graffiti-inbox-messages-v1").entries.clear();
+        if (change === "evicted") cache("graffiti-inbox-messages-v2").entries.clear();
         await expect(collect(graffiti.continueDiscover<{}>(initial.cursor,
           change === "reader changed" ? { actor: "did:web:other.test" } : { actor })))
           .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);

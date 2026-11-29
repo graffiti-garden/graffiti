@@ -1,6 +1,6 @@
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
-import { LABELED_MESSAGE_ID_KEY, PINNED_BY_ME_KEY, type LabeledMessageBase } from "../../1-services/4-inboxes";
+import { INBOX_MESSAGE_ID_KEY, PINNED_BY_ME_KEY, type InboxMessageBase } from "../../1-services/4-inboxes";
 import { cacheBatch, createCache } from "./cache";
 
 // One record per inbox query. Messages live in the separate message cache;
@@ -27,10 +27,9 @@ export type CacheQueryValue = {
 // Callers use announcement identities; message key encoding and tables stay private.
 export type MessageStore = {
   shared: boolean;
-  getMessage(inboxUrl: string, messageId: string): Promise<LabeledMessageBase | null | undefined>;
-  getMessages(inboxUrl: string, messageIds: string[]): Promise<(LabeledMessageBase | null | undefined)[]>;
-  setMessage(inboxUrl: string, messageId: string, message: LabeledMessageBase | null): Promise<void>;
-  setMessages(inboxUrl: string, messages: LabeledMessageBase[]): Promise<void>;
+  getMessage(inboxUrl: string, messageId: string): Promise<InboxMessageBase | undefined>;
+  getMessages(inboxUrl: string, messageIds: string[]): Promise<(InboxMessageBase | undefined)[]>;
+  setMessages(inboxUrl: string, messages: InboxMessageBase[]): Promise<void>;
   deleteMessage(inboxUrl: string, messageId: string): Promise<void>;
   getQuery(key: string): Promise<CacheQueryValue | undefined>;
   setQuery(key: string, query: CacheQueryValue): Promise<void>;
@@ -47,7 +46,7 @@ export async function replayQuery(
   messageIdsCacheKey: string,
   query: CacheQueryValue,
   numSeen = 0,
-): Promise<LabeledMessageBase[]> {
+): Promise<InboxMessageBase[]> {
   const messages = await store.getMessages(
     inboxUrl,
     query.messageIds.slice(numSeen),
@@ -59,7 +58,7 @@ export async function replayQuery(
     } catch {}
     throw new GraffitiErrorCursorExpired("Cache out of sync - restart discovery");
   }
-  return messages as LabeledMessageBase[];
+  return messages as InboxMessageBase[];
 }
 
 export async function storeQueryPage(
@@ -68,7 +67,7 @@ export async function storeQueryPage(
   messageIdsCacheKey: string,
   previous: CacheQueryValue | undefined,
   page: {
-    messages: LabeledMessageBase[];
+    messages: InboxMessageBase[];
     cursor: string;
     hasMore: boolean;
     waitTil?: number;
@@ -82,7 +81,7 @@ export async function storeQueryPage(
     version: previous?.version ?? crypto.randomUUID(),
     messageIds: [
       ...(previous?.messageIds ?? []),
-      ...page.messages.map((message) => message[LABELED_MESSAGE_ID_KEY]),
+      ...page.messages.map((message) => message[INBOX_MESSAGE_ID_KEY]),
     ],
     generation: crypto.randomUUID(),
     hasMore: page.hasMore,
@@ -93,10 +92,9 @@ export async function storeQueryPage(
   return query;
 }
 
-// Labels may change; the body of an announcement must not. Keep a retained
-// payload available even if another query supplies a conflicting copy.
-function checkPayload(previous: LabeledMessageBase | null | undefined, next: LabeledMessageBase | null): void {
-  if (!previous || !next) return;
+// Announcement bodies are immutable, even across queries.
+function checkPayload(previous: InboxMessageBase | undefined, next: InboxMessageBase): void {
+  if (!previous) return;
   const original = dagCborEncode(previous.m);
   const received = dagCborEncode(next.m);
   if (previous.id !== next.id || original.length !== received.length || !original.every((byte, i) => byte === received[i])) {
@@ -105,16 +103,15 @@ function checkPayload(previous: LabeledMessageBase | null | undefined, next: Lab
 }
 
 export async function createMessageStore(): Promise<MessageStore> {
-  const messages = await createCache<LabeledMessageBase | null>("graffiti-inbox-messages-v1");
-  const queries = await createCache<CacheQueryValue>("graffiti-inbox-queries-v1");
+  const messages = await createCache<InboxMessageBase>("graffiti-inbox-messages-v2");
+  const queries = await createCache<CacheQueryValue>("graffiti-inbox-queries-v2");
 
-  function write(entries: { key: string; value: LabeledMessageBase | null }[]) {
+  function write(entries: { key: string; value: InboxMessageBase }[]) {
     return messages.lock(async () => {
       const previous = await cacheBatch(entries, entry => messages.get(entry.key));
       // Check the whole page before replacing any retained payloads.
       entries.forEach((entry, i) => checkPayload(previous[i], entry.value));
       await cacheBatch(entries, ({ key, value }) => {
-        if (!value) return messages.set(key, value);
         // Bodies are shared across accounts; pin status is only a hint for the
         // current reader. Retries without it can safely repeat an idempotent pin.
         const { [PINNED_BY_ME_KEY]: _pinnedByMe, ...message } = value;
@@ -128,7 +125,6 @@ export async function createMessageStore(): Promise<MessageStore> {
     getMessages: (inboxUrl, messageIds) => messages.lock(() =>
       cacheBatch(messageIds, id => messages.get(getMessageCacheKey(inboxUrl, id))), "shared"),
     getMessage: (inboxUrl, messageId) => messages.get(getMessageCacheKey(inboxUrl, messageId)),
-    setMessage: (inboxUrl, messageId, message) => write([{ key: getMessageCacheKey(inboxUrl, messageId), value: message }]),
     setMessages: async (inboxUrl, entries) => {
       if (entries.length) await write(entries.map(value => ({ key: getMessageCacheKey(inboxUrl, value.id), value })));
     },
