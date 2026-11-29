@@ -81,10 +81,18 @@ For inbox label removal, deploy the updated client first: it accepts both old
 and new envelopes. Then deploy the server and apply migration 0010 to remove
 the unused label table. Older clients must upgrade before the server rollout.
 
-For shared inbox retention, apply migration 0011 before deploying the worker.
-Unpinned shared entries expire 30 days after arrival; personal entries and legacy
-rows without arrival times remain exempt. Deploy the verified-deletion client
-first so losing an index entry cannot be interpreted as an object deletion.
+For shared inbox retention, deploy the deletion-hint/unpin client first and pin
+verified live legacy entries. Apply migration 0011, deploy the worker, then run
+this once from the server directory (after older workers have drained):
+
+```sh
+npx wrangler d1 execute graffiti-db --remote --command \
+  "UPDATE inbox_messages SET created_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE created_at IS NULL"
+```
+
+This gives legacy entries a full 30 days, including arrivals during rollout.
+Unpinned shared entries expire 30 days after arrival; pinned entries and personal
+inboxes remain. Existing timestamps are preserved if the command is rerun.
 
 ### Response compression
 

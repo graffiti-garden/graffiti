@@ -3,7 +3,7 @@
 export const INBOX_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 // Use the database's arrival clock. Legacy NULL timestamps remain exempt until
-// an audited migration assigns an arrival time and sponsors verified live data.
+// the one-time backfill after worker rollout gives them a full retention period.
 export const DATABASE_NOW_MS = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 export const EXPIRED_MESSAGE_SQL = `m.inbox_seq = 0 AND m.created_at IS NOT NULL
   AND m.created_at <= ${DATABASE_NOW_MS} - ${INBOX_RETENTION_MS}

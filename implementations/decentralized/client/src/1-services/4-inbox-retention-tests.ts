@@ -26,7 +26,7 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       return MessageResultSchema.parse(dagCborDecode(await response.arrayBuffer()));
     };
 
-    test("expires only unpinned shared entries; preserves personal and unaudited legacy entries", async () => {
+    test("expires only unpinned shared entries; preserves personal entries and legacy entries awaiting backfill", async () => {
       const shared = message();
       const pinned = message();
       const personal = message();
@@ -81,7 +81,7 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.id)).toEqual([replacement]);
     });
 
-    test("allocates after an older worker inserts during deployment", async () => {
+    test("preserves older-worker arrivals during rollout and starts their retention after backfill", async () => {
       const db = await environment.database();
       const sending = message();
       const legacyId = crypto.randomUUID();
@@ -93,9 +93,26 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
           dagCborEncode(sending.t), JSON.stringify(sending.o), dagCborEncode(sending.m))
         .first<{ message_seq: number }>();
       const next = await inboxes.send(decentralizedSharedInbox, message());
-      const current = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?")
-        .bind(next).first<{ message_seq: number }>();
+      const current = await db.prepare("SELECT message_seq, created_at FROM inbox_messages WHERE message_id = ?")
+        .bind(next).first<{ message_seq: number; created_at: number }>();
       expect(current!.message_seq).toBeGreaterThan(legacy!.message_seq);
+
+      // Run the documented backfill after rollout: old-worker arrivals get a
+      // full retention period, while the new worker's arrival time is preserved.
+      await db.prepare("UPDATE inbox_messages SET created_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE created_at IS NULL").run();
+      const legacyArrival = await db.prepare("SELECT created_at FROM inbox_messages WHERE message_id = ?")
+        .bind(legacyId).first<number>("created_at");
+      expect(legacyArrival).toBeGreaterThanOrEqual(current!.created_at);
+      expect(await db.prepare("SELECT created_at FROM inbox_messages WHERE message_id = ?")
+        .bind(next).first("created_at")).toBe(current!.created_at);
+      await environment.collectExpiredMessages();
+      expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE message_id = ?").bind(legacyId).first()).not.toBeNull();
+
+      // The legacy entry now participates in normal expiry instead of remaining
+      // exempt forever. Its object bytes are outside the inbox collector's scope.
+      await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(legacyId).run();
+      await environment.collectExpiredMessages();
+      expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE message_id = ?").bind(legacyId).first()).toBeNull();
     });
 
     test("garbage collection cannot reuse the highest cursor position", async () => {
