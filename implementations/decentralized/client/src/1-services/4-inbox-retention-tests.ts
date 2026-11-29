@@ -81,6 +81,23 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.id)).toEqual([replacement]);
     });
 
+    test("allocates after an older worker inserts during deployment", async () => {
+      const db = await environment.database();
+      const sending = message();
+      const legacyId = crypto.randomUUID();
+      // The migration has initialized the counter, but an old worker can
+      // still allocate an ordinary SQLite row ID before the new worker starts.
+      const legacy = await db.prepare(`INSERT INTO inbox_messages
+        (message_id, hash, inbox_seq, tags, object, metadata) VALUES (?, ?, 0, ?, ?, ?)
+        RETURNING message_seq`).bind(legacyId, crypto.getRandomValues(new Uint8Array(32)),
+          dagCborEncode(sending.t), JSON.stringify(sending.o), dagCborEncode(sending.m))
+        .first<{ message_seq: number }>();
+      const next = await inboxes.send(decentralizedSharedInbox, message());
+      const current = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?")
+        .bind(next).first<{ message_seq: number }>();
+      expect(current!.message_seq).toBeGreaterThan(legacy!.message_seq);
+    });
+
     test("garbage collection cannot reuse the highest cursor position", async () => {
       const sending = message();
       const id = await inboxes.send(decentralizedSharedInbox, sending);
