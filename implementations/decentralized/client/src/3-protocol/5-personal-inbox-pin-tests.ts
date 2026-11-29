@@ -255,6 +255,33 @@ export function personalInboxPinTests() {
       expect(pin.mock.calls.map(([, ids]) => ids.length)).toEqual([100, 32, 32, 32, 32, 32, 32, 9, 9]);
     });
 
+    test.each([false, true])("isolates missing pin targets and stops on a transport failure: %s", async offline => {
+      const graffiti = new PersonalPinGraffiti();
+      const items = await Promise.all(["gone", "kept", "retry", "later"].map(id => graffiti.announcement(id)));
+      const { pin, read } = setup(graffiti, items);
+      pin.mockImplementation(async (_endpoint, ids) => {
+        if (ids.includes("gone")) throw new GraffitiErrorNotFound("Index entry expired");
+        if (offline && ids.includes("retry")) throw new TypeError("Offline");
+      });
+      const result = await collect(graffiti.discover<{}>([channel], {}, { actor }));
+      // Expiration affects only indexing: all four validated objects remain readable.
+      expect(result.entries.filter(item => !item.error)).toHaveLength(4);
+      expect(pin.mock.calls.map(([, ids]) => ids)).toEqual([
+        ["gone", "kept", "retry", "later"], ["gone", "kept"], ["gone"], ["kept"], ["retry", "later"],
+      ]);
+      expect(result.entries.filter(item => item.error)).toHaveLength(offline ? 1 : 0);
+      expect(checkpoint(result.cursor).pending.map((item: { id: string }) => item.id))
+        .toEqual(offline ? ["retry", "later"] : []);
+      pin.mockResolvedValue();
+      pin.mockClear();
+      read.mockClear();
+      now += 1000;
+      const retry = await collect(graffiti.continueDiscover<{}>(result.cursor, { actor }));
+      expect(retry.entries).toEqual([]);
+      expect(pin.mock.calls.map(([, ids]) => ids)).toEqual(offline ? [["retry", "later"]] : []);
+      expect(read).not.toHaveBeenCalled();
+    });
+
     test.each(["deleted", "evicted", "reader changed"])("does not retry a pin after its evidence is %s", async change => {
       const graffiti = new PersonalPinGraffiti();
       const item = await graffiti.announcement("pending");
