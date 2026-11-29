@@ -34,7 +34,7 @@ import {
   MESSAGE_OBJECT_KEY,
   MESSAGE_TAGS_KEY,
   PINNED_BY_ME_KEY,
-  type LabeledMessage,
+  type InboxMessage,
   type Message,
 } from "../1-services/4-inboxes";
 import { InboxHistory, type MessageStream, type InboxReadOptions } from "./4-discovery/inbox-history";
@@ -1308,7 +1308,7 @@ export class GraffitiDecentralized implements Graffiti {
     // is insufficient: shared inboxes can use the same credentials.
     const personalToken = pin && recipient ? inboxToken : undefined;
     let pending = new Map<string, infer_<typeof PendingMessageSchema>>();
-    let retryMessages: LabeledMessage<Schema>[] = [];
+    let retryMessages: InboxMessage<Schema>[] = [];
     let deferred = false;
     if ("cursor" in queryArguments) {
       let checkpoint: infer_<typeof SingleEndpointCursorSchema>;
@@ -1427,7 +1427,7 @@ export class GraffitiDecentralized implements Graffiti {
         while (doneValue === null && inFlight.length < CONCURRENCY) {
           // Graffiti supplies due cached reads before the ordinary continuation.
           const retryMessage = retryMessages.shift();
-          const itResult: IteratorResult<LabeledMessage<Schema>, string> = retryMessage
+          const itResult: IteratorResult<InboxMessage<Schema>, string> = retryMessage
             ? { done: false, value: retryMessage }
             : await iterator.next();
           if (itResult.done) {
@@ -1528,7 +1528,7 @@ export class GraffitiDecentralized implements Graffiti {
 
   protected async processOneMessage<Schema extends JSONSchema>(
     inboxEndpoint: string,
-    message: LabeledMessage<Schema>,
+    message: InboxMessage<Schema>,
     recipient?: string | null,
   ): Promise<SingleEndpointQueryItem<Schema> | void> {
     const messageId = message.id;
