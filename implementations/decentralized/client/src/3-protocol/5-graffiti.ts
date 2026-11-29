@@ -1387,7 +1387,7 @@ export class GraffitiDecentralized implements Graffiti {
     let pinFailed = false;
     const flushPins = async (): Promise<SingleEndpointQueryError | undefined> => {
       if (!personalToken || !toPin.size) return;
-      const batch = [...toPin];
+      const batch = new Map(toPin);
       toPin.clear(); // A failed batch must not be attempted again in finally.
       if (pinFailed) {
         // Avoid another timeout in this discovery. Deferral is not a failed
@@ -1399,9 +1399,28 @@ export class GraffitiDecentralized implements Graffiti {
         }
         return;
       }
+      const pinBatch = async (ids: string[]): Promise<void> => {
+        try {
+          await this.inboxes.pin(inboxEndpoint, ids, personalToken);
+        } catch (error) {
+          if (!(error instanceof GraffitiErrorNotFound)) throw error;
+          // A vanished index entry must not poison its healthy batch peers.
+          // Split only on 404; any transport failure still stops this poll.
+          if (ids.length > 1) {
+            const middle = Math.floor(ids.length / 2);
+            await pinBatch(ids.slice(0, middle));
+            await pinBatch(ids.slice(middle));
+            return;
+          }
+          // The entry is gone, not necessarily the object. Retire only its pin.
+        }
+        for (const id of ids) {
+          pending.delete(id);
+          batch.delete(id);
+        }
+      };
       try {
-        await this.inboxes.pin(inboxEndpoint, batch.map(([id]) => id), personalToken);
-        for (const [id] of batch) pending.delete(id);
+        await pinBatch([...batch.keys()]);
       } catch (cause) {
         pinFailed = true;
         for (const [id, url] of batch) postpone(id, url, true);
