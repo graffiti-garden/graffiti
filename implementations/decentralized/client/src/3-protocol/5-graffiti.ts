@@ -1120,6 +1120,9 @@ export class GraffitiDecentralized implements Graffiti {
       // Send the object to each allowed recipient's personal inbox
       const results = await Promise.allSettled(
         allowed.map(async (recipient, recipientIndex) => {
+          // The author receives the complete announcement with all tickets below.
+          if (recipient === session.actor) return;
+
           // Mask the object to not include any channels
           // and only include the recipient actor on the allowed list
           const copy = JSON.parse(JSON.stringify(object)) as GraffitiObjectBase;
