@@ -9,7 +9,6 @@ export type MessageState = {
   status: "pending" | "verified" | "invalid" | "deleted";
   // Retain proof of validation when the storage key is later deleted.
   verified?: true;
-  firstMissing?: number;
 };
 
 // Only Graffiti assigns verification/deletion state. Payloads live in the
@@ -47,7 +46,6 @@ export class VerificationState {
       const next = previous ?? { ...entry, status };
       next.status = status;
       if (entry.status === "verified") next.verified = true;
-      if (entry.firstMissing !== undefined) next.firstMissing ??= entry.firstMissing;
       if (!previous) messages.push(next);
       return status;
     });
