@@ -81,6 +81,11 @@ For inbox label removal, deploy the updated client first: it accepts both old
 and new envelopes. Then deploy the server and apply migration 0010 to remove
 the unused label table. Older clients must upgrade before the server rollout.
 
+For shared inbox retention, apply migration 0011 before deploying the worker.
+Unpinned shared entries expire 30 days after arrival; personal entries and legacy
+rows without arrival times remain exempt. Deploy the verified-deletion client
+first so losing an index entry cannot be interpreted as an object deletion.
+
 ### Response compression
 
 In Cloudflare, create a
