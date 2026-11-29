@@ -39,7 +39,7 @@ export function deletionHintTests() {
       expect(await graffiti.get(original.message.m.o.url, {})).toEqual(original.message.m.o);
     });
 
-    test("holds a hint until a failed replacement-key read recovers", async () => {
+    test("a failed replacement read does not block a confirmed deletion and can recover later", async () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
       const graffiti = new ValidationGraffiti();
       const original = await graffiti.announcement("original");
@@ -48,10 +48,16 @@ export function deletionHintTests() {
       const first = await collectDiscovery(graffiti.discover([channel], {}));
       const rotated = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
       vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message), rotated]));
-      read.mockRejectedValue(new TypeError("Offline"));
+      read.mockImplementation(async (_endpoint, key) => {
+        if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
+        throw new TypeError("Offline");
+      });
       const failed = await collectDiscovery(graffiti.continueDiscover(first.cursor));
-      expect(failed.entries.every(entry => entry.error)).toBe(true);
-      expect(JSON.parse(failed.cursor).hints).toHaveLength(1);
+      // The old key is gone. An unverified replacement cannot overrule that
+      // observation; its ordinary read retry can deliver the object later.
+      expect(failed.entries).toContainEqual({ tombstone: true, object: original.message.m.o });
+      expect(failed.entries.some(entry => entry.error)).toBe(true);
+      expect(JSON.parse(failed.cursor).hints).toEqual([]);
       clock.mockReturnValue(Date.now() + 1000);
       read.mockImplementation(async (_endpoint, key) => {
         if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
@@ -145,19 +151,20 @@ export function deletionHintTests() {
         .toEqual([{ object: original.message.m.o }]);
     });
 
-    test("an unverified 404 remains retryable without manufacturing a tombstone", async () => {
+    test("an unverified 404 is final without manufacturing a tombstone", async () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
       const graffiti = new ValidationGraffiti();
       const original = await graffiti.announcement("original");
       serveMessages(graffiti, [original.message]);
-      vi.spyOn(graffiti.services.buckets, "get")
-        .mockRejectedValueOnce(new GraffitiErrorNotFound("Not at cached endpoint"))
-        .mockResolvedValue(original.bytes);
+      const read = vi.spyOn(graffiti.services.buckets, "get")
+        .mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
       const first = await collectDiscovery(graffiti.discover([channel], {}));
       expect(first.entries).toEqual([]);
-      expect(JSON.parse(JSON.parse(first.cursor).cursors[inboxEndpoint]).pending).toHaveLength(1);
-      clock.mockReturnValue(Date.now() + 1000);
-      expect((await collectDiscovery(graffiti.continueDiscover(first.cursor))).entries).toEqual([{ object: original.message.m.o }]);
+      expect(JSON.parse(JSON.parse(first.cursor).cursors[inboxEndpoint]).pending).toEqual([]);
+      clock.mockReturnValue(Date.now() + 60 * 60 * 1000);
+      expect((await collectDiscovery(graffiti.continueDiscover(first.cursor))).entries).toEqual([]);
+      expect((await collectDiscovery(graffiti.discover([channel], {}))).entries).toEqual([]);
+      expect(read).toHaveBeenCalledTimes(1);
     });
 
     test("keeps a new key verified by another discovery while a deletion check waits", async () => {
@@ -186,19 +193,6 @@ export function deletionHintTests() {
       // The old 404 is authoritative for its key, but cannot remove the live URL.
       finishOldRead();
       expect((await checking).entries).toEqual([]);
-    });
-
-    test("stops replaying an unknown missing announcement after normal DID cache expiry", async () => {
-      const graffiti = new ValidationGraffiti();
-      const original = await graffiti.announcement("original");
-      serveMessages(graffiti, [original.message]);
-      vi.spyOn(graffiti.services.buckets, "get").mockRejectedValue(new GraffitiErrorNotFound("Gone"));
-      const clock = vi.spyOn(Date, "now").mockReturnValue(0);
-      const first = await collectDiscovery(graffiti.discover([channel], {}));
-      clock.mockReturnValue(60 * 60 * 1000);
-      const next = await collectDiscovery(graffiti.continueDiscover(first.cursor));
-      expect(next.entries).toEqual([]);
-      expect(JSON.parse(next.cursor).cursors[inboxEndpoint]).toEqual(expect.any(String));
     });
 
     test("waits for another inbox's new key before acting on a deletion hint", async () => {
