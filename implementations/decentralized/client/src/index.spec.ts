@@ -147,7 +147,7 @@ describe("GraffitiDecentralized Tests", () => {
   objectEncodingTests();
   readCacheTests(() => useGraffiti(), () => sessions);
   publicationPinIntegrationTests(environment, () => useGraffiti(), () => sessions);
-  outboxTests(environment, () => useGraffiti(), () => sessions);
+  outboxTests(() => useGraffiti(), () => sessions);
 
   test.each([3, 4])("verifies records independently of invalid server label %i", async (label) => {
     const writer = useGraffiti();

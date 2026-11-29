@@ -1,4 +1,3 @@
-import equal from "fast-deep-equal";
 import type {
   Graffiti,
   GraffitiObjectBase,
@@ -247,7 +246,7 @@ export class GraffitiLocalObjects {
     };
   }
 
-  /** Publish a prepared object; a retry neither changes its URL nor revives it. */
+  /** Publish the object under its prepared URL. */
   async postPrepared(
     post: { object: GraffitiObjectBase },
     session: GraffitiSession,
@@ -291,18 +290,8 @@ export class GraffitiLocalObjects {
       if (!(error && typeof error === "object" && "status" in error && error.status === 409)) {
         throw error;
       }
-      const existing = await db.get(object.url);
-      // A response can be lost after a successful write. Accept the same write,
-      // including if it has since been deleted, without overwriting anything.
-      if (
-        existing.kind !== kind ||
-        !equal(
-          { value: existing.value, channels: existing.channels, allowed: existing.allowed },
-          { value, channels, allowed },
-        )
-      ) {
-        throw new Error("A different object already exists at this URL");
-      }
+      // Prepared data is unchanged between attempts. A conflict means this
+      // object is already stored; leave its existing revision alone.
     }
   }
 

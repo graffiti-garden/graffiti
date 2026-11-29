@@ -55,33 +55,6 @@ export function publicationPinTests() {
       expect(remove).not.toHaveBeenCalled();
     });
 
-    test("retrying preserves owner metadata when shared inboxes finish in a different order", async () => {
-      const { graffiti, send } = setup();
-      const session = { actor };
-      const resolved = graffiti.services.sessions.resolveSession(session);
-      const secondShared = "https://example.test/second-shared";
-      vi.mocked(graffiti.services.sessions.resolveSession).mockReturnValue({
-        ...resolved,
-        sharedInboxes: [
-          ...resolved.sharedInboxes,
-          { ...resolved.sharedInboxes[0], serviceEndpoint: secondShared },
-        ],
-      });
-      const firstShared = Promise.withResolvers<void>();
-      send.mockImplementation(async endpoint => {
-        if (endpoint === shared) await firstShared.promise;
-        if (endpoint === secondShared) firstShared.resolve();
-        return endpoint;
-      });
-      const prepared = await graffiti.preparePost({ value: {}, channels: [] }, session);
-      await graffiti.postPrepared(prepared, session);
-      send.mockImplementation(async endpoint => endpoint);
-      await graffiti.postPrepared(prepared, session);
-      const ownerMessages = send.mock.calls.filter(([endpoint]) => endpoint === personal);
-      expect(ownerMessages).toHaveLength(2);
-      expect(ownerMessages[1]).toEqual(ownerMessages[0]);
-    });
-
     test.each(["object", "media"])("settles all pins before rolling back failed %s publication", async kind => {
       const { graffiti, pin, unpin, put, remove } = setup();
       const failure = new Error("Pin response lost");

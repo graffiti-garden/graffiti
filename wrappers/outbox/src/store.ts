@@ -7,9 +7,7 @@ import type { PreparedPost } from "./index.js";
 
 type Pending<Prepared> = {
   post: Prepared;
-  // null leaves retrying to the caller, including after a refresh.
-  due: number | null;
-  started: boolean;
+  due: number;
   sequence: number;
 };
 type Change = {
@@ -76,7 +74,6 @@ export class OutboxStore<Prepared extends PreparedPost> {
         post,
         sequence,
         due: Date.now() + gracePeriod,
-        started: false,
       };
       await this.posts.set(post.object.url, record);
       return record;
