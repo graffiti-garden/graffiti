@@ -95,7 +95,7 @@ export function deletionHintTests() {
       expect(next.entries).toContainEqual({ tombstone: true, object: original.message.m.o });
       expect(next.entries.some(entry => entry.error)).toBe(true);
       expect(JSON.parse(next.cursor).hints).toEqual([]);
-    });
+    }, 10_000); // Includes the inbox history's existing five-second failure throttle.
 
     test("retries a failed deletion check and emits the verified original, not the hint payload", async () => {
       const graffiti = new ValidationGraffiti();
