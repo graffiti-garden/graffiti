@@ -69,8 +69,10 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         // validating a different announcement of the same key before deletion.
         read = vi.spyOn(StorageBuckets.prototype, "get").mockImplementation(async function (this: StorageBuckets, ...args) {
           const bytes = await original.apply(this, args);
-          fetched = true;
-          await blocked;
+          if (!fetched) {
+            fetched = true;
+            await blocked;
+          }
           return bytes;
         });
         const pending = reader.get<{}>(posted, {});
