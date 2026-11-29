@@ -78,6 +78,25 @@ export function deletionHintTests() {
       expect((await collectDiscovery(graffiti.discover([channel], {}))).entries).toEqual([{ object: original.message.m.o }]);
     });
 
+    test("an unrelated inbox failure does not block a confirmed deletion", async () => {
+      const otherInbox = "https://example.test/other-inbox";
+      const graffiti = new ValidationGraffiti([inboxEndpoint, otherInbox]);
+      const original = await graffiti.announcement("original");
+      serveMessages(graffiti, [original.message]);
+      vi.mocked(fetch).mockImplementation(async () => inboxPage([original.message]));
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
+      const first = await collectDiscovery(graffiti.discover([channel], {}));
+      vi.mocked(fetch).mockImplementation(async url => {
+        if (String(url) === `${otherInbox}/query`) throw new TypeError("Offline");
+        return inboxPage([hint(original.message)]);
+      });
+      read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
+      const next = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+      expect(next.entries).toContainEqual({ tombstone: true, object: original.message.m.o });
+      expect(next.entries.some(entry => entry.error)).toBe(true);
+      expect(JSON.parse(next.cursor).hints).toEqual([]);
+    });
+
     test("retries a failed deletion check and emits the verified original, not the hint payload", async () => {
       const graffiti = new ValidationGraffiti();
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());

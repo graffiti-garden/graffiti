@@ -172,7 +172,7 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         expect(requests.length).toBeGreaterThan(0);
       } finally { globalThis.fetch = original; }
     });
-    test("does not retain an unverified 404 as a deletion", async () => {
+    test("keeps a storage-observed deletion in the cache", async () => {
       const writer = useGraffiti();
       const reader = useGraffiti();
       const session = useSessions()[0];
@@ -183,9 +183,9 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
       try {
         expect((await collect(reader.discover<{}>(channels, {}, { session }))).objects).toEqual([]);
         storage.mockRestore();
-        // A cold reader never validated these announcements. A missing key
-        // (for example during endpoint rotation) must not poison future reads.
-        expect((await collect(reader.discover<{}>(channels, {}, { session, refresh: false }))).objects).toEqual([posted]);
+        // Deletion evidence is local; no remote label is needed even if
+        // old storage bytes become available again.
+        expect((await collect(reader.discover<{}>(channels, {}, { session, refresh: false }))).objects).toEqual([]);
       } finally {
         storage.mockRestore();
         await writer.delete(posted, session);
