@@ -173,7 +173,7 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         expect(requests.length).toBeGreaterThan(0);
       } finally { globalThis.fetch = original; }
     });
-    test("keeps a storage-observed deletion when remote labeling fails", async () => {
+    test("keeps a storage-observed deletion without writing inbox labels", async () => {
       const writer = useGraffiti();
       const reader = useGraffiti();
       const session = useSessions()[0];
@@ -186,10 +186,10 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
       const errors = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
         expect((await collect(reader.discover<{}>(channels, {}, { session }))).objects).toEqual([]);
-        expect(labeling).toHaveBeenCalled();
+        expect(labeling).not.toHaveBeenCalled();
         storage.mockRestore();
-        // A known deletion must remain deleted locally even if the server
-        // label was never updated and old storage bytes become available again.
+        // Deletion evidence is local; no remote label is needed even if
+        // old storage bytes become available again.
         expect((await collect(reader.discover<{}>(channels, {}, { session, refresh: false }))).objects).toEqual([]);
       } finally {
         storage.mockRestore();

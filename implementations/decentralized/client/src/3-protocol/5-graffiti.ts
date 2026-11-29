@@ -137,12 +137,6 @@ type MessageMetadataAnnouncements = infer_<
   typeof MessageMetadataAnnouncementsSchema
 >;
 
-// Advisory labels remain on the wire until pinning replaces them. They are
-// never evidence of verification or deletion in the local protocol cache.
-const MESSAGE_LABEL_VALID = 1;
-const MESSAGE_LABEL_TRASH = 2;
-const MESSAGE_LABEL_INVALID = 4;
-
 export interface GraffitiDecentralizedOptions {
   identityCreatorEndpoint?: string;
   defaultInboxEndpoints?: string[];
@@ -1428,7 +1422,6 @@ export class GraffitiDecentralized implements Graffiti {
           const processPromise = this.processOneMessage<Schema>(
             inboxEndpoint,
             itResult.value,
-            inboxToken,
             recipient,
           ).then(
             (result) => ({
@@ -1509,20 +1502,6 @@ export class GraffitiDecentralized implements Graffiti {
     }
   }
 
-  // Labeling is advisory and should not hold up discovery, but its failure
-  // must be handled even if the caller has already stopped reading the stream.
-  protected labelInboxMessage(
-    inboxEndpoint: string,
-    messageId: string,
-    label: number,
-    inboxToken?: string | null,
-  ): void {
-    if (!inboxToken) return;
-    void this.inboxes.label(inboxEndpoint, messageId, label, inboxToken).catch(
-      (error) => console.error("Could not label inbox message:", error),
-    );
-  }
-
   protected async digestMessage(message: Message<{}>): Promise<string> {
     return this.stringEncoder.encode(STRING_ENCODER_METHOD_BASE64URL,
       await this.contentAddresses.register(CONTENT_ADDRESS_METHOD_SHA256, dagCborEncode(message)));
@@ -1531,7 +1510,6 @@ export class GraffitiDecentralized implements Graffiti {
   protected async processOneMessage<Schema extends JSONSchema>(
     inboxEndpoint: string,
     message: LabeledMessage<Schema>,
-    inboxToken?: string | null,
     recipient?: string | null,
   ): Promise<SingleEndpointQueryItem<Schema> | void> {
     const messageId = message.id;
@@ -1541,7 +1519,6 @@ export class GraffitiDecentralized implements Graffiti {
     try {
       metadata = MessageMetadataSchema.parse(dagCborDecode(metadataBytes));
     } catch (error) {
-      this.labelInboxMessage(inboxEndpoint, messageId, MESSAGE_LABEL_INVALID, inboxToken);
       return { error: new Error("Invalid inbox message metadata", { cause: error }), retryable: false };
     }
 
@@ -1612,13 +1589,7 @@ export class GraffitiDecentralized implements Graffiti {
         return retry(new Error("Could not read object from storage bucket", { cause: error }));
       }
       await remember("deleted");
-      this.labelInboxMessage(inboxEndpoint, messageId, MESSAGE_LABEL_TRASH, inboxToken);
       if (tombstonedMessageId) {
-        // The protocol already has earlier announcements it processed. There
-        // is no need to reach into the inbox cache or fetch /message again.
-        if (known.some(entry => entry.inbox === inboxEndpoint && entry.id === tombstonedMessageId && entry.storageKey === storageBucketKey)) {
-          this.labelInboxMessage(inboxEndpoint, tombstonedMessageId, MESSAGE_LABEL_TRASH, inboxToken);
-        }
         return { ...resultBase, tombstone: true };
       }
       return;
@@ -1641,14 +1612,12 @@ export class GraffitiDecentralized implements Graffiti {
     }
     if (validationError) {
       await remember("invalid");
-      this.labelInboxMessage(inboxEndpoint, messageId, MESSAGE_LABEL_INVALID, inboxToken);
       return { error: validationError, retryable: false };
     }
 
     // A deletion observed while this read was in flight wins atomically over
     // its late success, including reads from another Graffiti instance/tab.
     if (await remember("verified") !== "verified") return;
-    this.labelInboxMessage(inboxEndpoint, messageId, MESSAGE_LABEL_VALID, inboxToken);
     return resultBase;
   }
 }
