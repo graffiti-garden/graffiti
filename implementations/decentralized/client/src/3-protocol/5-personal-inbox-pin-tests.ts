@@ -264,7 +264,8 @@ export function personalInboxPinTests() {
       now += 1000;
       if (change === "deleted") {
         await graffiti.services.verification.deleted(item.message.m.o.url, item.message.id);
-        expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries).toEqual([]);
+        expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries)
+          .toEqual([{ tombstone: true, object: item.message.m.o }]);
       } else {
         if (change === "evicted") cache("graffiti-inbox-messages-v2").entries.clear();
         await expect(collect(graffiti.continueDiscover<{}>(initial.cursor,

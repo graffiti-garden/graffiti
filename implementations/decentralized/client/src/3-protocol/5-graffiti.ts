@@ -18,6 +18,9 @@ import {
   GraffitiErrorCursorExpired,
   GraffitiErrorInvalidSchema,
   type GraffitiObjectStream,
+  type GraffitiObjectStreamError,
+  type GraffitiObjectStreamEntry,
+  type GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
 import { randomBytes } from "@noble/hashes/utils.js";
 import {
@@ -25,7 +28,7 @@ import {
   decode as dagCborDecode,
 } from "@ipld/dag-cbor";
 
-import { DecentralizedIdentifiers } from "../1-services/2-dids";
+import { DecentralizedIdentifiers, DID_CACHE_TTL_MS } from "../1-services/2-dids";
 import { Authorization } from "../1-services/1-authorization";
 import { StorageBuckets } from "../1-services/3-storage-buckets";
 import {
@@ -901,8 +904,11 @@ export class GraffitiDecentralized implements Graffiti {
     },
     session?: GraffitiSession | null,
     refresh = true,
+    hints: PendingHint[] = [],
+    cursorScope?: string | null,
   ): GraffitiObjectStream<Schema> {
     const lastTombstoneState = new Map<string, boolean>();
+    const scan = newScan(session?.actor, hints);
 
     let allInboxes: { serviceEndpoint: string; token?: string }[];
     let personalInbox: string | undefined;
@@ -926,6 +932,10 @@ export class GraffitiDecentralized implements Graffiti {
           "Cursor does not match actor's inboxes",
         );
       }
+    }
+
+    if (cursorScope !== undefined && cursorScope !== scan.recipient) {
+      throw new GraffitiErrorCursorExpired("Discovery reader changed");
     }
 
     // Turn the channels into tags
@@ -954,10 +964,42 @@ export class GraffitiDecentralized implements Graffiti {
               },
           i.token,
           session?.actor,
-          { refresh, pin: i.serviceEndpoint === personalInbox },
+          { refresh, pin: i.serviceEndpoint === personalInbox, scan },
         );
       },
     );
+
+    const render = (item: SingleEndpointQueryResult<Schema>, origin: string): GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined => {
+      if (item.kind === RECORD_KIND_MEDIA) return;
+      const { object, tombstone, tags: receivedTags } = item;
+      // Inbox announcements can omit channel names, so recover the queried
+      // channels from their tags before applying the usual object mask.
+      const matchedChannels = channels.filter((_, index) =>
+        receivedTags.some(
+          (receivedTag) =>
+            tags[index].length === receivedTag.length &&
+            tags[index].every((byte, i) => byte === receivedTag[i]),
+        ),
+      );
+      if (matchedChannels.length === 0) {
+        return {
+          error: new Error("Inbox returned object without matching channels"),
+          origin,
+        };
+      }
+      const maskedObject = maskGraffitiObject(
+        { ...object, channels: matchedChannels },
+        matchedChannels,
+        session?.actor,
+      ) as typeof object;
+      // The same inbox item can arrive through multiple inboxes.
+      const deleted = tombstone === true;
+      if (lastTombstoneState.get(object.url) === deleted) return;
+      lastTombstoneState.set(object.url, deleted);
+      return deleted
+        ? { tombstone: true, object: maskedObject }
+        : { object: maskedObject };
+    };
 
     const indexedIteratorNexts = iterators.map<
       Promise<IndexedSingleEndpointQueryResult<Schema>>
@@ -973,6 +1015,7 @@ export class GraffitiDecentralized implements Graffiti {
             next.error instanceof GraffitiErrorCursorExpired ||
             next.error instanceof GraffitiErrorInvalidSchema
           ) throw next.error;
+          scan.incomplete = true;
           // Remove it from the race
           indexedIteratorNexts[next.index] = new Promise(() => {});
           active--;
@@ -1000,36 +1043,15 @@ export class GraffitiDecentralized implements Graffiti {
             yield { error: item.error, origin: allInboxes[next.index].serviceEndpoint };
             continue;
           }
-          if (item.kind === RECORD_KIND_MEDIA) continue;
-          const { object, tombstone, tags: receivedTags } = item;
-          // Inbox announcements can omit channel names, so recover the queried
-          // channels from their tags before applying the usual object mask.
-          const matchedChannels = channels.filter((_, index) =>
-            receivedTags.some(
-              (receivedTag) =>
-                tags[index].length === receivedTag.length &&
-                tags[index].every((byte, i) => byte === receivedTag[i]),
-            ),
-          );
-          if (matchedChannels.length === 0) {
-            yield {
-              error: new Error("Inbox returned object without matching channels"),
-              origin: allInboxes[next.index].serviceEndpoint,
-            };
-            continue;
-          }
-          const maskedObject = maskGraffitiObject(
-            { ...object, channels: matchedChannels },
-            matchedChannels,
-            session?.actor,
-          ) as typeof object;
-          // The same inbox item can arrive through multiple inboxes.
-          const deleted = tombstone === true;
-          if (lastTombstoneState.get(object.url) === deleted) continue;
-          lastTombstoneState.set(object.url, deleted);
-          yield deleted
-            ? { tombstone: true, object: maskedObject }
-            : { object: maskedObject };
+          const visible = render(item, allInboxes[next.index].serviceEndpoint);
+          if (visible) yield visible;
+        }
+      }
+      for await (const { item, origin } of this.checkDeletionHints<Schema>(scan, schema)) {
+        if ("error" in item) yield { error: item.error, origin };
+        else {
+          const visible = render(item, origin);
+          if (visible) yield visible;
         }
       }
     } catch (e) {
@@ -1045,6 +1067,9 @@ export class GraffitiDecentralized implements Graffiti {
 
     return {
       cursor: JSON.stringify({
+        protocol: 4,
+        scope: scan.recipient,
+        hints: [...scan.pendingHints.values()],
         channels,
         cursors,
         schema,
@@ -1066,18 +1091,22 @@ export class GraffitiDecentralized implements Graffiti {
     let channels: string[];
     let cursors: { [endpoint: string]: string };
     let schema: JSONSchema;
+    let hints: PendingHint[];
+    let scope: string | null;
     try {
       const json = JSON.parse(cursor);
       const parsed = CursorSchema.parse(json);
       channels = parsed.channels;
       cursors = parsed.cursors;
       schema = parsed.schema;
+      hints = parsed.hints;
+      scope = parsed.scope;
     } catch (error) {
       return (async function* () {
         throw new GraffitiErrorCursorExpired("Invalid cursor");
       })();
     }
-    return this.discoverMeta<JSONSchema>(channels, schema, cursors, session, refresh);
+    return this.discoverMeta<JSONSchema>(channels, schema, cursors, session, refresh, hints, scope);
   };
 
   protected tryLogoutIfUnauthorized(
@@ -1301,9 +1330,9 @@ export class GraffitiDecentralized implements Graffiti {
         },
     inboxToken?: string | null,
     recipient?: string | null,
-    options?: InboxReadOptions & { pin?: boolean },
+    options?: InboxReadOptions & { pin?: boolean; scan?: DiscoveryScan },
   ): SingleEndpointQueryIterator<Schema> {
-    const { pin, ...readOptions } = options ?? {};
+    const { pin, scan = newScan(recipient), ...readOptions } = options ?? {};
     // The caller identifies its personal inbox from the session. A token alone
     // is insufficient: shared inboxes can use the same credentials.
     const personalToken = pin && recipient ? inboxToken : undefined;
@@ -1350,10 +1379,10 @@ export class GraffitiDecentralized implements Graffiti {
       }
     }
 
-    const postpone = (id: string, url: string, pin = false) => {
+    const postpone = (id: string, url: string, pin = false, silent = false) => {
       const previous = pending.get(id);
       const delay = Math.min(previous?.delay && !!previous.pin === pin ? previous.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
-      pending.set(id, { id, url, delay, retryAt: Date.now() + delay, ...(pin ? { pin: true } : {}) });
+      pending.set(id, { id, url, delay, retryAt: Date.now() + delay, ...(pin ? { pin: true } : {}), ...(silent ? { silent: true } : {}) });
     };
     const toPin = new Map<string, string>();
     let pinFailed = false;
@@ -1423,6 +1452,7 @@ export class GraffitiDecentralized implements Graffiti {
             inboxEndpoint,
             itResult.value,
             recipient,
+            scan,
           ).then(
             (result) => ({
               id: itResult.value.id, url: itResult.value.m.o.url,
@@ -1441,13 +1471,19 @@ export class GraffitiDecentralized implements Graffiti {
           if (doneValue !== null) {
             const pinError = await flushPins();
             if (pinError) yield pinError;
-            if (deferred && pending.size) {
+            for (const retry of pending.values()) if (!retry.pin) {
+              scan.pendingReads.push({ inbox: inboxEndpoint, id: retry.id, url: retry.url });
+            }
+            if (!options?.scan) {
+              for await (const { item } of this.checkDeletionHints<Schema>(scan, queryArguments.objectSchema)) yield item;
+            }
+            if (deferred && [...pending.values()].some(retry => !retry.silent)) {
               yield { error: new Error("Some object reads or pins are awaiting retry"), retryable: true };
             }
             // Each continuation keeps its own pending IDs. Another consumer's
             // successful retry must not consume this consumer's delivery.
             return JSON.stringify({
-              version: 3,
+              version: 4,
               scope: recipient ?? null,
               cursor: doneValue,
               pending: [...pending.values()],
@@ -1460,12 +1496,13 @@ export class GraffitiDecentralized implements Graffiti {
         const processed = await nextProcessedPromise;
         if ("error" in processed) throw processed.error;
         if (processed.result && "error" in processed.result && processed.result.retryable) {
-          postpone(processed.id, processed.url, processed.pinRetry);
+          postpone(processed.id, processed.url, processed.pinRetry, processed.result.silent);
         } else if (!processed.result || "error" in processed.result || processed.result.tombstone) {
           pending.delete(processed.id);
           toPin.delete(processed.id);
         }
         if (processed.result) {
+          if ("error" in processed.result && processed.result.silent) continue;
           // A cached/verified result may have waited behind another read in
           // this queue while a different stream learned that its key was gone.
           if (!("error" in processed.result) && !processed.result.tombstone) {
@@ -1474,6 +1511,7 @@ export class GraffitiDecentralized implements Graffiti {
               entry.storageKey === storageBucketKey && entry.status === "deleted")) {
               pending.delete(processed.id);
               toPin.delete(processed.id);
+              addHint(scan, object.url, inboxEndpoint);
               continue;
             }
             if (personalToken && !processed.pinnedByMe) toPin.set(processed.id, processed.url);
@@ -1511,20 +1549,28 @@ export class GraffitiDecentralized implements Graffiti {
     inboxEndpoint: string,
     message: InboxMessage<Schema>,
     recipient?: string | null,
+    scan: DiscoveryScan = newScan(recipient),
   ): Promise<SingleEndpointQueryItem<Schema> | void> {
     const messageId = message.id;
     const { o: object, m: metadataBytes, t: receivedTags } = message.m;
 
     let metadata: MessageMetadata;
     try {
-      metadata = MessageMetadataSchema.parse(dagCborDecode(metadataBytes));
+      const decoded = dagCborDecode(metadataBytes);
+      // Legacy message-ID tombstones and URL-only hints have the same meaning.
+      // Never use the hint's claimed key, contents, or original announcement ID.
+      if (decoded && typeof decoded === "object" &&
+        (("d" in decoded && decoded.d === true) || ("t" in decoded && typeof decoded.t === "string"))) {
+        addHint(scan, object.url, inboxEndpoint);
+        return;
+      }
+      metadata = MessageMetadataSchema.parse(decoded);
     } catch (error) {
       return { error: new Error("Invalid inbox message metadata", { cause: error }), retryable: false };
     }
 
     const {
       [MESSAGE_DATA_STORAGE_BUCKET_KEY]: storageBucketKey,
-      [MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY]: tombstonedMessageId,
     } = metadata;
     const allowedTickets = MESSAGE_DATA_ALLOWED_TICKETS_KEY in metadata
       ? metadata[MESSAGE_DATA_ALLOWED_TICKETS_KEY] : undefined;
@@ -1550,33 +1596,30 @@ export class GraffitiDecentralized implements Graffiti {
         return { error: new Error("Inbox changed an existing announcement"), retryable: false };
       }
       if (cached.status === "invalid") return;
-      if (cached.status === "deleted") return tombstonedMessageId ? { ...resultBase, tombstone: true } : undefined;
+      if (cached.status === "deleted") {
+        if (cached.verified) addHint(scan, object.url, inboxEndpoint);
+        return;
+      }
       if (cached.status === "verified") return resultBase;
     }
-    const remember = (status: MessageState["status"]) => this.verification.remember(object.url, {
+    const remember = (status: MessageState["status"], firstMissing?: number) => this.verification.remember(object.url, {
       scope, inbox: inboxEndpoint, id: messageId, digest, storageKey: storageBucketKey, status,
+      ...(firstMissing === undefined ? {} : { firstMissing }),
     });
-    const retry = async (error: Error): Promise<SingleEndpointQueryItem<Schema> | void> => {
+    const retry = async (error: Error, firstMissing?: number): Promise<SingleEndpointQueryItem<Schema> | void> => {
       // InboxHistory has persisted the payload. Save this reader's state
       // before advancing; each consumer still owns its pending deliveries.
-      const status = await remember("pending");
+      const status = await remember("pending", firstMissing);
       if (status === "verified") return resultBase;
-      if (status === "deleted") return tombstonedMessageId ? { ...resultBase, tombstone: true } : undefined;
+      if (status === "deleted") { addHint(scan, object.url, inboxEndpoint); return; }
       if (status === "invalid") return;
-      return { error, retryable: true };
+      return { error, retryable: true, ...(firstMissing === undefined ? {} : { silent: true }) };
     };
 
     // DID failures are read failures, never evidence that an object is gone.
     let storageBucketEndpoint: string;
     try {
-      const actorDocument = await this.dids.resolve(object.actor);
-      const service = actorDocument?.service?.find(service =>
-        service.id === DID_SERVICE_ID_GRAFFITI_STORAGE_BUCKET &&
-        service.type === DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET);
-      if (!service || typeof service.serviceEndpoint !== "string") {
-        throw new Error(`Actor ${object.actor} has no valid storage bucket service`);
-      }
-      storageBucketEndpoint = service.serviceEndpoint;
+      storageBucketEndpoint = await this.storageEndpoint(object.actor);
     } catch (error) {
       return retry(new Error("Could not resolve object storage bucket", { cause: error }));
     }
@@ -1588,10 +1631,13 @@ export class GraffitiDecentralized implements Graffiti {
       if (!(error instanceof GraffitiErrorNotFound)) {
         return retry(new Error("Could not read object from storage bucket", { cause: error }));
       }
-      await remember("deleted");
-      if (tombstonedMessageId) {
-        return { ...resultBase, tombstone: true };
+      // An unverified 404 proves neither the announcement nor a deletion.
+      // Give ordinary DID-cache expiry a chance to find a rotated endpoint.
+      const firstMissing = cached?.firstMissing ?? Date.now();
+      if (Date.now() - firstMissing < DID_CACHE_TTL_MS) {
+        return retry(new Error("Object is not available at its announced storage key"), firstMissing);
       }
+      await remember("invalid");
       return;
     }
 
@@ -1606,7 +1652,6 @@ export class GraffitiDecentralized implements Graffiti {
           ? { recipient: recipient ?? "null", allowedTicket: metadata[MESSAGE_DATA_ALLOWED_TICKET_KEY], allowedIndex: metadata[MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY] }
           : undefined;
       await this.objectEncoding.validate(object, receivedTags, objectBytes, privateObjectInfo, metadata[RECORD_KIND_KEY]);
-      if (tombstonedMessageId) validationError = new Error("Tombstone refers to an existing object");
     } catch (error) {
       validationError = new Error("Invalid inbox object", { cause: error });
     }
@@ -1617,9 +1662,94 @@ export class GraffitiDecentralized implements Graffiti {
 
     // A deletion observed while this read was in flight wins atomically over
     // its late success, including reads from another Graffiti instance/tab.
-    if (await remember("verified") !== "verified") return;
+    if (await remember("verified") !== "verified") {
+      addHint(scan, object.url, inboxEndpoint);
+      return;
+    }
     return resultBase;
   }
+
+  private async storageEndpoint(actor: string): Promise<string> {
+    const document = await this.dids.resolve(actor);
+    const service = document.service?.find(service =>
+      service.id === DID_SERVICE_ID_GRAFFITI_STORAGE_BUCKET && service.type === DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET);
+    if (typeof service?.serviceEndpoint !== "string") throw new Error(`Actor ${actor} has no valid storage bucket endpoint`);
+    return service.serviceEndpoint;
+  }
+
+  private async *checkDeletionHints<Schema extends JSONSchema>(
+    scan: DiscoveryScan, schema: Schema,
+  ): AsyncGenerator<{ item: SingleEndpointQueryItem<Schema>; origin: string }> {
+    const matches = await compileGraffitiObjectSchema<Schema>(schema);
+    const due = new Set([...scan.pendingHints.values()]
+      .filter(hint => hint.retryAt <= Date.now()).sort((a, b) => a.retryAt - b.retryAt)
+      .slice(0, MAX_RETRIES_PER_POLL).map(hint => hint.url));
+    for (const [url, origin] of scan.hints) {
+      const previous = scan.pendingHints.get(url);
+      if (previous && !due.has(url)) {
+        yield { origin, item: { error: new Error("Some deletion checks are awaiting retry"), retryable: true } };
+        continue;
+      }
+      try {
+        const known = (await this.verification.read(url)).filter(entry => entry.scope === scan.recipient);
+        let verified = known.filter(entry => entry.verified);
+        if (!verified.length) {
+          if (previous) throw new GraffitiErrorCursorExpired("Verified announcement is no longer cached");
+          scan.pendingHints.delete(url);
+          continue;
+        }
+        // Failed reads of an already-known key cannot block checking that key
+        // through its verified original. An unresolved replacement key must wait.
+        const unresolved = scan.pendingReads.some(read => {
+          if (read.url !== url) return false;
+          const key = known.find(entry => entry.inbox === read.inbox && entry.id === read.id)?.storageKey;
+          return !verified.some(entry => entry.storageKey === key);
+        });
+        if (scan.incomplete || unresolved) throw new Error("Deletion check needs a complete object scan");
+        const store = await this.openMessageStore();
+        const original = verified[0];
+        const message = await store.getMessage(original.inbox, original.id);
+        if (!message || await this.digestMessage(message.m) !== original.digest) {
+          throw new GraffitiErrorCursorExpired("Verified announcement is no longer cached");
+        }
+        let endpoint: Promise<string> | undefined;
+        const checks = await Promise.all([...new Set(verified.map(entry => entry.storageKey))].map(async key => {
+          if (verified.filter(entry => entry.storageKey === key).every(entry => entry.status === "deleted")) return true;
+          try {
+            endpoint ??= this.storageEndpoint(message.m.o.actor);
+            await this.storageBuckets.get(await endpoint, key, { maxBytes: MAX_OBJECT_SIZE_BYTES });
+            return false;
+          } catch (error) {
+            if (!(error instanceof GraffitiErrorNotFound)) throw error;
+            await this.verification.deleted(url, key);
+            return true;
+          }
+        }));
+        // Recheck after I/O: another discovery may have verified a rotated key.
+        verified = (await this.verification.read(url)).filter(entry => entry.scope === scan.recipient && entry.verified);
+        if (!checks.every(Boolean) || verified.some(entry => entry.status !== "deleted")) {
+          scan.pendingHints.delete(url);
+          continue;
+        }
+        const object = message.m.o;
+        if (matches(object)) {
+          const metadata = MessageMetadataSchema.parse(dagCborDecode(message.m.m));
+          yield { origin, item: {
+            object, messageId: original.id, storageBucketKey: original.storageKey, tags: message.m.t,
+            allowedTickets: "s" in metadata ? metadata.s : undefined,
+            announcements: "n" in metadata ? metadata.n : undefined,
+            kind: metadata[RECORD_KIND_KEY], tombstone: true,
+          } };
+        }
+        scan.pendingHints.delete(url);
+      } catch (cause) {
+        if (cause instanceof GraffitiErrorCursorExpired) throw cause;
+        scan.pendingHints.set(url, { url, origin, ...nextRetry(previous) });
+        yield { origin, item: { error: new Error("Could not check deletion hint", { cause }), retryable: true } };
+      }
+    }
+  }
+
 }
 
 const MEDIA_OBJECT_SCHEMA = {
@@ -1635,13 +1765,25 @@ const MEDIA_OBJECT_SCHEMA = {
   },
 } as const satisfies JSONSchema;
 
+const PendingHintSchema = strictObject({
+  url: string(),
+  origin: url(),
+  delay: int().check(nonnegative()),
+  retryAt: int().check(nonnegative()),
+});
+type PendingHint = infer_<typeof PendingHintSchema>;
 const CursorSchema = strictObject({
+  protocol: literal(4),
+  scope: nullable(string()),
+  hints: array(PendingHintSchema),
   cursors: record(url(), string()),
   channels: array(string()),
   schema: union([looseObject({}), boolean()]),
 });
 
 const PendingMessageSchema = strictObject({
+  // Unknown missing objects are retried as absence, not stream errors.
+  silent: optional(literal(true)),
   id: string(),
   url: string(),
   // Zero means the pin was deferred before its first attempt.
@@ -1651,7 +1793,7 @@ const PendingMessageSchema = strictObject({
   pin: optional(literal(true)),
 });
 const SingleEndpointCursorSchema = strictObject({
-  version: literal(3),
+  version: literal(4),
   scope: nullable(string()),
   cursor: string(),
   pending: array(PendingMessageSchema),
@@ -1669,6 +1811,8 @@ interface SingleEndpointQueryResult<Schema extends JSONSchema> {
 }
 interface SingleEndpointQueryError {
   error: Error;
+  // An unverified 404 is absence, but can recover after DID cache expiry.
+  silent?: true;
   // Temporary failures need another poll; proven invalid content does not.
   retryable: boolean;
   // Pin maintenance failures do not invalidate a successful get().
@@ -1710,4 +1854,24 @@ async function indexedSingleEndpointQueryNext<Schema extends JSONSchema>(
       error: e instanceof Error ? e : new Error(String(e)),
     };
   }
+}
+
+interface DiscoveryScan {
+  recipient: string | null;
+  hints: Map<string, string>;
+  pendingHints: Map<string, PendingHint>;
+  pendingReads: { inbox: string; id: string; url: string }[];
+  incomplete?: boolean;
+}
+function newScan(recipient?: string | null, pending: PendingHint[] = []): DiscoveryScan {
+  return { recipient: recipient ?? null,
+    hints: new Map(pending.map(hint => [hint.url, hint.origin])),
+    pendingHints: new Map(pending.map(hint => [hint.url, hint])), pendingReads: [] };
+}
+function addHint(scan: DiscoveryScan, url: string, origin: string) {
+  if (!scan.hints.has(url)) scan.hints.set(url, origin);
+}
+function nextRetry(previous?: { delay: number }) {
+  const delay = Math.min(previous ? previous.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
+  return { delay, retryAt: Date.now() + delay };
 }
