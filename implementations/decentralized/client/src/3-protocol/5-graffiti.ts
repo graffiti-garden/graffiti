@@ -81,6 +81,7 @@ import { GraffitiModal } from "@graffiti-garden/modal";
 import {
   type infer as infer_,
   custom,
+  unknown,
   string,
   boolean,
   looseObject,
@@ -107,21 +108,12 @@ const MessageMetadataBaseSchema = strictObject({
   [MESSAGE_DATA_STORAGE_BUCKET_KEY]: string(),
   [MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY]: optional(string()),
 });
-const MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY = "id";
-const MESSAGE_DATA_ANNOUNCEMENT_ENDPOINT_KEY = "e";
-const MESSAGE_DATA_ANNOUNCEMENT_ACTOR_KEY = "a";
-const MessageMetadataAnnouncementsSchema = array(
-  strictObject({
-    [MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]: string(),
-    [MESSAGE_DATA_ANNOUNCEMENT_ENDPOINT_KEY]: optional(url()),
-    [MESSAGE_DATA_ANNOUNCEMENT_ACTOR_KEY]: optional(url()),
-  }),
-);
 const MESSAGE_DATA_ALLOWED_TICKETS_KEY = "s";
 const MESSAGE_DATA_ANNOUNCEMENTS_KEY = "n";
 const MessageMetaDataSelfSchema = extend(MessageMetadataBaseSchema, {
   [MESSAGE_DATA_ALLOWED_TICKETS_KEY]: optional(array(Uint8ArraySchema)),
-  [MESSAGE_DATA_ANNOUNCEMENTS_KEY]: MessageMetadataAnnouncementsSchema,
+  // Older self-announcements included entry IDs. They are not signed evidence.
+  [MESSAGE_DATA_ANNOUNCEMENTS_KEY]: optional(unknown()),
 });
 const MESSAGE_DATA_ALLOWED_TICKET_KEY = "a";
 const MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY = "i";
@@ -136,9 +128,6 @@ const MessageMetadataSchema = union([
 ]);
 type MessageMetadataBase = infer_<typeof MessageMetadataBaseSchema>;
 type MessageMetadata = infer_<typeof MessageMetadataSchema>;
-type MessageMetadataAnnouncements = infer_<
-  typeof MessageMetadataAnnouncementsSchema
->;
 
 export interface GraffitiDecentralizedOptions {
   identityCreatorEndpoint?: string;
@@ -653,7 +642,7 @@ export class GraffitiDecentralized implements Graffiti {
         },
         service.token,
         session?.actor,
-        { refresh: true, pin: service.serviceEndpoint === personalInbox },
+        { refresh: true, pin: service.serviceEndpoint === personalInbox, session },
       );
 
       for await (const result of iterator) {
@@ -728,9 +717,20 @@ export class GraffitiDecentralized implements Graffiti {
       storageBucketKey,
       tags,
       allowedTickets,
-      announcements,
-      messageId,
     } = existing;
+
+    if (!Array.isArray(object.allowed)) {
+      // Entry IDs in old self-metadata were unsigned. Learn shared originals
+      // through validation while the bytes still exist, before removing any pins.
+      for (const inbox of resolvedSession.sharedInboxes) {
+        try {
+          for await (const item of this.querySingleEndpoint<{}>(inbox.serviceEndpoint,
+            { tags: [new TextEncoder().encode(objectUrl)], objectSchema: {} }, inbox.token, session.actor)) {
+            if ("error" in item) throw item.error;
+          }
+        } catch (error) { console.warn("Could not locate shared announcements for cleanup:", error); }
+      }
+    }
 
     // Delete the object from the actor's own storage bucket
     await this.storageBuckets.delete(
@@ -740,6 +740,8 @@ export class GraffitiDecentralized implements Graffiti {
     );
 
     await this.verification.deleted(object.url, storageBucketKey);
+    try { await this.unpinDeletedAnnouncements(object.url, session); }
+    catch (error) { console.warn("Could not unpin deleted announcements:", error); }
 
     // Announce the deletion to all inboxes
     await this.announceObject(
@@ -749,14 +751,7 @@ export class GraffitiDecentralized implements Graffiti {
       storageBucketKey,
       session,
       existing.kind,
-      [
-        ...(announcements ?? []),
-        // Make sure we delete from our own inbox too
-        {
-          [MESSAGE_DATA_ANNOUNCEMENT_ACTOR_KEY]: session.actor,
-          [MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]: messageId,
-        },
-      ],
+      true,
     );
 
     return object;
@@ -909,6 +904,7 @@ export class GraffitiDecentralized implements Graffiti {
   ): GraffitiObjectStream<Schema> {
     const lastTombstoneState = new Map<string, boolean>();
     const scan = newScan(session?.actor, hints);
+    scan.session = session ?? undefined;
 
     let allInboxes: { serviceEndpoint: string; token?: string }[];
     let personalInbox: string | undefined;
@@ -1124,7 +1120,7 @@ export class GraffitiDecentralized implements Graffiti {
     storageBucketKey: string,
     session: GraffitiSession,
     kind?: RecordKind,
-    priorAnnouncements?: MessageMetadataAnnouncements,
+    deleted = false,
   ): Promise<void> {
     const resolvedSession = this.sessions.resolveSession(session);
 
@@ -1135,7 +1131,6 @@ export class GraffitiDecentralized implements Graffiti {
       [MESSAGE_DATA_STORAGE_BUCKET_KEY]: storageBucketKey,
     };
 
-    const announcements: MessageMetadataAnnouncements = [];
     const toPin: { endpoint: string; token: string; id: string }[] = [];
     const allowed = object.allowed;
     if (Array.isArray(allowed)) {
@@ -1171,36 +1166,21 @@ export class GraffitiDecentralized implements Graffiti {
             );
           }
 
-          const tombstonedMessageId = priorAnnouncements
-            ? priorAnnouncements.find(
-                (a) => a[MESSAGE_DATA_ANNOUNCEMENT_ACTOR_KEY] === recipient,
-              )?.[MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]
-            : undefined;
-
           // Announce to the inbox
           const privateMetadata: MessageMetadata = {
             ...metadataBase,
-            ...(tombstonedMessageId
-              ? {
-                  [MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY]: tombstonedMessageId,
-                }
-              : {}),
             [MESSAGE_DATA_ALLOWED_TICKET_KEY]: allowedTickets[recipientIndex],
             [MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY]: recipientIndex,
           };
-          const messageId = await this.inboxes.send(
+          await this.inboxes.send(
             personalInbox.serviceEndpoint,
             {
               [MESSAGE_TAGS_KEY]: tags,
               [MESSAGE_OBJECT_KEY]: masked,
-              [MESSAGE_METADATA_KEY]: dagCborEncode(privateMetadata),
+              [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : privateMetadata),
             },
           );
 
-          announcements.push({
-            [MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]: messageId,
-            [MESSAGE_DATA_ANNOUNCEMENT_ACTOR_KEY]: recipient,
-          });
         }),
       );
 
@@ -1221,35 +1201,10 @@ export class GraffitiDecentralized implements Graffiti {
       const sharedInboxes = resolvedSession.sharedInboxes;
       const results = await Promise.allSettled(
         sharedInboxes.map(async (inbox) => {
-          const tombstonedMessageId = priorAnnouncements
-            ? priorAnnouncements.find(
-                (a) =>
-                  a[MESSAGE_DATA_ANNOUNCEMENT_ENDPOINT_KEY] ===
-                  inbox.serviceEndpoint,
-              )?.[MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]
-            : undefined;
-          const metadata: MessageMetadata = {
-            ...metadataBase,
-            ...(tombstonedMessageId
-              ? {
-                  [MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY]: tombstonedMessageId,
-                }
-              : {}),
-          };
-
           const messageId = await this.inboxes.send(inbox.serviceEndpoint, {
-            ...(tombstonedMessageId
-              ? {
-                  [MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY]: tombstonedMessageId,
-                }
-              : {}),
             [MESSAGE_TAGS_KEY]: tags,
             [MESSAGE_OBJECT_KEY]: masked,
-            [MESSAGE_METADATA_KEY]: dagCborEncode(metadata),
-          });
-          announcements.push({
-            [MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]: messageId,
-            [MESSAGE_DATA_ANNOUNCEMENT_ENDPOINT_KEY]: inbox.serviceEndpoint,
+            [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : metadataBase),
           });
           toPin.push({ endpoint: inbox.serviceEndpoint, token: inbox.token, id: messageId });
         }),
@@ -1258,7 +1213,7 @@ export class GraffitiDecentralized implements Graffiti {
       // Publication requires every shared announcement. Recipient deliveries
       // and deletion announcements retain their existing best-effort behavior.
       const failed = results.find((result) => result.status === "rejected");
-      if (priorAnnouncements === undefined && failed?.status === "rejected") {
+      if (!deleted && failed?.status === "rejected") {
         throw failed.reason;
       }
       for (const [index, result] of results.entries()) {
@@ -1272,11 +1227,6 @@ export class GraffitiDecentralized implements Graffiti {
 
     // Send the complete object to my own personal inbox
     // along with its key and allowed tickets
-    const tombstonedMessageId = priorAnnouncements
-      ? priorAnnouncements.find(
-          (a) => a[MESSAGE_DATA_ANNOUNCEMENT_ACTOR_KEY] === session.actor,
-        )?.[MESSAGE_DATA_ANNOUNCEMENT_MESSAGE_ID_KEY]
-      : undefined;
     const selfMetadata: MessageMetadata = {
       ...metadataBase,
       ...(allowedTickets
@@ -1284,19 +1234,13 @@ export class GraffitiDecentralized implements Graffiti {
             [MESSAGE_DATA_ALLOWED_TICKETS_KEY]: allowedTickets,
           }
         : {}),
-      ...(tombstonedMessageId
-        ? {
-            [MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY]: tombstonedMessageId,
-          }
-        : {}),
-      [MESSAGE_DATA_ANNOUNCEMENTS_KEY]: announcements,
     };
     const personalMessageId = await this.inboxes.send(resolvedSession.personalInbox.serviceEndpoint, {
       [MESSAGE_TAGS_KEY]: tags,
       [MESSAGE_OBJECT_KEY]: object,
-      [MESSAGE_METADATA_KEY]: dagCborEncode(selfMetadata),
+      [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : selfMetadata),
     });
-    if (priorAnnouncements !== undefined) return;
+    if (deleted) return;
 
     toPin.push({
       endpoint: resolvedSession.personalInbox.serviceEndpoint,
@@ -1329,9 +1273,10 @@ export class GraffitiDecentralized implements Graffiti {
         },
     inboxToken?: string | null,
     recipient?: string | null,
-    options?: InboxReadOptions & { pin?: boolean; scan?: DiscoveryScan },
+    options?: InboxReadOptions & { pin?: boolean; scan?: DiscoveryScan; session?: GraffitiSession | null },
   ): SingleEndpointQueryIterator<Schema> {
-    const { pin, scan = newScan(recipient), ...readOptions } = options ?? {};
+    const { pin, session, scan = newScan(recipient), ...readOptions } = options ?? {};
+    if (session) scan.session = session;
     // The caller identifies its personal inbox from the session. A token alone
     // is insufficient: shared inboxes can use the same credentials.
     const personalToken = pin && recipient ? inboxToken : undefined;
@@ -1595,8 +1540,6 @@ export class GraffitiDecentralized implements Graffiti {
       storageBucketKey,
       allowedTickets,
       tags: receivedTags,
-      announcements: MESSAGE_DATA_ANNOUNCEMENTS_KEY in metadata
-        ? metadata[MESSAGE_DATA_ANNOUNCEMENTS_KEY] : undefined,
     };
     const scope = recipient ?? null;
     const digest = await this.digestMessage(message.m);
@@ -1686,6 +1629,22 @@ export class GraffitiDecentralized implements Graffiti {
     return service.serviceEndpoint;
   }
 
+  private async unpinDeletedAnnouncements(url: string, session: GraffitiSession): Promise<void> {
+    const resolved = this.sessions.resolveSession(session);
+    // Recipients sponsor only their personal inbox. Authors may also sponsor
+    // their configured shared inboxes; never send credentials to metadata URLs.
+    const services = [resolved.personalInbox,
+      ...(decodeObjectUrl(url).actor === session.actor ? resolved.sharedInboxes : [])];
+    const deleted = (await this.verification.read(url)).filter(entry =>
+      entry.scope === session.actor && entry.verified && entry.status === "deleted");
+    for (const service of services) {
+      const ids = deleted.filter(entry => entry.inbox === service.serviceEndpoint).map(entry => entry.id);
+      for (let start = 0; start < ids.length; start += 100) {
+        await this.inboxes.unpin(service.serviceEndpoint, ids.slice(start, start + 100), service.token);
+      }
+    }
+  }
+
   private async *checkDeletionHints<Schema extends JSONSchema>(
     scan: DiscoveryScan, schema: Schema,
   ): AsyncGenerator<{ item: SingleEndpointQueryItem<Schema>; origin: string }> {
@@ -1728,19 +1687,24 @@ export class GraffitiDecentralized implements Graffiti {
         }));
         // Recheck after I/O: another discovery may have verified a rotated key.
         verified = (await this.verification.read(url)).filter(entry => entry.scope === scan.recipient && entry.verified);
-        if (!checks.every(Boolean) || verified.some(entry => entry.status !== "deleted")) {
-          scan.pendingHints.delete(url);
-          continue;
-        }
+        const deleted = checks.every(Boolean) && verified.every(entry => entry.status === "deleted");
         const object = message.m.o;
-        if (matches(object)) {
+        if (deleted && matches(object)) {
           const metadata = MessageMetadataSchema.parse(dagCborDecode(message.m.m));
           yield { origin, item: {
             object, messageId: original.id, storageBucketKey: original.storageKey, tags: message.m.t,
             allowedTickets: "s" in metadata ? metadata.s : undefined,
-            announcements: "n" in metadata ? metadata.n : undefined,
             kind: metadata[RECORD_KIND_KEY], tombstone: true,
           } };
+        }
+        // A cleanup failure is retryable, but does not retract the tombstone.
+        if (scan.session) {
+          try { await this.unpinDeletedAnnouncements(url, scan.session); }
+          catch (cause) {
+            scan.pendingHints.set(url, { url, origin, ...nextRetry(previous) });
+            yield { origin, item: { error: new Error("Could not unpin deleted announcements", { cause }), retryable: true, pin: true } };
+            continue;
+          }
         }
         scan.pendingHints.delete(url);
       } catch (cause) {
@@ -1806,7 +1770,6 @@ interface SingleEndpointQueryResult<Schema extends JSONSchema> {
   tags: Uint8Array[];
   allowedTickets: Uint8Array[] | undefined;
   tombstone?: boolean;
-  announcements?: MessageMetadataAnnouncements | undefined;
 }
 interface SingleEndpointQueryError {
   error: Error;
@@ -1854,6 +1817,7 @@ async function indexedSingleEndpointQueryNext<Schema extends JSONSchema>(
 }
 
 interface DiscoveryScan {
+  session?: GraffitiSession;
   recipient: string | null;
   hints: Map<string, string>;
   pendingHints: Map<string, PendingHint>;
