@@ -28,6 +28,8 @@ const RATE_LIMIT_SECONDS = 1; // 1 second
 // this lets the "loop" start faster (inbox -> DID -> storage)
 // while limiting the number of requests for large queries.
 const QUERY_PAGE_LIMITS = [10, 100, 500] as const;
+// Bulk backlog cleanup invalidates histories issued before this version.
+const INBOX_CURSOR_VERSION = 1;
 
 function getInboxId(context: Context<{ Bindings: Bindings }>) {
   return getId(context, "inbox");
@@ -56,6 +58,7 @@ const CursorBodySchema = z.object({ cursor: z.string().min(1) });
 const QueryRequestBodySchema = z.union([QueryBodySchema, CursorBodySchema]);
 
 const QueryCursorSchema = z.object({
+  version: z.literal(INBOX_CURSOR_VERSION),
   sinceSeq: SinceSeqSchema,
   tags: TagsSchema,
   objectSchema: ObjectSchemaSchema,
@@ -71,6 +74,7 @@ const QueryResultsSchema = z.object({
 });
 
 const ExportCursorSchema = z.object({
+  version: z.literal(INBOX_CURSOR_VERSION),
   sinceSeq: SinceSeqSchema,
   createdAt: z.number(),
   waitTil: z.number().optional(),
@@ -283,6 +287,7 @@ inbox.openapi(queryRoute, async (c) => {
 
   // Construct a cursor
   const cursorCBOR: z.infer<typeof QueryCursorSchema> = {
+    version: INBOX_CURSOR_VERSION,
     tags,
     objectSchema,
     sinceSeq: lastSeq,
@@ -387,6 +392,7 @@ inbox.openapi(exportRoute, async (c) => {
   );
 
   const cursorCBOR: z.infer<typeof ExportCursorSchema> = {
+    version: INBOX_CURSOR_VERSION,
     sinceSeq: lastSeq,
     createdAt,
     ...(!hasMore
