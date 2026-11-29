@@ -655,7 +655,13 @@ export class GraffitiDecentralized implements Graffiti {
       );
 
       for await (const result of iterator) {
-        if ("error" in result) throw result.error;
+        if ("error" in result) {
+          if (!result.pin) throw result.error;
+          // A failed pin does not invalidate the read. get() has no retry
+          // cursor; a later discovery can attempt the pin again.
+          console.warn("Could not pin retrieved inbox messages:", result.error);
+          continue;
+        }
         if (result.object.url !== objectUrl) continue;
         if (result.kind !== undefined && result.kind !== kind) continue;
         if (result.tombstone) {
@@ -1347,20 +1353,32 @@ export class GraffitiDecentralized implements Graffiti {
 
     const postpone = (id: string, url: string, pin = false) => {
       const previous = pending.get(id);
-      const delay = Math.min(previous && !!previous.pin === pin ? previous.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
+      const delay = Math.min(previous?.delay && !!previous.pin === pin ? previous.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
       pending.set(id, { id, url, delay, retryAt: Date.now() + delay, ...(pin ? { pin: true } : {}) });
     };
     const toPin = new Map<string, string>();
+    let pinFailed = false;
     const flushPins = async (): Promise<SingleEndpointQueryError | undefined> => {
       if (!personalToken || !toPin.size) return;
       const batch = [...toPin];
       toPin.clear(); // A failed batch must not be attempted again in finally.
+      if (pinFailed) {
+        // Avoid another timeout in this discovery. Deferral is not a failed
+        // attempt: preserve existing backoff, or start unattempted pins at zero.
+        for (const [id, url] of batch) {
+          if (!pending.get(id)?.pin) {
+            pending.set(id, { id, url, pin: true, delay: 0, retryAt: Date.now() + INITIAL_RETRY_MS });
+          }
+        }
+        return;
+      }
       try {
         await this.inboxes.pin(inboxEndpoint, batch.map(([id]) => id), personalToken);
         for (const [id] of batch) pending.delete(id);
       } catch (cause) {
+        pinFailed = true;
         for (const [id, url] of batch) postpone(id, url, true);
-        return { error: new Error("Could not pin validated inbox messages", { cause }), retryable: true };
+        return { error: new Error("Could not pin validated inbox messages", { cause }), retryable: true, pin: true };
       }
     };
 
@@ -1652,6 +1670,7 @@ const CursorSchema = strictObject({
 const PendingMessageSchema = strictObject({
   id: string(),
   url: string(),
+  // Zero means the pin was deferred before its first attempt.
   delay: int().check(nonnegative()),
   retryAt: int().check(nonnegative()),
   // A pin retry must not redeliver an object the caller already received.
@@ -1678,6 +1697,8 @@ interface SingleEndpointQueryError {
   error: Error;
   // Temporary failures need another poll; proven invalid content does not.
   retryable: boolean;
+  // Pin maintenance failures do not invalidate a successful get().
+  pin?: true;
 }
 type SingleEndpointQueryItem<Schema extends JSONSchema> =
   | SingleEndpointQueryResult<Schema>

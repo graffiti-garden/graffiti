@@ -19,6 +19,7 @@ import {
 import {
   LABELED_MESSAGE_MESSAGE_KEY,
   MESSAGE_OBJECT_KEY,
+  PINNED_BY_ME_KEY,
 } from "../../1-services/4-inboxes";
 import type {
   LabeledMessageBase,
@@ -183,7 +184,13 @@ export class InboxHistory {
       return this.http.query(inboxUrl, { tags: source.tags, schema: source.schema }, inboxToken, signal);
     };
 
-    type Page = { query: CacheQueryValue; fresh?: LabeledMessage<Schema>[] };
+    type Page = {
+      query: CacheQueryValue;
+      // Per-message pinnedByMe stay out of the shared cache because
+      // they are account-specific. Reattach them on replay to skip
+      // redundant pins. Absent when this page is reused from cache.
+      pinnedByMe?: Map<string, boolean>;
+    };
     // Advance one page at most. Recheck the cache under the lock so a tab
     // waiting for another tab's fetch can reuse its result.
     const fetchPage = async (signal?: AbortSignal): Promise<Page> => {
@@ -275,7 +282,11 @@ export class InboxHistory {
                 waitTil: batch.waitTil,
               },
             );
-            return { query, fresh: labeledMessages };
+            const pinnedByMe = new Map<string, boolean>();
+            for (const { id, [PINNED_BY_ME_KEY]: pinned } of results) {
+              if (pinned !== undefined) pinnedByMe.set(id, pinned);
+            }
+            return { query, pinnedByMe };
           },
           signal,
         );
@@ -305,9 +316,6 @@ export class InboxHistory {
       if ("error" in result) throw result.error;
 
       const query = result.query;
-      // Fresh response metadata belongs to this request, not the shared cache.
-      // Keep it only until this page is delivered to the protocol caller.
-      const fresh = new Map(result.fresh?.map(message => [message.id, message]));
       // Replay all unseen messages after releasing the lock.
       const messages = await replayQuery(
         store,
@@ -331,7 +339,10 @@ export class InboxHistory {
       let consumedPage = false;
       try {
         for (const message of messages) {
-          yield fresh.get(message.id) ?? message as LabeledMessage<Schema>;
+          const pinned = result.pinnedByMe?.get(message.id);
+          yield (pinned === undefined
+            ? message
+            : { ...message, [PINNED_BY_ME_KEY]: pinned }) as LabeledMessage<Schema>;
         }
         consumedPage = true;
       } finally {

@@ -104,6 +104,34 @@ export function personalInboxPinTests() {
       expect(pin).not.toHaveBeenCalled();
     });
 
+    test("get succeeds despite a failed pin, which rediscovery can attempt again", async () => {
+      const graffiti = new PersonalPinGraffiti();
+      const item = await graffiti.announcement("get");
+      const { pin } = setup(graffiti, [item]);
+      const failure = new TypeError("Pin offline");
+      pin.mockRejectedValueOnce(failure);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const read = () => graffiti.get<{}>(item.message.m.o.url, {}, { session: { actor } });
+      await expect(read()).resolves.toEqual(item.message.m.o);
+      expect(warn).toHaveBeenCalledWith("Could not pin retrieved inbox messages:", expect.objectContaining({ cause: failure }));
+      // get() has no continuation cursor; cached reads do not run pin retries.
+      await expect(read()).resolves.toEqual(item.message.m.o);
+      expect(pin).toHaveBeenCalledOnce();
+      await collect(graffiti.discover<{}>([channel], {}, { actor }));
+      expect(pin).toHaveBeenCalledTimes(2);
+    });
+
+    test("get still rejects when reading the object fails", async () => {
+      const graffiti = new PersonalPinGraffiti();
+      const item = await graffiti.announcement("get-read-failure");
+      const { read, pin } = setup(graffiti, [item]);
+      const failure = new TypeError("Storage offline");
+      read.mockRejectedValue(failure);
+      await expect(graffiti.get<{}>(item.message.m.o.url, {}, { session: { actor } }))
+        .rejects.toMatchObject({ cause: failure });
+      expect(pin).not.toHaveBeenCalled();
+    });
+
     test("does not pin tombstone announcements", async () => {
       const graffiti = new PersonalPinGraffiti();
       const original = await graffiti.announcement("original");
@@ -194,22 +222,37 @@ export function personalInboxPinTests() {
       expect(checkpoint(continued.cursor).pending).toEqual(checkpoint(initial.cursor).pending);
     });
 
-    test("batches new pins and bounds retry work without holding up new arrivals", async () => {
+    test.each([false, true])("batches pins and defers later batches after failure: %s", async fail => {
       const graffiti = new PersonalPinGraffiti();
-      const items = await Promise.all(Array.from({ length: 101 }, (_, i) => graffiti.announcement(String(i))));
+      const items = await Promise.all(Array.from({ length: 201 }, (_, i) => graffiti.announcement(String(i))));
       const { pin } = setup(graffiti, items);
-      pin.mockRejectedValueOnce(new TypeError("Offline"));
+      if (fail) pin.mockRejectedValueOnce(new TypeError("Offline"));
       let result = await collect(graffiti.discover<{}>([channel], {}, { actor }));
-      expect(result.entries.filter(item => !item.error)).toHaveLength(101);
-      expect(pin.mock.calls.map(([, ids]) => ids.length)).toEqual([100, 1]);
-      expect(checkpoint(result.cursor).pending).toHaveLength(100);
+      expect(result.entries.filter(item => !item.error)).toHaveLength(201);
+      expect(pin.mock.calls.map(([, ids]) => ids.length)).toEqual(fail ? [100] : [100, 100, 1]);
+      expect(result.entries.filter(item => item.error)).toHaveLength(fail ? 1 : 0);
+      expect(checkpoint(result.cursor).pending).toHaveLength(fail ? 201 : 0);
+      if (!fail) return;
+
+      // Only the first batch was attempted. The skipped batches have no failures yet.
+      expect(checkpoint(result.cursor).pending.map((retry: { delay: number }) => retry.delay))
+        .toEqual([...Array(100).fill(1000), ...Array(101).fill(0)]);
       now += 1000;
-      for (const remaining of [68, 36, 4, 0]) {
+      for (const remaining of [169, 137, 105, 73, 41, 9]) {
         result = await collect(graffiti.continueDiscover<{}>(result.cursor, { actor }));
         expect(result.entries.every(item => item.error)).toBe(true);
         expect(checkpoint(result.cursor).pending).toHaveLength(remaining);
       }
-      expect(pin.mock.calls.map(([, ids]) => ids.length)).toEqual([100, 1, 32, 32, 32, 4]);
+      // A deferred pin's first actual failure gets the initial delay, not doubled backoff.
+      pin.mockRejectedValueOnce(new TypeError("Offline again"));
+      result = await collect(graffiti.continueDiscover<{}>(result.cursor, { actor }));
+      expect(result.entries).toEqual([{ error: expect.any(Error), origin: personal }]);
+      expect(checkpoint(result.cursor).pending.map((retry: { delay: number }) => retry.delay)).toEqual(Array(9).fill(1000));
+      now += 1000;
+      result = await collect(graffiti.continueDiscover<{}>(result.cursor, { actor }));
+      expect(result.entries).toEqual([]);
+      expect(checkpoint(result.cursor).pending).toEqual([]);
+      expect(pin.mock.calls.map(([, ids]) => ids.length)).toEqual([100, 32, 32, 32, 32, 32, 32, 9, 9]);
     });
 
     test.each(["deleted", "evicted", "reader changed"])("does not retry a pin after its evidence is %s", async change => {
