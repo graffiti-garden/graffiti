@@ -14,7 +14,9 @@ export function unpinCleanupTests() {
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
       const graffiti = new ValidationGraffiti();
       const original = await graffiti.announcement("original");
-      serveMessages(graffiti, [original.message]);
+      // More originals than one HTTP pin/unpin request allows.
+      const originals = Array.from({ length: 101 }, (_, index) => ({ ...original.message, id: `original-${index}` }));
+      serveMessages(graffiti, originals);
       mockSession(graffiti);
       const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
       const unpin = vi.spyOn(graffiti.inboxService, "unpin").mockRejectedValueOnce(new TypeError("Offline"));
@@ -28,14 +30,18 @@ export function unpinCleanupTests() {
         { tombstone: true, object: original.message.m.o },
         { error: expect.any(Error), origin: inboxEndpoint },
       ]);
-      expect(unpin.mock.calls).toEqual([[inboxEndpoint, ["original"], "session-token"]]);
+      expect(unpin).toHaveBeenCalledTimes(1);
+      expect(unpin.mock.calls[0][1]).toHaveLength(100);
       clock.mockReturnValue(Date.now() + 1000);
       read.mockClear();
       unpin.mockResolvedValue();
       const retried = await collectDiscovery(graffiti.continueDiscover(deleted.cursor, { actor }));
       expect(retried.entries.every(item => !item.error && item.tombstone)).toBe(true);
       expect(JSON.parse(retried.cursor).hints).toEqual([]);
-      expect(unpin).toHaveBeenCalledTimes(2);
+      const batches = unpin.mock.calls.slice(1);
+      expect(batches.map(([, ids]) => ids.length)).toEqual([100, 1]);
+      expect(batches.flatMap(([, ids]) => ids).sort()).toEqual(originals.map(m => m.id).sort());
+      expect(batches.every(([endpoint, , token]) => endpoint === inboxEndpoint && token === "session-token")).toBe(true);
       expect(read).not.toHaveBeenCalled();
     });
   });

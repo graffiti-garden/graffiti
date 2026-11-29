@@ -1630,7 +1630,9 @@ export class GraffitiDecentralized implements Graffiti {
       entry.scope === session.actor && entry.verified && entry.status === "deleted");
     for (const service of services) {
       const ids = deleted.filter(entry => entry.inbox === service.serviceEndpoint).map(entry => entry.id);
-      if (ids.length) await this.inboxes.unpin(service.serviceEndpoint, ids, service.token);
+      for (let start = 0; start < ids.length; start += 100) {
+        await this.inboxes.unpin(service.serviceEndpoint, ids.slice(start, start + 100), service.token);
+      }
     }
   }
 
