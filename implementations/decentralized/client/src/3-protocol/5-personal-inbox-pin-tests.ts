@@ -141,7 +141,7 @@ export function personalInboxPinTests() {
       pin.mockClear();
       const tombstone = structuredClone(original.message);
       tombstone.id = "deleted";
-      tombstone.m.m = dagCborEncode({ k: original.message.id, t: original.message.id });
+      tombstone.m.m = dagCborEncode({ d: true });
       read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
       fetch.mockImplementation(async () => new Response(dagCborEncode({
         results: [tombstone], cursor: "after-deletion", hasMore: false,
@@ -294,7 +294,7 @@ export function personalInboxPinTests() {
         expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries)
           .toEqual([{ tombstone: true, object: item.message.m.o }]);
       } else {
-        if (change === "evicted") cache("graffiti-inbox-messages-v2").entries.clear();
+        if (change === "evicted") cache("graffiti-inbox-messages-v3").entries.clear();
         await expect(collect(graffiti.continueDiscover<{}>(initial.cursor,
           change === "reader changed" ? { actor: "did:web:other.test" } : { actor })))
           .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);

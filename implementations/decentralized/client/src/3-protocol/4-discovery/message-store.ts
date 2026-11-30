@@ -103,8 +103,8 @@ function checkPayload(previous: InboxMessageBase | undefined, next: InboxMessage
 }
 
 export async function createMessageStore(): Promise<MessageStore> {
-  const messages = await createCache<InboxMessageBase>("graffiti-inbox-messages-v2");
-  const queries = await createCache<CacheQueryValue>("graffiti-inbox-queries-v2");
+  const messages = await createCache<InboxMessageBase>("graffiti-inbox-messages-v3");
+  const queries = await createCache<CacheQueryValue>("graffiti-inbox-queries-v3");
 
   function write(entries: { key: string; value: InboxMessageBase }[]) {
     return messages.lock(async () => {

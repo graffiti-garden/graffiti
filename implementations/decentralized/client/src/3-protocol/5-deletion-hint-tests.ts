@@ -12,6 +12,22 @@ export function deletionHintTests() {
   describe("Verified deletion hints", () => {
     afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+    test.each([
+      { field: "announcement locations", metadata: { n: [] } },
+      { field: "deleted message ID", metadata: { t: "earlier-message" } },
+    ])("rejects obsolete $field metadata", async ({ metadata }) => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      // The migration removed these fields. An old announcement must no longer
+      // be accepted as either an ordinary object or a deletion hint.
+      original.message.m.m = dagCborEncode({ k: "original", ...metadata });
+      serveMessages(graffiti, [original.message]);
+      const read = vi.spyOn(graffiti.services.buckets, "get");
+      expect((await collectDiscovery(graffiti.discover([channel], {}))).entries)
+        .toEqual([{ error: expect.objectContaining({ message: "Invalid inbox message metadata" }), origin: inboxEndpoint }]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
     test("ignores hints for objects which were never verified", async () => {
       const graffiti = new ValidationGraffiti();
       const original = await graffiti.announcement("original");

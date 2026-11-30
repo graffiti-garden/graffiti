@@ -6,7 +6,7 @@ import { looseObject, number, literal } from "zod/mini";
 import { Inboxes, MessageResultSchema } from "./4-inboxes";
 import { DecentralizedTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../test/environment";
 
-const Cursor = looseObject({ version: literal(1), createdAt: number(), sinceSeq: number() });
+const Cursor = looseObject({ version: literal(2), createdAt: number(), sinceSeq: number() });
 const decodeCursor = (cursor: string) => Cursor.parse(dagCborDecode(Buffer.from(cursor, "base64url")));
 const encodeCursor = (cursor: ReturnType<typeof decodeCursor>) => Buffer.from(dagCborEncode(cursor)).toString("base64url");
 
