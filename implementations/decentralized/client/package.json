@@ -70,5 +70,11 @@
     "plc-did-resolver": "^1.0.0",
     "web-did-resolver": "^2.0.32",
     "zod": "^4.4.3"
+  },
+  "imports": {
+    "#graffiti-mongo-qe": {
+      "types": "./vendor/libmongocrypt.d.mts",
+      "default": "./vendor/libmongocrypt.mjs"
+    }
   }
 }

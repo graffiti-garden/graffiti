@@ -2,7 +2,7 @@ import { cbc, ctr } from "@noble/ciphers/aes.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { Binary, Double, Long, deserialize, serialize } from "bson";
-import load, { type MongoCryptModule, type Primitive } from "../../../vendor/libmongocrypt.mjs";
+import load, { type MongoCryptModule, type Primitive } from "#graffiti-mongo-qe";
 
 // libmongocrypt owns the query protocol and key wrapping. Its public crypto
 // hooks are synchronous; use the same AES modes without adding a padding layer.
