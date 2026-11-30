@@ -1670,10 +1670,21 @@ export class GraffitiDecentralized implements Graffiti {
           continue;
         }
         const store = await this.openMessageStore();
-        const original = verified[0];
-        const message = await store.getMessage(original.inbox, original.id);
-        if (!message || await this.digestMessage(message.m) !== original.digest) {
-          throw new GraffitiErrorCursorExpired("Verified announcement is no longer cached");
+        const readOriginal = async (entry: MessageState) => {
+          const message = await store.getMessage(entry.inbox, entry.id);
+          if (!message || await this.digestMessage(message.m) !== entry.digest) {
+            throw new GraffitiErrorCursorExpired("Verified announcement is no longer cached");
+          }
+          return message;
+        };
+        let original = verified[0];
+        let message = await readOriginal(original);
+        // Shared copies can omit channels that an author's copy includes.
+        // Use a verified copy matching this query when rendering its deletion.
+        for (const candidate of verified.slice(1)) {
+          if (matches(message.m.o)) break;
+          original = candidate;
+          message = await readOriginal(original);
         }
         let endpoint: Promise<string> | undefined;
         const checks = await Promise.all([...new Set(verified.map(entry => entry.storageKey))].map(async key => {
