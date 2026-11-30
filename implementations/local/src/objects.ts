@@ -323,6 +323,9 @@ export class GraffitiLocalObjects {
       for (const row of result.rows) {
         const doc = row.doc;
         if (!doc || (doc.kind !== undefined && doc.kind !== "object")) continue;
+        // A publication arriving after the query's cutoff belongs to the next
+        // continuation, even if the view already includes it.
+        if (doc.lastModified >= startTime) continue;
 
         const url = doc._id;
 
