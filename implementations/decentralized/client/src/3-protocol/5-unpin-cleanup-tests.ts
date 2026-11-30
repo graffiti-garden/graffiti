@@ -59,23 +59,16 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       WHERE json_extract(m.object, '$.url') = ?
     `).bind(url).all<{ id: string; metadata: ArrayBuffer; inbox_id: string; sponsor: number | null }>();
 
-    test("deletion on a new device releases its original pins without trusting legacy IDs", async () => {
+    test("deletion on a new device releases only the author's original pins", async () => {
       const [session] = useSessions();
       const writer = useGraffiti();
       const unrelated = await writer.post({ value: { keep: true }, channels: [crypto.randomUUID()] }, session);
       const original = await writer.post({ value: {}, channels: [crypto.randomUUID()] }, session);
       const originalRows = (await rows(original.url)).results;
-      const unrelatedId = (await rows(unrelated.url)).results.find(row => row.inbox_id === "shared")!.id;
       const authorSharedId = originalRows.find(row => row.inbox_id === "shared")!.id;
       await inboxes.pin(decentralizedSharedInbox, [authorSharedId], recipient.token);
-      const page = await inboxes.query(owner.inboxEndpoint, { tags: [new TextEncoder().encode(original.url)], schema: {} }, owner.token);
-      const self = page.results[0].m;
-      const metadata = dagCborDecode<Record<string, unknown>>(self.m);
-      // This is valid object data with forged bookkeeping. The sender must not
-      // be able to make an author's deletion unpin some other object.
-      await inboxes.send(owner.inboxEndpoint, { ...self, m: dagCborEncode({ ...metadata,
-        n: [{ e: decentralizedSharedInbox, id: unrelatedId }],
-      }) });
+      // A fresh client must find the originals through discovery. It releases
+      // neither another account's pin nor pins on an unrelated object.
       await useGraffiti().delete(original, session);
       const after = (await rows(original.url)).results;
       expect(after.filter(row => row.sponsor === owner.accountId)).toEqual([]);

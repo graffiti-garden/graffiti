@@ -81,7 +81,6 @@ import { GraffitiModal } from "@graffiti-garden/modal";
 import {
   type infer as infer_,
   custom,
-  unknown,
   string,
   boolean,
   looseObject,
@@ -102,18 +101,13 @@ const Uint8ArraySchema = custom<Uint8Array>(
   (v): v is Uint8Array => v instanceof Uint8Array,
 );
 const MESSAGE_DATA_STORAGE_BUCKET_KEY = "k";
-const MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY = "t";
 const MessageMetadataBaseSchema = strictObject({
   [RECORD_KIND_KEY]: optional(RecordKindSchema),
   [MESSAGE_DATA_STORAGE_BUCKET_KEY]: string(),
-  [MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY]: optional(string()),
 });
 const MESSAGE_DATA_ALLOWED_TICKETS_KEY = "s";
-const MESSAGE_DATA_ANNOUNCEMENTS_KEY = "n";
 const MessageMetaDataSelfSchema = extend(MessageMetadataBaseSchema, {
   [MESSAGE_DATA_ALLOWED_TICKETS_KEY]: optional(array(Uint8ArraySchema)),
-  // Older self-announcements included entry IDs. They are not signed evidence.
-  [MESSAGE_DATA_ANNOUNCEMENTS_KEY]: optional(unknown()),
 });
 const MESSAGE_DATA_ALLOWED_TICKET_KEY = "a";
 const MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY = "i";
@@ -625,8 +619,7 @@ export class GraffitiDecentralized implements Graffiti {
           // Cache eviction is a miss, not evidence that the object was deleted.
           if (!message || await this.digestMessage(message.m) !== entry.digest) continue;
           const metadata = MessageMetadataSchema.parse(dagCborDecode(message.m.m));
-          if (metadata[MESSAGE_DATA_TOMBSTONED_MESSAGE_ID_KEY] ||
-            (metadata[RECORD_KIND_KEY] !== undefined && metadata[RECORD_KIND_KEY] !== kind)) continue;
+          if (metadata[RECORD_KIND_KEY] !== undefined && metadata[RECORD_KIND_KEY] !== kind) continue;
           const object = message.m.o;
           if (!validator(object)) throw new GraffitiErrorSchemaMismatch("Object exists but does not match the supplied schema");
           return structuredClone(object);
@@ -720,8 +713,8 @@ export class GraffitiDecentralized implements Graffiti {
     } = existing;
 
     if (!Array.isArray(object.allowed)) {
-      // Entry IDs in old self-metadata were unsigned. Learn shared originals
-      // through validation while the bytes still exist, before removing any pins.
+      // Learn shared originals through validation while the bytes still exist,
+      // before removing any pins.
       for (const inbox of resolvedSession.sharedInboxes) {
         try {
           for await (const item of this.querySingleEndpoint<{}>(inbox.serviceEndpoint,
@@ -1062,7 +1055,7 @@ export class GraffitiDecentralized implements Graffiti {
 
     return {
       cursor: JSON.stringify({
-        protocol: 4,
+        protocol: 5,
         scope: scan.recipient,
         hints: [...scan.pendingHints.values()],
         channels,
@@ -1446,7 +1439,7 @@ export class GraffitiDecentralized implements Graffiti {
             // Each continuation keeps its own pending IDs. Another consumer's
             // successful retry must not consume this consumer's delivery.
             return JSON.stringify({
-              version: 4,
+              version: 5,
               scope: recipient ?? null,
               cursor: doneValue,
               pending: [...pending.values()],
@@ -1519,10 +1512,8 @@ export class GraffitiDecentralized implements Graffiti {
     let metadata: MessageMetadata;
     try {
       const decoded = dagCborDecode(metadataBytes);
-      // Legacy message-ID tombstones and URL-only hints have the same meaning.
-      // Never use the hint's claimed key, contents, or original announcement ID.
-      if (decoded && typeof decoded === "object" &&
-        (("d" in decoded && decoded.d === true) || ("t" in decoded && typeof decoded.t === "string"))) {
+      // A hint names an object URL; its contents are not deletion evidence.
+      if (decoded && typeof decoded === "object" && "d" in decoded && decoded.d === true) {
         addHint(scan, object.url, inboxEndpoint);
         return;
       }
@@ -1741,7 +1732,8 @@ const PendingHintSchema = strictObject({
 });
 type PendingHint = infer_<typeof PendingHintSchema>;
 const CursorSchema = strictObject({
-  protocol: literal(4),
+  // The metadata migration replaced announcement IDs and reset their caches.
+  protocol: literal(5),
   scope: nullable(string()),
   hints: array(PendingHintSchema),
   cursors: record(url(), string()),
@@ -1759,7 +1751,7 @@ const PendingMessageSchema = strictObject({
   pin: optional(literal(true)),
 });
 const SingleEndpointCursorSchema = strictObject({
-  version: literal(4),
+  version: literal(5),
   scope: nullable(string()),
   cursor: string(),
   pending: array(PendingMessageSchema),

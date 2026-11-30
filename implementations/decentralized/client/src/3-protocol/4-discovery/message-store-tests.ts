@@ -137,7 +137,7 @@ export function inboxCacheTests() {
     test("rejects failed reads without partial results", async () => {
       const store = await createMessageStore();
       const query = await seed(store, 129);
-      caches("graffiti-inbox-messages-v2").match.mockRejectedValueOnce(new DOMException("Read failed", "AbortError"));
+      caches("graffiti-inbox-messages-v3").match.mockRejectedValueOnce(new DOMException("Read failed", "AbortError"));
 
       await expect(replayQuery(store, inboxUrl, queryKey, query)).rejects.toMatchObject({
         name: "AbortError",
@@ -149,7 +149,7 @@ export function inboxCacheTests() {
       const store = await createMessageStore();
       const previous = await seed(store, 1);
       const page = { messages: [message(1), message(2)], cursor: "next-page", hasMore: false };
-      caches("graffiti-inbox-messages-v2").put.mockRejectedValueOnce(
+      caches("graffiti-inbox-messages-v3").put.mockRejectedValueOnce(
         new DOMException("Cache full", "QuotaExceededError"),
       );
 
