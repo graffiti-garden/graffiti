@@ -74,7 +74,7 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       expect(after.filter(row => row.sponsor === owner.accountId)).toEqual([]);
       expect(after.filter(row => row.sponsor === recipient.accountId).map(row => row.id)).toEqual([authorSharedId]);
       expect((await rows(unrelated.url)).results.filter(row => row.sponsor === owner.accountId)).toHaveLength(3);
-      // All three new deletion hints remain unpinned; neither refers to an old entry ID.
+      // URL, channel and author hints remain unpinned.
       const hints = after.filter(row => {
         const bytes = dagCborDecode<Uint8Array>(new Uint8Array(row.metadata));
         return dagCborDecode<Record<string, unknown>>(bytes).d === true;

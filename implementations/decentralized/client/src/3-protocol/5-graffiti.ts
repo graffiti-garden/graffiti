@@ -1553,7 +1553,7 @@ export class GraffitiDecentralized implements Graffiti {
     if (allowedTickets && recipient !== object.actor) {
       return { error: new Error("Only the author can read the complete allowed list"), retryable: false };
     }
-    const resultBase = {
+    const resultBase: SingleEndpointQueryResult<Schema> = {
       kind: metadata[RECORD_KIND_KEY],
       messageId,
       object,
