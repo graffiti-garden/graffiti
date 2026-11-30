@@ -185,8 +185,8 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
       try {
         expect((await collect(reader.discover<{}>(channels, {}, { session }))).objects).toEqual([]);
         storage.mockRestore();
-        // Deletion evidence is local; no remote label is needed even if
-        // old storage bytes become available again.
+        // A cached missing announcement stays omitted even if its old storage
+        // bytes become available again.
         expect((await collect(reader.discover<{}>(channels, {}, { session, refresh: false }))).objects).toEqual([]);
       } finally {
         storage.mockRestore();
