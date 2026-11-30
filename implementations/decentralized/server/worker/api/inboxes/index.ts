@@ -64,7 +64,7 @@ const QueryCursorSchema = z.object({
   objectSchema: ObjectSchemaSchema,
   createdAt: z.number(),
   waitTil: z.number().optional(),
-  pageSizeStep: z.int().min(0).max(QUERY_PAGE_LIMITS.length - 1),
+  pageSizeStep: z.int().min(0).max(QUERY_PAGE_LIMITS.length - 1).optional(),
 });
 
 const QueryResultsSchema = z.object({
@@ -258,7 +258,8 @@ inbox.openapi(queryRoute, async (c) => {
       objectSchema = cursorParsed.objectSchema;
       createdAt = cursorParsed.createdAt;
       waitTil = cursorParsed.waitTil;
-      pageSizeStep = cursorParsed.pageSizeStep;
+      // Cursors issued before adaptive paging have no page-size step.
+      pageSizeStep = cursorParsed.pageSizeStep ?? QUERY_PAGE_LIMITS.length - 1;
     } catch {
       throw new HTTPException(410, { message: "Invalid cursor" });
     }

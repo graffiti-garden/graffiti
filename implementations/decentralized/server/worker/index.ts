@@ -99,6 +99,7 @@ function getHostRouter(baseHost: string): Hono<{ Bindings: Bindings }> {
 }
 
 export default {
+  // Regularly expire unpinned messages from inboxes.
   async scheduled(_event: ScheduledController, env: Bindings) {
     await collectExpiredMessages(env.DB);
   },

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "vitest";
+import { readdir, readFile } from "node:fs/promises";
+import { Miniflare } from "miniflare";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { looseObject, number, literal } from "zod/mini";
 import { Inboxes, MessageResultSchema } from "./4-inboxes";
@@ -26,21 +28,92 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       return MessageResultSchema.parse(dagCborDecode(await response.arrayBuffer()));
     };
 
-    test("expires only unpinned shared entries; preserves personal entries and legacy entries awaiting backfill", async () => {
+    test("the AUTOINCREMENT migration preserves messages, tags, pins, and timestamps", async () => {
+      // Use a separate database so the upgrade starts from the deployed schema.
+      const runtime = new Miniflare({
+        modules: true, scriptPath: "worker.mjs",
+        script: 'export default { fetch() { return new Response("ok"); } }',
+        compatibilityDate: "2025-12-26", d1Databases: { DB: "retention-migration-test" },
+      });
+      try {
+        await runtime.ready;
+        const db = await runtime.getD1Database("DB");
+        const migrations = new URL("../../../server/migrations/", import.meta.url);
+        const migration = "0012_inbox_retention.sql";
+        const apply = async (name: string) => {
+          const sql = await readFile(new URL(name, migrations), "utf8");
+          const statements = sql.replace(/^--.*$/gmu, "").split(";")
+            .map((statement) => statement.trim()).filter(Boolean);
+          await db.batch(statements.map((statement) => db.prepare(statement)));
+        };
+        for (const name of (await readdir(migrations)).filter((name) => name.endsWith(".sql") && name < migration).sort()) {
+          await apply(name);
+        }
+
+        // Include both inbox types, nonconsecutive IDs, and existing pin times.
+        await db.prepare("INSERT INTO accounts (account_id, created_at) VALUES (1, 123)").run();
+        await db.prepare("INSERT INTO inboxes (inbox_seq, inbox_id, account_id, created_at) VALUES (1, 'personal', 1, 123)").run();
+        for (const [sequence, inbox] of [[7, 0], [42, 1]]) {
+          const sending = message();
+          sending.t.push(crypto.getRandomValues(new Uint8Array(32)));
+          await db.prepare(`INSERT INTO inbox_messages
+            (message_seq, message_id, inbox_seq, hash, tags, object, metadata, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+            .bind(sequence, `message-${sequence}`, inbox, crypto.getRandomValues(new Uint8Array(32)),
+              dagCborEncode(sending.t), JSON.stringify(sending.o), dagCborEncode(sending.m), 1000 + sequence).run();
+          for (const tag of sending.t) {
+            await db.prepare("INSERT INTO inbox_message_tags (message_seq, inbox_seq, tag) VALUES (?, ?, ?)")
+              .bind(sequence, inbox, tag).run();
+          }
+          await db.prepare("INSERT INTO inbox_message_pins (message_seq, account_id, created_at) VALUES (?, 1, ?)")
+            .bind(sequence, 2000 + sequence).run();
+        }
+        const tables = ["inbox_messages", "inbox_message_tags", "inbox_message_pins"];
+        const snapshot = () => Promise.all(tables.map(async (table) =>
+          (await db.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all()).results));
+        const before = await snapshot();
+        await apply(migration);
+        expect(await snapshot()).toEqual(before);
+        expect((await db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
+
+        // Cascades still work, but even an empty inbox cannot reuse an old ID.
+        await db.prepare("DELETE FROM inbox_messages").run();
+        for (const table of tables.slice(1)) {
+          expect((await db.prepare(`SELECT * FROM ${table}`).all()).results).toEqual([]);
+        }
+        const next = await db.prepare(`INSERT INTO inbox_messages
+          (message_id, inbox_seq, hash, tags, object, metadata, created_at)
+          VALUES ('next', 0, X'01', X'80', '{}', X'40', 3000) RETURNING message_seq`)
+          .first<number>("message_seq");
+        expect(next).toBeGreaterThan(42);
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    test("expires only old unpinned shared entries; preserves personal and recent entries", async () => {
       const shared = message();
       const pinned = message();
       const personal = message();
-      const legacy = message();
+      const recent = message();
       const ids = await Promise.all([
         inboxes.send(decentralizedSharedInbox, shared), inboxes.send(decentralizedSharedInbox, pinned),
-        inboxes.send(owner.inboxEndpoint, personal), inboxes.send(decentralizedSharedInbox, legacy),
+        inboxes.send(owner.inboxEndpoint, personal), inboxes.send(decentralizedSharedInbox, recent),
       ]);
       await inboxes.pin(decentralizedSharedInbox, [ids[1]], owner.token);
       await inboxes.pin(decentralizedSharedInbox, [ids[1]], other.token);
       const db = await environment.database();
-      for (const id of ids) await db.prepare("UPDATE inbox_messages SET created_at = ? WHERE message_id = ?")
-        .bind(id === ids[3] ? null : 0, id).run();
-      const tags = [...shared.t, ...pinned.t, ...legacy.t];
+      // One scheduled run must drain a backlog larger than one delete batch.
+      const backlogPrefix = crypto.randomUUID();
+      await db.prepare(`WITH RECURSIVE backlog(n) AS (
+        SELECT 1 UNION ALL SELECT n + 1 FROM backlog WHERE n < 1001
+      ) INSERT INTO inbox_messages (message_id, hash, inbox_seq, tags, object, metadata, created_at)
+        SELECT ? || n, randomblob(32), m.inbox_seq, m.tags, m.object, m.metadata, 0
+        FROM inbox_messages m CROSS JOIN backlog WHERE m.message_id = ?`)
+        .bind(backlogPrefix, ids[0]).run();
+      for (const id of ids.slice(0, 3)) await db.prepare("UPDATE inbox_messages SET created_at = ? WHERE message_id = ?")
+        .bind(0, id).run();
+      const tags = [...shared.t, ...pinned.t, ...recent.t];
       expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[1], ids[3]]);
       expect((await query(owner.inboxEndpoint, { tags: personal.t, schema: {} }, owner.token)).results.map((m) => m.id)).toEqual([ids[2]]);
       // An expired entry cannot be rescued by a late pin, even before physical GC.
@@ -55,6 +128,8 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       await inboxes.unpin(decentralizedSharedInbox, [ids[1]], other.token);
       expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[3]]);
       await environment.collectExpiredMessages();
+      expect(await db.prepare("SELECT COUNT(*) AS count FROM inbox_messages WHERE message_id LIKE ?")
+        .bind(`${backlogPrefix}%`).first("count")).toBe(0);
       for (const id of ids.slice(0, 2)) {
         expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE message_id = ?").bind(id).first()).toBeNull();
       }
@@ -71,8 +146,12 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
         .bind(first).first<{ message_seq: number; created_at: number }>();
       const before = await row();
       expect(before!.created_at).toBeGreaterThan(Date.now() - 60_000);
+      // A duplicate should not advance AUTOINCREMENT just to discard the insert.
+      const sequence = () => db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'inbox_messages'").first<number>("seq");
+      const beforeSequence = await sequence();
       expect(await inboxes.send(decentralizedSharedInbox, sending)).toBe(first);
       expect(await row()).toEqual(before);
+      expect(await sequence()).toBe(beforeSequence);
       const initial = await query(decentralizedSharedInbox, { tags: sending.t, schema: {} });
       await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(first).run();
       const replacement = await inboxes.send(decentralizedSharedInbox, sending);
@@ -81,38 +160,33 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.id)).toEqual([replacement]);
     });
 
-    test("preserves older-worker arrivals during rollout and starts their retention after backfill", async () => {
+    test("bulk tag indexing handles binary tags and empty sets, and repairs missing rows", async () => {
+      // More tags than D1 permits bound parameters, including empty bytes and
+      // every byte value, exercise the JSON-to-BLOB conversion without truncation.
+      const manyTags = [new Uint8Array(), Uint8Array.from({ length: 256 }, (_, i) => i),
+        ...Array.from({ length: 128 }, () => crypto.getRandomValues(new Uint8Array(32)))];
       const db = await environment.database();
-      const sending = message();
-      const legacyId = crypto.randomUUID();
-      // The migration has initialized the counter, but an old worker can
-      // still allocate an ordinary SQLite row ID before the new worker starts.
-      const legacy = await db.prepare(`INSERT INTO inbox_messages
-        (message_id, hash, inbox_seq, tags, object, metadata) VALUES (?, ?, 0, ?, ?, ?)
-        RETURNING message_seq`).bind(legacyId, crypto.getRandomValues(new Uint8Array(32)),
-          dagCborEncode(sending.t), JSON.stringify(sending.o), dagCborEncode(sending.m))
-        .first<{ message_seq: number }>();
-      const next = await inboxes.send(decentralizedSharedInbox, message());
-      const current = await db.prepare("SELECT message_seq, created_at FROM inbox_messages WHERE message_id = ?")
-        .bind(next).first<{ message_seq: number; created_at: number }>();
-      expect(current!.message_seq).toBeGreaterThan(legacy!.message_seq);
+      for (const tags of [[], manyTags]) {
+        const sending = { ...message(), t: tags };
+        const id = await inboxes.send(decentralizedSharedInbox, sending);
+        const indexed = async () => (await db.prepare(`
+          SELECT lower(hex(t.tag)) AS tag FROM inbox_message_tags t
+          JOIN inbox_messages m ON m.message_seq = t.message_seq
+          WHERE m.message_id = ? ORDER BY tag
+        `).bind(id).all<{ tag: string }>()).results.map((row) => row.tag);
+        const expected = tags.map((tag) => Buffer.from(tag).toString("hex")).sort();
+        expect(await indexed()).toEqual(expected);
 
-      // Run the documented backfill after rollout: old-worker arrivals get a
-      // full retention period, while the new worker's arrival time is preserved.
-      await db.prepare("UPDATE inbox_messages SET created_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE created_at IS NULL").run();
-      const legacyArrival = await db.prepare("SELECT created_at FROM inbox_messages WHERE message_id = ?")
-        .bind(legacyId).first<number>("created_at");
-      expect(legacyArrival).toBeGreaterThanOrEqual(current!.created_at);
-      expect(await db.prepare("SELECT created_at FROM inbox_messages WHERE message_id = ?")
-        .bind(next).first("created_at")).toBe(current!.created_at);
-      await environment.collectExpiredMessages();
-      expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE message_id = ?").bind(legacyId).first()).not.toBeNull();
-
-      // The legacy entry now participates in normal expiry instead of remaining
-      // exempt forever. Its object bytes are outside the inbox collector's scope.
-      await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(legacyId).run();
-      await environment.collectExpiredMessages();
-      expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE message_id = ?").bind(legacyId).first()).toBeNull();
+        // A duplicate must restore a missing index row without duplicating others.
+        if (tags.length) {
+          await db.prepare(`DELETE FROM inbox_message_tags WHERE tag = ? AND message_seq =
+            (SELECT message_seq FROM inbox_messages WHERE message_id = ?)`)
+            .bind(tags[0], id).run();
+          expect(await indexed()).toHaveLength(tags.length - 1);
+        }
+        expect(await inboxes.send(decentralizedSharedInbox, sending)).toBe(id);
+        expect(await indexed()).toEqual(expected);
+      }
     });
 
     test("garbage collection cannot reuse the highest cursor position", async () => {
@@ -145,13 +219,17 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
 
     test("rolls back the message if inserting its tag index fails", async () => {
       const sending = message();
+      sending.t.push(crypto.getRandomValues(new Uint8Array(32)));
       const db = await environment.database();
-      const hexTag = Buffer.from(sending.t[0]).toString("hex");
+      // Fail on the second tag, after the first has already been inserted.
+      const hexTag = Buffer.from(sending.t[1]).toString("hex");
       await db.prepare(`CREATE TRIGGER reject_test_tag BEFORE INSERT ON inbox_message_tags
         WHEN NEW.tag = X'${hexTag}' BEGIN SELECT RAISE(ABORT, 'Test index failure'); END`).run();
       try {
         await expect(inboxes.send(decentralizedSharedInbox, sending)).rejects.toThrow();
         expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE json_extract(object, '$.url') = ?").bind(sending.o.url).first()).toBeNull();
+        expect(await db.prepare("SELECT message_seq FROM inbox_message_tags WHERE tag = ?")
+          .bind(sending.t[0]).first()).toBeNull();
       } finally {
         await db.prepare("DROP TRIGGER reject_test_tag").run();
       }

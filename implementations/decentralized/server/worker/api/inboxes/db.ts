@@ -122,28 +122,77 @@ export async function sendMessage(
 
   const messageId = messageId_ ?? randomBase64();
   const database = context.env.DB;
+
   // Arrival, sequence allocation, and tag indexing commit together. A query
   // cannot advance past a message whose tags have not yet been inserted.
   const statements = [
-    database.prepare(`DELETE FROM inbox_messages AS m WHERE hash = ? AND ${EXPIRED_MESSAGE_SQL}`).bind(messageHash),
-    // Older workers may still insert between migration and deployment.
-    database.prepare(`UPDATE inbox_sequence SET value =
-      MAX(value, (SELECT COALESCE(MAX(message_seq), 0) FROM inbox_messages)) + 1
-      WHERE id = 1`),
-    database.prepare(`INSERT INTO inbox_messages
-      (message_seq, message_id, hash, inbox_seq, tags, object, metadata, created_at)
-      VALUES ((SELECT value FROM inbox_sequence WHERE id = 1), ?, ?, ?, ?, ?, ?, ${DATABASE_NOW_MS})
-      ON CONFLICT(hash) DO NOTHING RETURNING message_id`)
-      .bind(messageId, messageHash, inboxSeq, dagCborEncode(message.t), JSON.stringify(message.o), dagCborEncode(message.m)),
-    ...message.t.map((tag) => database.prepare(`INSERT INTO inbox_message_tags (message_seq, inbox_seq, tag)
-      SELECT message_seq, inbox_seq, ? FROM inbox_messages WHERE hash = ?
-      ON CONFLICT (message_seq, tag) DO NOTHING`).bind(tag, messageHash)),
-    database.prepare("SELECT message_id FROM inbox_messages WHERE hash = ?").bind(messageHash),
+    // Remove an expired copy of the message so a resend gets a fresh position in discovery.
+    // Non-expired copies, including pinned entries, remain for deduplication below.
+    database
+      .prepare(`
+        DELETE FROM inbox_messages AS m
+        WHERE hash = ? AND ${EXPIRED_MESSAGE_SQL}
+      `)
+      .bind(messageHash),
+
+    // Skip duplicates before INSERT: ignoring a conflict would still advance
+    // the message_seq counter. Keep the stored message_id and created_at.
+    database
+      .prepare(`
+        INSERT INTO inbox_messages (
+          message_id,
+          hash,
+          inbox_seq,
+          tags,
+          object,
+          metadata,
+          created_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ${DATABASE_NOW_MS}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM inbox_messages WHERE hash = ?
+        )
+        RETURNING message_id
+      `)
+      .bind(
+        messageId,
+        messageHash,
+        inboxSeq,
+        dagCborEncode(message.t),
+        JSON.stringify(message.o),
+        dagCborEncode(message.m),
+        messageHash,
+      ),
+
+    // Insert all the tags for the message
+    database
+      .prepare(`
+        INSERT INTO inbox_message_tags (message_seq, inbox_seq, tag)
+        SELECT m.message_seq, m.inbox_seq, unhex(t.value)
+        FROM inbox_messages m CROSS JOIN json_each(?) t
+        WHERE m.hash = ?
+        ON CONFLICT (message_seq, tag) DO NOTHING
+      `)
+      .bind(JSON.stringify(message.t.map((tag) => tag.toHex())), messageHash),
+
+    // Return the stored ID, which may belong to a previous copy of the message if it was resent.
+    database
+      .prepare("SELECT message_id FROM inbox_messages WHERE hash = ?")
+      .bind(messageHash),
   ];
+
+  // Execute in order as one transaction; any failure rolls back every step.
   const results = await database.batch<{ message_id: string }>(statements);
   const stored = results[results.length - 1].results[0];
-  if (!stored) throw new HTTPException(500, { message: "Message was not stored" });
-  return { messageId: stored.message_id, created: results[2].results.length > 0 };
+  if (!stored) {
+    throw new HTTPException(500, { message: "Message was not stored" });
+  }
+
+  // The second statement (INSERT ... RETURNING) returns a row only for a new message.
+  return {
+    messageId: stored.message_id,
+    created: results[1].results.length > 0,
+  };
 }
 
 export async function queryMessages(

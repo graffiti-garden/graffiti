@@ -36,4 +36,6 @@ enabled = true
 head_sampling_rate = 1
 
 [triggers]
+# Call worker/index.ts's scheduled() handler hourly at :17
+# (arbitrarily chosen) to clean expired messages from inboxes.
 crons = ["17 * * * *"]
