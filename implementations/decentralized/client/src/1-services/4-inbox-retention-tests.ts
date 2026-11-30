@@ -4,7 +4,7 @@ import { Miniflare } from "miniflare";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { looseObject, number, literal } from "zod/mini";
 import { Inboxes, MessageResultSchema } from "./4-inboxes";
-import { DecentralizedTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../test/environment";
+import { DecentralizedTestEnvironment, sqliteTestInbox, decentralizedTestUsers } from "../../test/environment";
 
 const Cursor = looseObject({ version: literal(2), createdAt: number(), sinceSeq: number() });
 const decodeCursor = (cursor: string) => Cursor.parse(dagCborDecode(Buffer.from(cursor, "base64url")));
@@ -97,11 +97,11 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       const personal = message();
       const recent = message();
       const ids = await Promise.all([
-        inboxes.send(decentralizedSharedInbox, shared), inboxes.send(decentralizedSharedInbox, pinned),
-        inboxes.send(owner.inboxEndpoint, personal), inboxes.send(decentralizedSharedInbox, recent),
+        inboxes.send(sqliteTestInbox, shared), inboxes.send(sqliteTestInbox, pinned),
+        inboxes.send(owner.inboxEndpoint, personal), inboxes.send(sqliteTestInbox, recent),
       ]);
-      await inboxes.pin(decentralizedSharedInbox, [ids[1]], owner.token);
-      await inboxes.pin(decentralizedSharedInbox, [ids[1]], other.token);
+      await inboxes.pin(sqliteTestInbox, [ids[1]], owner.token);
+      await inboxes.pin(sqliteTestInbox, [ids[1]], other.token);
       const db = await environment.database();
       // One scheduled run must drain a backlog larger than one delete batch.
       const backlogPrefix = crypto.randomUUID();
@@ -114,19 +114,19 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       for (const id of ids.slice(0, 3)) await db.prepare("UPDATE inbox_messages SET created_at = ? WHERE message_id = ?")
         .bind(0, id).run();
       const tags = [...shared.t, ...pinned.t, ...recent.t];
-      expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[1], ids[3]]);
+      expect((await query(sqliteTestInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[1], ids[3]]);
       expect((await query(owner.inboxEndpoint, { tags: personal.t, schema: {} }, owner.token)).results.map((m) => m.id)).toEqual([ids[2]]);
       // An expired entry cannot be rescued by a late pin, even before physical GC.
-      await expect(inboxes.pin(decentralizedSharedInbox, [ids[0]], owner.token)).rejects.toThrow();
+      await expect(inboxes.pin(sqliteTestInbox, [ids[0]], owner.token)).rejects.toThrow();
       // Including a live entry must not turn that failure into partial pinning.
-      await expect(inboxes.pin(decentralizedSharedInbox, [ids[0], ids[3]], owner.token)).rejects.toThrow();
+      await expect(inboxes.pin(sqliteTestInbox, [ids[0], ids[3]], owner.token)).rejects.toThrow();
       expect(await db.prepare(`SELECT p.message_seq FROM inbox_message_pins p
         JOIN inbox_messages m ON m.message_seq = p.message_seq WHERE m.message_id = ?`)
         .bind(ids[3]).first()).toBeNull();
-      await inboxes.unpin(decentralizedSharedInbox, [ids[1]], owner.token);
-      expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toContain(ids[1]);
-      await inboxes.unpin(decentralizedSharedInbox, [ids[1]], other.token);
-      expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[3]]);
+      await inboxes.unpin(sqliteTestInbox, [ids[1]], owner.token);
+      expect((await query(sqliteTestInbox, { tags, schema: {} })).results.map((m) => m.id)).toContain(ids[1]);
+      await inboxes.unpin(sqliteTestInbox, [ids[1]], other.token);
+      expect((await query(sqliteTestInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[3]]);
       await environment.collectExpiredMessages();
       expect(await db.prepare("SELECT COUNT(*) AS count FROM inbox_messages WHERE message_id LIKE ?")
         .bind(`${backlogPrefix}%`).first("count")).toBe(0);
@@ -140,7 +140,7 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
 
     test("a live duplicate retains its arrival deadline; an expired resend receives a new ID and position", async () => {
       const sending = message();
-      const first = await inboxes.send(decentralizedSharedInbox, sending);
+      const first = await inboxes.send(sqliteTestInbox, sending);
       const db = await environment.database();
       const row = () => db.prepare("SELECT message_seq, created_at FROM inbox_messages WHERE message_id = ?")
         .bind(first).first<{ message_seq: number; created_at: number }>();
@@ -149,15 +149,15 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       // A duplicate should not advance AUTOINCREMENT just to discard the insert.
       const sequence = () => db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'inbox_messages'").first<number>("seq");
       const beforeSequence = await sequence();
-      expect(await inboxes.send(decentralizedSharedInbox, sending)).toBe(first);
+      expect(await inboxes.send(sqliteTestInbox, sending)).toBe(first);
       expect(await row()).toEqual(before);
       expect(await sequence()).toBe(beforeSequence);
-      const initial = await query(decentralizedSharedInbox, { tags: sending.t, schema: {} });
+      const initial = await query(sqliteTestInbox, { tags: sending.t, schema: {} });
       await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(first).run();
-      const replacement = await inboxes.send(decentralizedSharedInbox, sending);
+      const replacement = await inboxes.send(sqliteTestInbox, sending);
       expect(replacement).not.toBe(first);
       const cursor = encodeCursor({ ...decodeCursor(initial.cursor), waitTil: 0 });
-      expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.id)).toEqual([replacement]);
+      expect((await query(sqliteTestInbox, { cursor })).results.map((m) => m.id)).toEqual([replacement]);
     });
 
     test("bulk tag indexing handles binary tags and empty sets, and repairs missing rows", async () => {
@@ -168,7 +168,7 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       const db = await environment.database();
       for (const tags of [[], manyTags]) {
         const sending = { ...message(), t: tags };
-        const id = await inboxes.send(decentralizedSharedInbox, sending);
+        const id = await inboxes.send(sqliteTestInbox, sending);
         const indexed = async () => (await db.prepare(`
           SELECT lower(hex(t.tag)) AS tag FROM inbox_message_tags t
           JOIN inbox_messages m ON m.message_seq = t.message_seq
@@ -184,37 +184,37 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
             .bind(tags[0], id).run();
           expect(await indexed()).toHaveLength(tags.length - 1);
         }
-        expect(await inboxes.send(decentralizedSharedInbox, sending)).toBe(id);
+        expect(await inboxes.send(sqliteTestInbox, sending)).toBe(id);
         expect(await indexed()).toEqual(expected);
       }
     });
 
     test("garbage collection cannot reuse the highest cursor position", async () => {
       const sending = message();
-      const id = await inboxes.send(decentralizedSharedInbox, sending);
+      const id = await inboxes.send(sqliteTestInbox, sending);
       const db = await environment.database();
       const old = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?").bind(id).first<{ message_seq: number }>();
       await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(id).run();
       await environment.collectExpiredMessages();
-      const next = await inboxes.send(decentralizedSharedInbox, message(sending.t[0]));
+      const next = await inboxes.send(sqliteTestInbox, message(sending.t[0]));
       const current = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?").bind(next).first<{ message_seq: number }>();
       expect(current!.message_seq).toBeGreaterThan(old!.message_seq);
     });
 
     test("renews the cursor only when a paged scan catches up", async () => {
       const tag = crypto.getRandomValues(new Uint8Array(32));
-      await Promise.all(Array.from({ length: 112 }, () => inboxes.send(decentralizedSharedInbox, message(tag))));
-      const first = await query(decentralizedSharedInbox, { tags: [tag], schema: {} });
+      await Promise.all(Array.from({ length: 112 }, () => inboxes.send(sqliteTestInbox, message(tag))));
+      const first = await query(sqliteTestInbox, { tags: [tag], schema: {} });
       expect(first.hasMore).toBe(true);
       const oldAnchor = Date.now() - 24 * 60 * 60 * 1000;
-      const second = await query(decentralizedSharedInbox, { cursor: encodeCursor({ ...decodeCursor(first.cursor), createdAt: oldAnchor }) });
+      const second = await query(sqliteTestInbox, { cursor: encodeCursor({ ...decodeCursor(first.cursor), createdAt: oldAnchor }) });
       expect(second.hasMore).toBe(true);
       expect(decodeCursor(second.cursor).createdAt).toBe(oldAnchor);
-      const final = await query(decentralizedSharedInbox, { cursor: second.cursor });
+      const final = await query(sqliteTestInbox, { cursor: second.cursor });
       expect(final.hasMore).toBe(false);
       expect(decodeCursor(final.cursor).createdAt).toBeGreaterThan(oldAnchor);
       const expired = encodeCursor({ ...decodeCursor(final.cursor), createdAt: Date.now() - 30 * 24 * 60 * 60 * 1000 - 1, waitTil: 0 });
-      expect((await request(decentralizedSharedInbox, { cursor: expired })).status).toBe(410);
+      expect((await request(sqliteTestInbox, { cursor: expired })).status).toBe(410);
     });
 
     test("rolls back the message if inserting its tag index fails", async () => {
@@ -226,15 +226,15 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       await db.prepare(`CREATE TRIGGER reject_test_tag BEFORE INSERT ON inbox_message_tags
         WHEN NEW.tag = X'${hexTag}' BEGIN SELECT RAISE(ABORT, 'Test index failure'); END`).run();
       try {
-        await expect(inboxes.send(decentralizedSharedInbox, sending)).rejects.toThrow();
+        await expect(inboxes.send(sqliteTestInbox, sending)).rejects.toThrow();
         expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE json_extract(object, '$.url') = ?").bind(sending.o.url).first()).toBeNull();
         expect(await db.prepare("SELECT message_seq FROM inbox_message_tags WHERE tag = ?")
           .bind(sending.t[0]).first()).toBeNull();
       } finally {
         await db.prepare("DROP TRIGGER reject_test_tag").run();
       }
-      const id = await inboxes.send(decentralizedSharedInbox, sending);
-      expect((await query(decentralizedSharedInbox, { tags: sending.t, schema: {} })).results.map((m) => m.id)).toEqual([id]);
+      const id = await inboxes.send(sqliteTestInbox, sending);
+      expect((await query(sqliteTestInbox, { tags: sending.t, schema: {} })).results.map((m) => m.id)).toEqual([id]);
     });
   });
 }

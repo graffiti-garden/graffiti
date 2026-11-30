@@ -38,6 +38,9 @@ function createUser(index: number) {
 }
 
 export const decentralizedTestUsers = [createUser(1), createUser(2)] as const;
+// The SQLite tests exercise its original retention and pin invariants independently
+// of the MongoDB service. Give their fixture a valid ordinary inbox ID.
+export const sqliteTestInbox = `${ORIGIN}/i/${base64Id(250)}`;
 export const decentralizedSharedInbox = `${ORIGIN}/i/shared`;
 
 export class DecentralizedTestEnvironment {
@@ -63,7 +66,13 @@ export class DecentralizedTestEnvironment {
 
     const script = await readFile(workerBundle, "utf8");
     this.miniflare = new Miniflare({
-      bindings: { BASE_HOST: "localhost:5173" },
+      bindings: {
+        BASE_HOST: "localhost:5173",
+        ...(process.env.GRAFFITI_TEST_QE_ENDPOINT ? {
+          SHARED_INBOX_QE_URL: process.env.GRAFFITI_TEST_QE_ENDPOINT,
+          SHARED_INBOX_QE_TOKEN: process.env.GRAFFITI_TEST_QE_TOKEN!,
+        } : {}),
+      },
       compatibilityDate: "2025-12-26",
       d1Databases: { DB: "graffiti-test-db" },
       durableObjects: { BUCKETS: { className: "StorageBucketDO", useSQLite: true } },
@@ -102,6 +111,7 @@ export class DecentralizedTestEnvironment {
       await database.batch(statements.map((statement) => database.prepare(statement)));
     }
 
+    await database.prepare("UPDATE inboxes SET inbox_id = ? WHERE inbox_seq = 0").bind(base64Id(250)).run();
     const now = Date.now();
     for (const user of decentralizedTestUsers) {
       const hash = new Uint8Array(

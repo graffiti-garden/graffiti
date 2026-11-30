@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import { Inboxes, PINNED_BY_ME_KEY } from "./4-inboxes";
-import { DecentralizedTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../test/environment";
+import { DecentralizedTestEnvironment, sqliteTestInbox, decentralizedTestUsers } from "../../test/environment";
 
 export function inboxPinTests(environment: DecentralizedTestEnvironment) {
   describe("Inbox pins", () => {
@@ -49,9 +49,9 @@ export function inboxPinTests(environment: DecentralizedTestEnvironment) {
 
     test("pins are idempotent and accounts can only remove their own", async () => {
       const tag = crypto.getRandomValues(new Uint8Array(32));
-      const id = await send(decentralizedSharedInbox, tag);
+      const id = await send(sqliteTestInbox, tag);
       const reportedPins = async (token?: string) => {
-        const page = await inboxes.query(decentralizedSharedInbox, { tags: [tag], schema: {} }, token);
+        const page = await inboxes.query(sqliteTestInbox, { tags: [tag], schema: {} }, token);
         return page.results.map(message => ({ id: message.id, p: message[PINNED_BY_ME_KEY] }));
       };
       expect(await reportedPins(owner.token)).toEqual([{ id, p: false }]);
@@ -62,7 +62,7 @@ export function inboxPinTests(environment: DecentralizedTestEnvironment) {
         WHERE m.message_id = ? AND p.account_id = ?
       `).bind(id, owner.accountId).first<number>("created_at");
       const beforePin = Date.now();
-      expect((await update(decentralizedSharedInbox, "pin", [id], owner.token)).status).toBe(204);
+      expect((await update(sqliteTestInbox, "pin", [id], owner.token)).status).toBe(204);
       const initialTimestamp = await createdAt();
       expect(initialTimestamp).toBeGreaterThanOrEqual(beforePin);
       expect(initialTimestamp).toBeLessThanOrEqual(Date.now());
@@ -78,14 +78,14 @@ export function inboxPinTests(environment: DecentralizedTestEnvironment) {
           SELECT message_seq FROM inbox_messages WHERE message_id = ?
         )`).bind(owner.accountId, id).run();
       for (const token of [owner.token, other.token]) {
-        expect((await update(decentralizedSharedInbox, "pin", [id, id], token)).status).toBe(204);
+        expect((await update(sqliteTestInbox, "pin", [id, id], token)).status).toBe(204);
       }
       expect((await pins(id)).results).toEqual([{ account_id: owner.accountId }, { account_id: other.accountId }]);
       expect(await createdAt()).toBe(0);
       // Multiple sponsors still produce exactly one result.
       expect(await reportedPins(other.token)).toEqual([{ id, p: true }]);
       for (let i = 0; i < 2; i++) {
-        expect((await update(decentralizedSharedInbox, "unpin", [id, "missing"], owner.token)).status).toBe(204);
+        expect((await update(sqliteTestInbox, "unpin", [id, "missing"], owner.token)).status).toBe(204);
       }
       // Removing one sponsor cannot remove another sponsor's pin or the message.
       expect((await pins(id)).results).toEqual([{ account_id: other.accountId }]);
@@ -94,26 +94,26 @@ export function inboxPinTests(environment: DecentralizedTestEnvironment) {
 
       // Repinning starts a new sponsorship with a fresh creation time.
       const beforeRepin = Date.now();
-      expect((await update(decentralizedSharedInbox, "pin", [id], owner.token)).status).toBe(204);
+      expect((await update(sqliteTestInbox, "pin", [id], owner.token)).status).toBe(204);
       const repinnedTimestamp = await createdAt();
       expect(repinnedTimestamp).toBeGreaterThanOrEqual(beforeRepin);
       expect(repinnedTimestamp).toBeLessThanOrEqual(Date.now());
     });
 
     test("rejects a batch containing a missing or foreign-inbox message atomically", async () => {
-      const id = await send(decentralizedSharedInbox);
+      const id = await send(sqliteTestInbox);
       const foreign = await send(owner.inboxEndpoint);
       for (const missing of ["missing", foreign]) {
-        expect((await update(decentralizedSharedInbox, "pin", [id, missing], owner.token)).status).toBe(404);
+        expect((await update(sqliteTestInbox, "pin", [id, missing], owner.token)).status).toBe(404);
         expect((await pins(id)).results).toEqual([]);
       }
     });
 
     test("bounds batches and accepts the full batch without exceeding SQL parameter limits", async () => {
-      const ids = await Promise.all(Array.from({ length: 100 }, () => send(decentralizedSharedInbox)));
-      expect((await update(decentralizedSharedInbox, "pin", [], owner.token)).status).toBe(400);
-      expect((await update(decentralizedSharedInbox, "pin", [...ids, "extra"], owner.token)).status).toBe(400);
-      expect((await update(decentralizedSharedInbox, "pin", ids, owner.token)).status).toBe(204);
+      const ids = await Promise.all(Array.from({ length: 100 }, () => send(sqliteTestInbox)));
+      expect((await update(sqliteTestInbox, "pin", [], owner.token)).status).toBe(400);
+      expect((await update(sqliteTestInbox, "pin", [...ids, "extra"], owner.token)).status).toBe(400);
+      expect((await update(sqliteTestInbox, "pin", ids, owner.token)).status).toBe(204);
       for (const id of ids) expect((await pins(id)).results).toEqual([{ account_id: owner.accountId }]);
     });
   });

@@ -11,7 +11,12 @@ const object = {
 
 class PrefetchGraffiti extends GraffitiDecentralized {
   constructor(private readonly failure: Error) {
-    super({ defaultInboxEndpoints: [inboxEndpoint] });
+    super();
+    const service = { serviceEndpoint: inboxEndpoint, authorizationEndpoint: inboxEndpoint, token: "test" };
+    vi.spyOn(this.sessions, "resolveSession").mockReturnValue({
+      actor: object.actor, personalInbox: service, sharedInboxes: [], storageBucket: service,
+      tokens: [], servicesByAuthorization: [],
+    });
   }
 
   protected override async *querySingleEndpoint<Schema extends JSONSchema>(
@@ -144,7 +149,7 @@ export function discoveryAsyncTests() {
     ].flatMap((error) => ["resume", "close"].map((action) => ({ error, action }))))(
       "handles a prefetched $error.name when the caller chooses to $action",
       async ({ error, action }) => {
-        const stream = new PrefetchGraffiti(error).discover([channel], {});
+        const stream = new PrefetchGraffiti(error).discover([channel], {}, { session: { actor: object.actor } });
         try {
           expect((await stream.next()).value).toEqual({ object });
           // Let the prefetched next() fail while the app handles the object.
@@ -161,7 +166,7 @@ export function discoveryAsyncTests() {
 
     test("keeps ordinary endpoint errors in the discovery stream", async () => {
       const error = new Error("Inbox unavailable");
-      const stream = new PrefetchGraffiti(error).discover([channel], {});
+      const stream = new PrefetchGraffiti(error).discover([channel], {}, { session: { actor: object.actor } });
       try {
         expect((await stream.next()).value).toEqual({ object });
         expect((await stream.next()).value).toEqual({ error, origin: inboxEndpoint });

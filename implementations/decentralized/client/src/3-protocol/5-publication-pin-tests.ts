@@ -141,7 +141,7 @@ export function publicationPinIntegrationTests(
       `).bind(object.url).all<{ owner: number; sponsor: number }>();
       const sponsor = decentralizedTestUsers[0].accountId;
       expect((await pins()).results).toEqual([
-        ...(!privateObject ? [{ owner: 0, sponsor }] : []),
+        ...(!privateObject ? [{ owner: 0, sponsor }, { owner: 0, sponsor }] : []),
         { owner: sponsor, sponsor },
       ]);
       // The complete author copy is enough, even when the author is allowed.

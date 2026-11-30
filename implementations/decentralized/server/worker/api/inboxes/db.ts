@@ -69,12 +69,6 @@ async function getInboxInfo(
   context: Context<{ Bindings: Bindings }>,
   inboxId: string,
 ) {
-  if (inboxId === "shared")
-    return {
-      accountId: 0,
-      inboxSeq: 0,
-    };
-
   const cached = inboxInfoCache.get(inboxId);
 
   if (cached) {

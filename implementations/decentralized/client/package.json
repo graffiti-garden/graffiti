@@ -22,7 +22,8 @@
     "src",
     "dist",
     "package.json",
-    "LICENSE"
+    "LICENSE",
+    "vendor"
   ],
   "author": "Theia Henderson",
   "license": "GPL-3.0-or-later",
@@ -59,13 +60,21 @@
     "@graffiti-garden/modal": "^1.2.0",
     "@graffiti-garden/wrapper-runtime-types": "^0.2.2",
     "@ipld/dag-cbor": "^10.0.1",
+    "@noble/ciphers": "2.4.0",
     "@noble/ed25519": "^3.1.0",
     "@noble/hashes": "2.4",
+    "bson": "7.3.4",
     "did-resolver": "^5.0.1",
     "js-cookie": "^3.0.8",
     "openid-client": "^6.8.4",
     "plc-did-resolver": "^1.0.0",
     "web-did-resolver": "^2.0.32",
     "zod": "^4.4.3"
+  },
+  "imports": {
+    "#graffiti-mongo-qe": {
+      "types": "./vendor/libmongocrypt.d.mts",
+      "default": "./vendor/libmongocrypt.mjs"
+    }
   }
 }

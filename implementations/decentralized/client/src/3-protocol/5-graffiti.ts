@@ -29,6 +29,7 @@ import {
 } from "@ipld/dag-cbor";
 
 import { DecentralizedIdentifiers } from "../1-services/2-dids";
+import { inboxChannelTags, inboxRoutes, inboxRouteTag } from "../1-services/inbox-routes";
 import { Authorization } from "../1-services/1-authorization";
 import { StorageBuckets } from "../1-services/3-storage-buckets";
 import {
@@ -56,6 +57,7 @@ import {
 } from "../2-primitives/3-channel-attestations";
 import { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 
+import { discoveryCandidateSchema, projectChannels } from "./discovery-projection";
 import type { LoginAttempt } from "./1-sessions/login-attempt";
 import { Handles } from "./2-handles";
 import {
@@ -630,7 +632,7 @@ export class GraffitiDecentralized implements Graffiti {
       const iterator = this.querySingleEndpoint<{}>(
         service.serviceEndpoint,
         {
-          tags,
+          tags: service.serviceEndpoint === personalInbox ? tags : [inboxRouteTag({ url: objectUrl })],
           objectSchema: {},
         },
         service.token,
@@ -715,11 +717,17 @@ export class GraffitiDecentralized implements Graffiti {
     if (!Array.isArray(object.allowed)) {
       // Learn shared originals through validation while the bytes still exist,
       // before removing any pins.
+      const sharedTags = inboxRoutes(object).map(inboxRouteTag);
       for (const inbox of resolvedSession.sharedInboxes) {
         try {
-          for await (const item of this.querySingleEndpoint<{}>(inbox.serviceEndpoint,
-            { tags: [new TextEncoder().encode(objectUrl)], objectSchema: {} }, inbox.token, session.actor)) {
-            if ("error" in item) throw item.error;
+          for (let i = 0; i < sharedTags.length; i += 64) {
+            const query = {
+              tags: sharedTags.slice(i, i + 64),
+              objectSchema: { properties: { url: { const: objectUrl } } },
+            };
+            for await (const item of this.querySingleEndpoint(inbox.serviceEndpoint, query, inbox.token, session.actor)) {
+              if ("error" in item) throw item.error;
+            }
           }
         } catch (error) { console.warn("Could not locate shared announcements for cleanup:", error); }
       }
@@ -927,6 +935,9 @@ export class GraffitiDecentralized implements Graffiti {
       throw new GraffitiErrorCursorExpired("Discovery reader changed");
     }
 
+    const matches = await compileGraffitiObjectSchema<Schema>(schema);
+    const candidateSchema = discoveryCandidateSchema(schema);
+    channels = [...new Set(channels)];
     // Turn the channels into tags
     const tags = await Promise.all(
       channels.map((c) =>
@@ -937,19 +948,19 @@ export class GraffitiDecentralized implements Graffiti {
       ),
     );
 
-    const iterators: SingleEndpointQueryIterator<Schema>[] = allInboxes.map(
+    const iterators: SingleEndpointQueryIterator<JSONSchema>[] = allInboxes.map(
       (i) => {
         const cursor = cursors[i.serviceEndpoint];
-        return this.querySingleEndpoint<Schema>(
+        return this.querySingleEndpoint<JSONSchema>(
           i.serviceEndpoint,
           cursor
             ? {
                 cursor,
-                objectSchema: schema,
+                objectSchema: candidateSchema,
               }
             : {
-                tags,
-                objectSchema: schema,
+                tags: i.serviceEndpoint === personalInbox ? tags : inboxChannelTags(channels),
+                objectSchema: candidateSchema,
               },
           i.token,
           session?.actor,
@@ -958,7 +969,7 @@ export class GraffitiDecentralized implements Graffiti {
       },
     );
 
-    const render = (item: SingleEndpointQueryResult<Schema>, origin: string): GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined => {
+    const render = async (item: SingleEndpointQueryResult<JSONSchema>, origin: string): Promise<GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined> => {
       if (item.kind === RECORD_KIND_MEDIA) return;
       const { object, tombstone, tags: receivedTags } = item;
       // Inbox announcements can omit channel names, so recover the queried
@@ -976,11 +987,8 @@ export class GraffitiDecentralized implements Graffiti {
           origin,
         };
       }
-      const maskedObject = maskGraffitiObject(
-        { ...object, channels: matchedChannels },
-        matchedChannels,
-        session?.actor,
-      ) as typeof object;
+      const maskedObject = projectChannels(object, matchedChannels, session?.actor);
+      if (!matches(maskedObject)) return;
       // The same inbox item can arrive through multiple inboxes.
       const deleted = tombstone === true;
       if (lastTombstoneState.get(object.url) === deleted) return;
@@ -991,13 +999,13 @@ export class GraffitiDecentralized implements Graffiti {
     };
 
     const indexedIteratorNexts = iterators.map<
-      Promise<IndexedSingleEndpointQueryResult<Schema>>
-    >((it, index) => indexedSingleEndpointQueryNext<Schema>(it, index));
+      Promise<IndexedSingleEndpointQueryResult<JSONSchema>>
+    >((it, index) => indexedSingleEndpointQueryNext<JSONSchema>(it, index));
     let active = indexedIteratorNexts.length;
 
     try {
       while (active > 0) {
-        const next: IndexedSingleEndpointQueryResult<Schema> =
+        const next: IndexedSingleEndpointQueryResult<JSONSchema> =
           await Promise.race<any>(indexedIteratorNexts);
         if (next.error !== undefined) {
           if (
@@ -1021,7 +1029,7 @@ export class GraffitiDecentralized implements Graffiti {
         } else {
           // Re-arm the iterator
           indexedIteratorNexts[next.index] =
-            indexedSingleEndpointQueryNext<Schema>(
+            indexedSingleEndpointQueryNext<JSONSchema>(
               iterators[next.index],
               next.index,
             );
@@ -1031,14 +1039,14 @@ export class GraffitiDecentralized implements Graffiti {
             yield { error: item.error, origin: allInboxes[next.index].serviceEndpoint };
             continue;
           }
-          const visible = render(item, allInboxes[next.index].serviceEndpoint);
+          const visible = await render(item, allInboxes[next.index].serviceEndpoint);
           if (visible) yield visible;
         }
       }
       for await (const { item, origin } of this.checkDeletionHints<Schema>(scan, schema)) {
         if ("error" in item) yield { error: item.error, origin };
         else {
-          const visible = render(item, origin);
+          const visible = await render(item, origin);
           if (visible) yield visible;
         }
       }
@@ -1196,14 +1204,14 @@ export class GraffitiDecentralized implements Graffiti {
       // Send the object to each shared inbox
       const sharedInboxes = resolvedSession.sharedInboxes;
       const results = await Promise.allSettled(
-        sharedInboxes.map(async (inbox) => {
+        sharedInboxes.flatMap(inbox => inboxRoutes(object).map(async route => {
           const messageId = await this.inboxes.send(inbox.serviceEndpoint, {
             [MESSAGE_TAGS_KEY]: tags,
             [MESSAGE_OBJECT_KEY]: masked,
             [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : metadataBase),
-          });
+          }, route);
           toPin.push({ endpoint: inbox.serviceEndpoint, token: inbox.token, id: messageId });
-        }),
+        })),
       );
 
       // Publication requires every shared announcement. Recipient deliveries
@@ -1212,10 +1220,9 @@ export class GraffitiDecentralized implements Graffiti {
       if (!deleted && failed?.status === "rejected") {
         throw failed.reason;
       }
-      for (const [index, result] of results.entries()) {
+      for (const result of results) {
         if (result.status === "rejected") {
-          const inbox = sharedInboxes[index];
-          console.error("Error sending to inbox:", inbox);
+          console.error("Error sending a shared inbox announcement");
           console.error(result.reason);
         }
       }
@@ -1543,7 +1550,10 @@ export class GraffitiDecentralized implements Graffiti {
     } = metadata;
     const allowedTickets = MESSAGE_DATA_ALLOWED_TICKETS_KEY in metadata
       ? metadata[MESSAGE_DATA_ALLOWED_TICKETS_KEY] : undefined;
-    const resultBase = {
+    if (allowedTickets && recipient !== object.actor) {
+      return { error: new Error("Only the author can read the complete allowed list"), retryable: false };
+    }
+    const resultBase: SingleEndpointQueryResult<Schema> = {
       kind: metadata[RECORD_KIND_KEY],
       messageId,
       object,

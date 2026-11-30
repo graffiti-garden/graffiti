@@ -58,6 +58,11 @@ vi.mock("openid-client", async (importOriginal) => ({
   ...await importOriginal<typeof import("openid-client")>(),
 }));
 
+vi.mock("./1-services/shared-inbox/transport", async importOriginal => {
+  if (process.env.GRAFFITI_TEST_QE_ENDPOINT) return importOriginal();
+  return import("../test/shared-transport");
+});
+
 describe("GraffitiDecentralized Tests", () => {
   const environment = new DecentralizedTestEnvironment();
   const handles = decentralizedTestUsers.map((user) => user.handle);
@@ -152,6 +157,35 @@ describe("GraffitiDecentralized Tests", () => {
   readCacheTests(() => useGraffiti(), () => sessions);
   publicationPinIntegrationTests(environment, () => useGraffiti(), () => sessions);
   unpinCleanupIntegrationTests(environment, () => useGraffiti(), () => sessions);
+
+  test("filters encrypted candidates on the multi-channel view and isolates URL lookups from replies", async () => {
+    const writer = useGraffiti();
+    const reader = useGraffiti();
+    const [a, b, other] = Array.from({ length: 3 }, () => crypto.randomUUID());
+    const session = sessions[0];
+    const object = await writer.post({ value: { n: 9 }, channels: [a, b, other] }, session);
+    const reply = await writer.post({ value: { n: 5 }, channels: [object.url] }, session);
+    const schema = { properties: {
+      channels: { type: "array", minItems: 2 }, value: { properties: { n: { minimum: 7 } } },
+    } } as const;
+    const found = [];
+    for await (const entry of reader.discover([a, b], schema)) {
+      if (entry.error) throw entry.error;
+      found.push(entry.object);
+    }
+    expect(found).toEqual([{ ...object, channels: [a, b] }]);
+    for await (const entry of reader.discover([a, a], schema)) throw entry.error ?? new Error("Unexpected match");
+    expect(await reader.get(object.url, {})).toEqual({ ...object, channels: [] });
+    const replies = [];
+    for await (const entry of reader.discover([object.url], {})) {
+      if (entry.error) throw entry.error;
+      replies.push(entry.object.url);
+    }
+    expect(replies).toEqual([reply.url]);
+    await writer.delete(reply.url, session);
+    await writer.delete(object.url, session);
+  });
+
 
   test("encodes the record kind in announcement metadata", async () => {
     const writer = useGraffiti();
