@@ -1,5 +1,4 @@
 import { CompactEncrypt, compactDecrypt, exportJWK, generateKeyPair, importJWK, base64url, type JWK } from "jose";
-import { encode } from "@ipld/dag-cbor";
 import { personalInboxId } from "./personal-inbox-format";
 
 const KEY_FILE = "graffiti-personal-inbox-key-v1";
@@ -23,7 +22,9 @@ async function readRecovery(id: string, recovery: string) {
 // The OAuth bearer is high entropy. Separate domains bind local cursors and
 // cached credentials to one inbox and grant without sending either to the issuer.
 export async function sessionSecret(purpose: string, endpoint: string, token: string) {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", encode([purpose, endpoint, token]).slice()));
+  const key = await crypto.subtle.importKey("raw", text.encode(token), "HKDF", false, ["deriveBits"]);
+  const domain = { name: "HKDF", hash: "SHA-256", salt: text.encode(endpoint), info: text.encode(purpose) };
+  return new Uint8Array(await crypto.subtle.deriveBits(domain, key, 256));
 }
 
 async function selectRecovery(): Promise<string> {

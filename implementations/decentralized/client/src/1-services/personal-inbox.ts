@@ -101,7 +101,7 @@ export class PersonalInbox {
   async read(
     endpoint: Endpoint, mode: "query" | "export", request: PersonalFilter | { cursor?: string },
     token: string | null | undefined, readPage: ReadPage, signal?: AbortSignal,
-  ): Promise<Page> {
+  ): Promise<Page & { waitTil: number | undefined }> {
     if (!token) throw new GraffitiErrorUnauthorized("Personal inbox reads require owner authorization");
     const secret = await sessionSecret(CURSOR, endpoint.url, token);
     let filter = "tags" in request ? request : undefined;
@@ -145,6 +145,6 @@ export class PersonalInbox {
     }
     const cursor = await new CompactEncrypt(encode({ mode, next: page.cursor, ...(filter && { filter }) }))
       .setProtectedHeader({ typ: CURSOR, alg: "dir", enc: "A256GCM" }).encrypt(secret);
-    return { ...page, results, cursor };
+    return { ...page, results, cursor, waitTil: page.waitTil };
   }
 }

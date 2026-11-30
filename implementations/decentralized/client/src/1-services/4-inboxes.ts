@@ -1,8 +1,8 @@
-import { PersonalInbox } from "./personal-inbox";
-import { personalEndpoint } from "./personal-inbox-format";
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
+import { PersonalInbox } from "./personal-inbox";
+import { personalEndpoint } from "./personal-inbox-format";
 import {
   type infer as infer_,
   string,
@@ -21,15 +21,11 @@ import {
 // are handled by the caller; this client has no persistent state.
 const INBOX_REQUEST_TIMEOUT_MS = 30_000;
 
-export class Inboxes {
-  constructor(private readonly personal = new PersonalInbox()) {}
-
+class HttpInboxes {
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
   async send(inboxUrl: string, message: Message<{}>): Promise<string> {
     verifyHTTPSEndpoint(inboxUrl);
-    const endpoint = personalEndpoint(inboxUrl);
-    if (endpoint) message = await this.personal.seal(endpoint, message);
     const url = `${inboxUrl}/send`;
 
     const response = await fetchWithErrorHandling(url, {
@@ -73,8 +69,6 @@ export class Inboxes {
     inboxToken?: string | null,
     signal?: AbortSignal,
   ) {
-    const personal = personalEndpoint(inboxUrl);
-    if (personal) return this.personal.read(personal, "query", query, inboxToken, this.exportPage, signal);
     return this.fetchPage(inboxUrl, "query", query, inboxToken, signal);
   }
 
@@ -84,13 +78,8 @@ export class Inboxes {
     cursor?: string,
     signal?: AbortSignal,
   ) {
-    const personal = personalEndpoint(inboxUrl);
-    if (personal) return this.personal.read(personal, "export", { cursor }, inboxToken, this.exportPage, signal);
-    return this.exportPage(inboxUrl, inboxToken, cursor, signal);
+    return this.fetchPage(inboxUrl, "export", cursor === undefined ? {} : { cursor }, inboxToken, signal);
   }
-
-  private exportPage = (endpoint: string, token: string, cursor?: string, signal?: AbortSignal) =>
-    this.fetchPage(endpoint, "export", cursor === undefined ? {} : { cursor }, token, signal);
 
   private async fetchPage(
     inboxUrl: string,
@@ -180,3 +169,30 @@ export const MessageResultSchema = strictObject({
   hasMore: boolean(),
   cursor: string(),
 });
+
+/** The personal service selects its recipient by endpoint before the transport sees any tags. */
+export class Inboxes extends HttpInboxes {
+  private readonly personal = new PersonalInbox();
+  private readonly readPage = (...args: Parameters<HttpInboxes["export"]>) => super.export(...args);
+
+  override async send(...args: Parameters<HttpInboxes["send"]>) {
+    const [url, message] = args;
+    const endpoint = personalEndpoint(url);
+    if (!endpoint) return super.send(...args);
+    return super.send(url, await this.personal.seal(endpoint, message));
+  }
+
+  override query(...args: Parameters<HttpInboxes["query"]>) {
+    const [url, query, token, signal] = args;
+    const endpoint = personalEndpoint(url);
+    if (!endpoint) return super.query(...args);
+    return this.personal.read(endpoint, "query", query, token, this.readPage, signal);
+  }
+
+  override export(...args: Parameters<HttpInboxes["export"]>) {
+    const [url, token, cursor, signal] = args;
+    const endpoint = personalEndpoint(url);
+    if (!endpoint) return super.export(...args);
+    return this.personal.read(endpoint, "export", { cursor }, token, this.readPage, signal);
+  }
+}

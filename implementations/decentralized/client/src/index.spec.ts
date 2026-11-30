@@ -94,8 +94,8 @@ describe("GraffitiDecentralized Tests", () => {
   });
 
   // Service tests
-  personalInboxTests(environment);
   didTests();
+  personalInboxTests(environment);
   storageBucketTests(
     decentralizedTestUsers[0].bucketEndpoint,
     decentralizedTestUsers[0].token,
