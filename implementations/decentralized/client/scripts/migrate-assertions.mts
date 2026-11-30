@@ -128,6 +128,13 @@ export async function migrateAssertions(configuration: unknown, journal: string,
     if (typeof value !== "string" || new URL(value).protocol !== "https:") throw new Error("Missing HTTPS service " + id);
     return value;
   }
+  function personalDestination(document: typeof myDoc) {
+    const url = endpoint(document, DID_SERVICE_ID_GRAFFITI_PERSONAL_INBOX, DID_SERVICE_TYPE_GRAFFITI_INBOX);
+    // The installed provider can require a particular personal-endpoint format.
+    // Only the historical reader deliberately uses the frozen source dialect.
+    const provider: Inboxes & { personalEndpoint?(url: string): string } = inboxes;
+    return provider.personalEndpoint ? provider.personalEndpoint(url) : url;
+  }
   function token(url: string) {
     if (!Object.hasOwn(tokens, url) || !tokens[url]) throw new Error("Missing credential for configured service " + url);
     return tokens[url];
@@ -136,7 +143,7 @@ export async function migrateAssertions(configuration: unknown, journal: string,
   if (oldDoc.id !== actor) throw new Error("Historical DID document belongs to a different actor");
   const oldPersonal = endpoint(oldDoc, DID_SERVICE_ID_GRAFFITI_PERSONAL_INBOX, DID_SERVICE_TYPE_GRAFFITI_INBOX);
   const oldBucket = endpoint(oldDoc, DID_SERVICE_ID_GRAFFITI_STORAGE_BUCKET, DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET);
-  const personal = endpoint(myDoc, DID_SERVICE_ID_GRAFFITI_PERSONAL_INBOX, DID_SERVICE_TYPE_GRAFFITI_INBOX);
+  const personal = personalDestination(myDoc);
   const bucket = endpoint(myDoc, DID_SERVICE_ID_GRAFFITI_STORAGE_BUCKET, DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET);
   const shared = (myDoc.service ?? [])
     .filter(s => s.type === DID_SERVICE_TYPE_GRAFFITI_INBOX && s.id.startsWith(DID_SERVICE_ID_GRAFFITI_SHARED_INBOX_PREFIX) &&
@@ -156,7 +163,7 @@ export async function migrateAssertions(configuration: unknown, journal: string,
         if (recipient === actor) continue;
         const target = await dids.resolve(recipient);
         if (target.id !== recipient) throw new Error("Recipient DID mismatch");
-        await inboxes.send(endpoint(target, DID_SERVICE_ID_GRAFFITI_PERSONAL_INBOX, DID_SERVICE_TYPE_GRAFFITI_INBOX), {
+        await inboxes.send(personalDestination(target), {
           o: maskGraffitiObject(object, [], recipient), t: await tagsFor(recipient), m: encode({ ...meta, a: plan.tickets![i] }),
         });
       }

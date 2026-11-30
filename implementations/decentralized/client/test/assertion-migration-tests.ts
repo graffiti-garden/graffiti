@@ -1,7 +1,7 @@
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, onTestFinished, test, vi } from "vitest";
 import { encode, decode } from "@ipld/dag-cbor";
 import { getPublicKeyAsync, signAsync } from "@noble/ed25519";
 import { randomBytes } from "@noble/hashes/utils.js";
@@ -95,6 +95,20 @@ export function assertionMigrationTests(getSessions: () => ReturnType<Sessions["
         ] },
         tokens: Object.fromEntries(destinations.map(service => [service.serviceEndpoint, service.token])),
       };
+      // Exercise the installed provider's hook, including providers which reject
+      // a declared personal inbox before any announcement can be disclosed.
+      const original = Object.getOwnPropertyDescriptor(Inboxes.prototype, "personalEndpoint");
+      const checkRole = vi.fn(function (this: Inboxes, url: string): string {
+        return original ? original.value.call(this, url) : url;
+      });
+      Object.defineProperty(Inboxes.prototype, "personalEndpoint", { configurable: true, value: checkRole });
+      onTestFinished(() => {
+        if (original) Object.defineProperty(Inboxes.prototype, "personalEndpoint", original);
+        else Reflect.deleteProperty(Inboxes.prototype, "personalEndpoint");
+      });
+      const rejected = new Error("Unsupported personal endpoint");
+      checkRole.mockImplementationOnce(() => { throw rejected; });
+      await expect(migrateAssertions(config, journal)).rejects.toBe(rejected);
       const publicSource = await oldPost();
       const privateSource = await oldPost([reader.actor, owner.actor]);
       const lines: string[] = [];
@@ -104,6 +118,9 @@ export function assertionMigrationTests(getSessions: () => ReturnType<Sessions["
       } finally { pin.mockRestore(); }
       await migrateAssertions(config, journal, line => lines.push(line));
 
+      expect(checkRole).toHaveBeenCalledWith(writer.personalInbox.serviceEndpoint);
+      expect(checkRole).toHaveBeenCalledWith(recipient.personalInbox.serviceEndpoint);
+      expect(checkRole).not.toHaveBeenCalledWith(oldPersonal);
       const mapping = new Map<string, string>(lines.map(s => JSON.parse(s)).filter(s => s.newUrl).map(s => [s.oldUrl, s.newUrl]));
       expect(mapping.size).toBe(2);
       const publicUrl = mapping.get(publicSource.url)!;

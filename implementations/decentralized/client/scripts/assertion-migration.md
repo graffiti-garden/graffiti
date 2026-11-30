@@ -4,7 +4,7 @@ Run this once per author from a source checkout of this revision. Install the re
 
 The source is the author's complete personal-inbox export together with the original bucket bytes. The author copy provides the names and recipient tickets needed to check each old Ed25519 channel signature and each allowed-list entry. An ordinary recipient copy, masked public announcement or bucket dump alone cannot recover this information. The command needs the owner's existing OAuth bearer tokens for personal export and pinning, bucket writes and each shared inbox's pins. Historical channel signatures are checked with the public key derived from each channel name.
 
-Put the original personal-inbox bearer in `sourceToken` and the destination services’ operation credentials in `tokens`. For an encrypted destination, use the complete client-side credential produced by its normal authorization or recovery flow. Put these values in a private JSON file. Give the file and journal access only to the operator. The old export receives only the original personal-inbox bearer.
+Put the original personal-inbox bearer in `sourceToken` and the destination services’ operation credentials in `tokens`. For an encrypted destination, use the complete client-side credential produced by its normal authorization or recovery flow. Put these values in a private JSON file. Give the file and journal access only to the operator. The old export receives only the original personal-inbox bearer. The installed personal-inbox client validates each destination endpoint before receiving any announcement.
 
 ```json
 {
