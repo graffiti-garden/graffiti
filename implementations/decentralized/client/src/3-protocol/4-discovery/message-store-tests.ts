@@ -8,15 +8,14 @@ import {
   type MessageStore,
   type CacheQueryValue,
 } from "./message-store";
-import { PINNED_BY_ME_KEY, type LabeledMessageBase } from "../../1-services/4-inboxes";
+import { PINNED_BY_ME_KEY, type InboxMessageBase } from "../../1-services/4-inboxes";
 
 const inboxUrl = "https://example.test/inbox";
 const queryKey = "test-query";
 
-function message(index: number): LabeledMessageBase {
+function message(index: number): InboxMessageBase {
   return {
     id: `message-${index}`,
-    l: 1,
     m: {
       t: [new Uint8Array([index % 256])],
       m: new Uint8Array([1, 2, 3]),
@@ -68,13 +67,11 @@ export function inboxCacheTests() {
       const store = await createMessageStore();
       const query = await seed(store, 300);
       const firstReplay = replayQuery(store, inboxUrl, queryKey, query);
-      const updated = message(299);
-      updated.l = 2;
-      const write = store.setMessage(inboxUrl, updated.id, updated);
+      const remove = store.deleteMessage(inboxUrl, "message-299");
 
-      expect((await firstReplay)[299].l).toBe(1);
-      await write;
-      expect((await replayQuery(store, inboxUrl, queryKey, query))[299].l).toBe(2);
+      expect((await firstReplay)[299]).toEqual(message(299));
+      await remove;
+      await expect(replayQuery(store, inboxUrl, queryKey, query)).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
     });
 
     test("does not retain account-specific pin state in the shared message cache", async () => {
@@ -87,7 +84,7 @@ export function inboxCacheTests() {
       // Another account can replay these bodies, but must not inherit this pin.
       expect(await replayQuery(store, inboxUrl, queryKey, query)).toEqual([original]);
       expect(pinned[PINNED_BY_ME_KEY]).toBe(true);
-      await store.setMessage(inboxUrl, original.id, { ...original, [PINNED_BY_ME_KEY]: false });
+      await store.setMessages(inboxUrl, [{ ...original, [PINNED_BY_ME_KEY]: false }]);
       expect(await store.getMessage(inboxUrl, original.id)).toEqual(original);
     });
 
@@ -111,25 +108,24 @@ export function inboxCacheTests() {
       // Expiring a query must not erase a message still referenced by Graffiti.
       await store.deleteQuery(queryKey);
       expect(await store.getMessage(inboxUrl, messageId)).toEqual(message(0));
-      // Labels are mutable server metadata; the announcement body is immutable.
-      const relabeled = { ...message(0), l: 42 };
-      await store.setMessages(inboxUrl, [relabeled]);
-      expect(await store.getMessage(inboxUrl, messageId)).toEqual(relabeled);
+      // Repeating the same immutable announcement is harmless.
+      const repeated = message(0);
+      await store.setMessages(inboxUrl, [repeated]);
+      expect(await store.getMessage(inboxUrl, messageId)).toEqual(repeated);
       const changed = message(0);
       changed.m.o.value.index = -1;
       await expect(storeQueryPage(store, inboxUrl, queryKey, undefined, {
         messages: [changed], cursor: "changed-body", hasMore: false,
       })).rejects.toThrow("Inbox changed an existing announcement");
       expect(await store.getQuery(queryKey)).toBeUndefined();
-      expect(await store.getMessage(inboxUrl, messageId)).toEqual(relabeled);
+      expect(await store.getMessage(inboxUrl, messageId)).toEqual(repeated);
     });
 
-    test.each(["deleted", "null"])("invalidates a %s cached message", async (kind) => {
+    test("invalidates a missing cached message", async () => {
       const store = await createMessageStore();
       const query = await seed(store, 129);
       const messageId = "message-128";
-      if (kind === "deleted") await store.deleteMessage(inboxUrl, messageId);
-      else await store.setMessage(inboxUrl, messageId, null);
+      await store.deleteMessage(inboxUrl, messageId);
 
       // Missing payloads invalidate their history rather than looking like
       // an empty result.
@@ -141,7 +137,7 @@ export function inboxCacheTests() {
     test("rejects failed reads without partial results", async () => {
       const store = await createMessageStore();
       const query = await seed(store, 129);
-      caches("graffiti-inbox-messages-v1").match.mockRejectedValueOnce(new DOMException("Read failed", "AbortError"));
+      caches("graffiti-inbox-messages-v2").match.mockRejectedValueOnce(new DOMException("Read failed", "AbortError"));
 
       await expect(replayQuery(store, inboxUrl, queryKey, query)).rejects.toMatchObject({
         name: "AbortError",
@@ -153,7 +149,7 @@ export function inboxCacheTests() {
       const store = await createMessageStore();
       const previous = await seed(store, 1);
       const page = { messages: [message(1), message(2)], cursor: "next-page", hasMore: false };
-      caches("graffiti-inbox-messages-v1").put.mockRejectedValueOnce(
+      caches("graffiti-inbox-messages-v2").put.mockRejectedValueOnce(
         new DOMException("Cache full", "QuotaExceededError"),
       );
 

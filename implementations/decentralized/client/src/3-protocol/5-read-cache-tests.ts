@@ -3,7 +3,6 @@ import { GraffitiErrorNotFound, GraffitiErrorSchemaMismatch, type GraffitiSessio
 import { mockCacheStorage } from "./4-discovery/cache-tests";
 import { GraffitiDecentralized } from "./5-graffiti";
 import { StorageBuckets } from "../1-services/3-storage-buckets";
-import { Inboxes } from "../1-services/4-inboxes";
 
 export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSessions: () => GraffitiSession[]) {
   describe("Read caching", () => {
@@ -70,8 +69,10 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         // validating a different announcement of the same key before deletion.
         read = vi.spyOn(StorageBuckets.prototype, "get").mockImplementation(async function (this: StorageBuckets, ...args) {
           const bytes = await original.apply(this, args);
-          fetched = true;
-          await blocked;
+          if (!fetched) {
+            fetched = true;
+            await blocked;
+          }
           return bytes;
         });
         const pending = reader.get<{}>(posted, {});
@@ -100,7 +101,7 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         await writer.getMedia(url, {}, { session: owner });
         // Dropping query history must leave shared payloads available to
         // verified getters, even in another instance.
-        caches("graffiti-inbox-queries-v1").entries.clear();
+        caches("graffiti-inbox-queries-v2").entries.clear();
         const calls: { url: string; cache?: RequestCache }[] = [];
         globalThis.fetch = (input, init) => {
           calls.push({ url: String(input), cache: init?.cache });
@@ -173,7 +174,7 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         expect(requests.length).toBeGreaterThan(0);
       } finally { globalThis.fetch = original; }
     });
-    test("keeps a storage-observed deletion when remote labeling fails", async () => {
+    test("keeps a storage-observed deletion in the cache", async () => {
       const writer = useGraffiti();
       const reader = useGraffiti();
       const session = useSessions()[0];
@@ -181,20 +182,14 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
       const posted = await writer.post<{}>({ value: {}, channels }, session);
       const storage = vi.spyOn(StorageBuckets.prototype, "get")
         .mockRejectedValue(new GraffitiErrorNotFound("Object was deleted"));
-      const labeling = vi.spyOn(Inboxes.prototype, "label")
-        .mockRejectedValue(new Error("Label request failed"));
-      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
         expect((await collect(reader.discover<{}>(channels, {}, { session }))).objects).toEqual([]);
-        expect(labeling).toHaveBeenCalled();
         storage.mockRestore();
-        // A known deletion must remain deleted locally even if the server
-        // label was never updated and old storage bytes become available again.
+        // Deletion evidence is local; no remote label is needed even if
+        // old storage bytes become available again.
         expect((await collect(reader.discover<{}>(channels, {}, { session, refresh: false }))).objects).toEqual([]);
       } finally {
         storage.mockRestore();
-        labeling.mockRestore();
-        errors.mockRestore();
         await writer.delete(posted, session);
       }
     });

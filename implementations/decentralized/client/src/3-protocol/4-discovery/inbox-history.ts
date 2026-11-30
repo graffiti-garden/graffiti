@@ -17,12 +17,12 @@ import {
   union,
 } from "zod/mini";
 import {
-  LABELED_MESSAGE_MESSAGE_KEY,
+  INBOX_MESSAGE_MESSAGE_KEY,
   MESSAGE_OBJECT_KEY,
+  PINNED_BY_ME_KEY,
 } from "../../1-services/4-inboxes";
 import type {
-  LabeledMessageBase,
-  LabeledMessage,
+  InboxMessage,
   Message,
 } from "../../1-services/4-inboxes";
 import {
@@ -75,31 +75,6 @@ export class InboxHistory {
 
   send(inboxUrl: string, message: Message<{}>): Promise<string> {
     return this.http.send(inboxUrl, message);
-  }
-
-  async get(
-    inboxUrl: string,
-    messageId: string,
-    inboxToken?: string | null,
-  ): Promise<LabeledMessageBase | null> {
-    const store = await this.store;
-    const cached = await store.getMessage(inboxUrl, messageId);
-    if (cached !== undefined) return cached;
-    const message = await this.http.get(inboxUrl, messageId, inboxToken);
-    await store.setMessage(inboxUrl, messageId, message);
-    return message;
-  }
-
-  async label(
-    inboxUrl: string,
-    messageId: string,
-    label: number,
-    inboxToken?: string | null,
-  ): Promise<void> {
-    await this.http.label(inboxUrl, messageId, label, inboxToken);
-    const store = await this.store;
-    const message = await store.getMessage(inboxUrl, messageId);
-    if (message) await store.setMessage(inboxUrl, messageId, { ...message, l: label });
   }
 
   protected async withQueryLock<T>(
@@ -183,9 +158,16 @@ export class InboxHistory {
       return this.http.query(inboxUrl, { tags: source.tags, schema: source.schema }, inboxToken, signal);
     };
 
+    type Page = {
+      query: CacheQueryValue;
+      // Per-message pinnedByMe stay out of the shared cache because
+      // they are account-specific. Reattach them on replay to skip
+      // redundant pins. Absent when this page is reused from cache.
+      pinnedByMe?: Map<string, boolean>;
+    };
     // Advance one page at most. Recheck the cache under the lock so a tab
     // waiting for another tab's fetch can reuse its result.
-    const fetchPage = async (signal?: AbortSignal): Promise<CacheQueryValue> => {
+    const fetchPage = async (signal?: AbortSignal): Promise<Page> => {
       while (true) {
         signal?.throwIfAborted();
         const step = await this.withQueryLock(
@@ -245,17 +227,17 @@ export class InboxHistory {
             }
 
             const { results, hasMore, cursor } = batch;
-            const labeledMessages: LabeledMessage<Schema>[] = results.map(
+            const messages: InboxMessage<Schema>[] = results.map(
               (result) => {
                 const object =
-                  result[LABELED_MESSAGE_MESSAGE_KEY][MESSAGE_OBJECT_KEY];
+                  result[INBOX_MESSAGE_MESSAGE_KEY][MESSAGE_OBJECT_KEY];
                 if (!validator(object)) {
                   throw new Error("Server returned data that does not match schema");
                 }
                 return {
                   ...result,
-                  [LABELED_MESSAGE_MESSAGE_KEY]: {
-                    ...result[LABELED_MESSAGE_MESSAGE_KEY],
+                  [INBOX_MESSAGE_MESSAGE_KEY]: {
+                    ...result[INBOX_MESSAGE_MESSAGE_KEY],
                     [MESSAGE_OBJECT_KEY]: object,
                   },
                 };
@@ -268,13 +250,17 @@ export class InboxHistory {
               messageIdsCacheKey,
               query,
               {
-                messages: labeledMessages,
+                messages: messages,
                 cursor,
                 hasMore,
                 waitTil: batch.waitTil,
               },
             );
-            return { query };
+            const pinnedByMe = new Map<string, boolean>();
+            for (const { id, [PINNED_BY_ME_KEY]: pinned } of results) {
+              if (pinned !== undefined) pinnedByMe.set(id, pinned);
+            }
+            return { query, pinnedByMe };
           },
           signal,
         );
@@ -290,19 +276,16 @@ export class InboxHistory {
           await waitFor(step.waitTil);
           continue;
         }
-        return step.query;
+        return step;
       }
     };
 
-    type PageResult = { query: CacheQueryValue } | { error: unknown };
+    type PageResult = Page | { error: unknown };
     let nextPage: Promise<PageResult> | undefined;
     while (true) {
       const result = nextPage
         ? await nextPage
-        : await fetchPage().then(
-            (query) => ({ query }),
-            (error) => ({ error }),
-          );
+        : await fetchPage().catch((error: unknown) => ({ error }));
       nextPage = undefined;
       if ("error" in result) throw result.error;
 
@@ -325,15 +308,15 @@ export class InboxHistory {
       if (query.hasMore) {
         // The caller may close before awaiting this request; handle rejection
         // here so an aborted prefetch does not become unhandled.
-        nextPage = fetchPage(prefetchController.signal).then(
-          (query) => ({ query }),
-          (error) => ({ error }),
-        );
+        nextPage = fetchPage(prefetchController.signal).catch((error: unknown) => ({ error }));
       }
       let consumedPage = false;
       try {
         for (const message of messages) {
-          yield message as LabeledMessage<Schema>;
+          const pinned = result.pinnedByMe?.get(message.id);
+          yield (pinned === undefined
+            ? message
+            : { ...message, [PINNED_BY_ME_KEY]: pinned }) as InboxMessage<Schema>;
         }
         consumedPage = true;
       } finally {
@@ -408,7 +391,7 @@ const CursorSchema = strictObject({
 
 export interface MessageStream<
   Schema extends JSONSchema,
-> extends AsyncGenerator<LabeledMessage<Schema>, string> {}
+> extends AsyncGenerator<InboxMessage<Schema>, string> {}
 
 async function waitFor(waitTil?: number) {
   if (waitTil !== undefined) {
