@@ -112,6 +112,8 @@ describe("GraffitiDecentralized Tests", () => {
   channelAttestationTests();
   allowedAttestationTests();
 
+  assertionMigrationTests(() => sessions.map(session => sessionMethods.resolveSession(session)));
+
   // Protocol tests
   handleTests(handles[0]);
   test("accepts layered Graffiti URL addendums for object and media lookups and deletion", async () => {
@@ -373,8 +375,6 @@ describe("GraffitiDecentralized Tests", () => {
     sessions[1] = await login(handles[1], "fresh-authorization");
     expect((await completed).state).toBe("fresh-authorization");
   });
-
-  assertionMigrationTests(() => sessions.map(session => sessionMethods.resolveSession(session)));
 
   // How to log in/out vvv
   async function login(handle: string, state?: string) {

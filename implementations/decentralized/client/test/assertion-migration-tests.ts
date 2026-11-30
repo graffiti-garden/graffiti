@@ -116,7 +116,9 @@ export function assertionMigrationTests(getSessions: () => ReturnType<Sessions["
       try {
         await expect(migrateAssertions(config, journal, line => lines.push(line))).rejects.toThrow("could not be migrated");
       } finally { pin.mockRestore(); }
-      await migrateAssertions(config, journal, line => lines.push(line));
+      await migrateAssertions(config, journal, line => lines.push(line)).catch(error => {
+        throw new Error(lines.join("\n"), { cause: error });
+      });
 
       expect(checkRole).toHaveBeenCalledWith(writer.personalInbox.serviceEndpoint);
       expect(checkRole).toHaveBeenCalledWith(recipient.personalInbox.serviceEndpoint);
