@@ -374,6 +374,8 @@ describe("GraffitiDecentralized Tests", () => {
     expect((await completed).state).toBe("fresh-authorization");
   });
 
+  assertionMigrationTests(() => sessions.map(session => sessionMethods.resolveSession(session)));
+
   // How to log in/out vvv
   async function login(handle: string, state?: string) {
     const actor = await handleMethods.handleToActor(handle);
@@ -457,5 +459,3 @@ inboxCacheTests();
 verificationStateTests();
 
 discoveryAsyncTests();
-
-assertionMigrationTests();
