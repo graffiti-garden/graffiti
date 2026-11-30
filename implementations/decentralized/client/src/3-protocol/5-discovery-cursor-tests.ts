@@ -25,10 +25,10 @@ export function discoveryCursorTests() {
       const continueQuery = vi.spyOn(graffiti.inboxService, "continueQuery");
       const cursor = JSON.parse(await finishDiscovery(graffiti.discover([channel], {})));
       // Both layers can retain progress tied to the old routing tags.
-      if (level === "discovery") cursor.protocol = 5;
+      if (level === "discovery") cursor.protocol = 6;
       else {
         const checkpoint = JSON.parse(cursor.cursors[inboxEndpoint]);
-        cursor.cursors[inboxEndpoint] = JSON.stringify({ ...checkpoint, version: 5 });
+        cursor.cursors[inboxEndpoint] = JSON.stringify({ ...checkpoint, version: 6 });
       }
       query.mockClear();
       await expect(finishDiscovery(graffiti.continueDiscover(JSON.stringify(cursor), { refresh: false })))

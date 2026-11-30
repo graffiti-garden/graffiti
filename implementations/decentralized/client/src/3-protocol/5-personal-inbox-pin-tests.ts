@@ -1,3 +1,4 @@
+import { inboxRoutes, publicInboxTag } from "../1-services/inbox-routes";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectStream } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
@@ -22,7 +23,7 @@ class PersonalPinGraffiti extends GraffitiDecentralized {
   async announcement(id: string, pinned = false) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { id }, channels: [channel] }, author);
     const message: InboxMessage<{}> = { id, [PINNED_BY_ME_KEY]: pinned,
-      m: { o: encoded.object, t: encoded.tags, m: dagCborEncode({ k: id }) } };
+      m: { o: encoded.object, t: await Promise.all(inboxRoutes(encoded.object).map(route => publicInboxTag(route))), m: dagCborEncode({ k: id }) } };
     return { message, bytes: encoded.objectBytes };
   }
 }

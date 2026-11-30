@@ -228,7 +228,7 @@ export async function queryMessages(
     `WITH message_candidates AS (
       SELECT DISTINCT t.message_seq
       FROM inbox_message_tags t
-      WHERE t.inbox_seq = ? AND t.tag IN (SELECT unhex(value) FROM json_each(?))
+      WHERE t.inbox_seq = ? AND t.tag IN (${tags.map(() => "?").join(", ")})
         AND t.message_seq > ?
       ORDER BY t.message_seq ASC
     )
@@ -252,7 +252,7 @@ export async function queryMessages(
 
   const bindings = [
     inboxSeq,
-    JSON.stringify(tags.map(tag => tag.toHex())),
+    ...tags,
     sinceSeq,
     ...(accountId ? [accountId] : []),
     limit + 1,

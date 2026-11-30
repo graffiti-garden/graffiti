@@ -20,6 +20,7 @@
   },
   "files": [
     "src",
+    "scripts",
     "dist",
     "package.json",
     "LICENSE"
@@ -27,6 +28,7 @@
   "author": "Theia Henderson",
   "license": "GPL-3.0-or-later",
   "scripts": {
+    "migrate:assertions": "esbuild scripts/migrate-assertions.mts --bundle --packages=external --platform=node --format=esm --outfile=node_modules/.cache/graffiti/migrate-assertions.mjs && node node_modules/.cache/graffiti/migrate-assertions.mjs",
     "check": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "test:watch": "vitest --watch",
