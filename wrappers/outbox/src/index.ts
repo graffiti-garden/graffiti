@@ -19,7 +19,7 @@ import {
   type JSONSchema,
 } from "@graffiti-garden/api";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
-import pLimit from "p-limit";
+import { PublicationQueue } from "./publication-queue.js";
 import { OutboxStore } from "./store.js";
 import { UnloadWarning } from "./unload-warning.js";
 
@@ -68,8 +68,12 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
   private readonly store: OutboxStore<Prepared>;
   private readonly gracePeriod: number;
   private readonly sessions = new Map<string, GraffitiSession>();
-  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly uploads = pLimit(4);
+  private readonly uploads = new PublicationQueue(async (url, actor) => {
+    // Resolve credentials when the upload starts, not when it was scheduled.
+    const session = this.sessions.get(actor);
+    if (session)
+      await this.store.lock(url, () => this.publish(url, session, true));
+  });
   private readonly unloadWarning = new UnloadWarning();
   readonly sessionEvents: Graffiti["sessionEvents"];
   login: Graffiti["login"];
@@ -124,27 +128,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
 
   private schedule({ url, actor }: GraffitiObjectBase, due: number) {
     this.unloadWarning.add(url);
-    if (this.timers.has(url)) return;
-    this.timers.set(
-      url,
-      setTimeout(
-        () => {
-          this.timers.delete(url);
-          void this.uploads(async () => {
-            // Check at execution time: this job may have waited behind other
-            // uploads while the actor logged out or signed in again.
-            const session = this.sessions.get(actor);
-            if (session)
-              await this.store.lock(url, () =>
-                this.publish(url, session, true),
-              );
-          }).catch((error) => {
-            console.error("Graffiti background publication failed", error);
-          });
-        },
-        Math.max(0, due - Date.now()),
-      ),
-    );
+    this.uploads.add(url, actor, due);
   }
 
   post = async <Schema extends JSONSchema>(
@@ -171,8 +155,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     const pending = await this.store.get(url);
     if (pending && pending.post.object.actor !== session.actor)
       throw new GraffitiErrorForbidden();
-    clearTimeout(this.timers.get(url));
-    this.timers.delete(url);
+    this.uploads.remove(url);
     if (!pending) {
       this.unloadWarning.remove(url);
       if (!background) await this.options.graffiti.flush(url, session);
@@ -217,17 +200,17 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
       await this.resume(session);
       return this.store.lock(url, async () => {
         const pending = await this.store.get(url);
-        if (pending) {
-          if (pending.post.object.actor !== session.actor)
-            throw new GraffitiErrorForbidden();
-          await this.store.cancel(pending.post.object);
-          clearTimeout(this.timers.get(url));
-          this.timers.delete(url);
-          this.unloadWarning.remove(url);
-          return pending.post.object;
-        }
-        // Published objects are deleted directly by the implementation.
-        return this.options.graffiti.delete(url, session);
+        if (pending && pending.post.object.actor !== session.actor)
+          throw new GraffitiErrorForbidden();
+        const object = pending
+          ? pending.post.object
+          : await this.options.graffiti.delete(url, session);
+        // A reader may have seen the optimistic post without ever seeing its
+        // publication. It still needs a tombstone after a successful deletion.
+        await this.store.cancel(object);
+        this.uploads.remove(url);
+        this.unloadWarning.remove(url);
+        return object;
       });
     });
 

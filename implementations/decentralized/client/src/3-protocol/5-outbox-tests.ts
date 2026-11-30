@@ -54,6 +54,27 @@ export function outboxTests(
       },
     );
 
+    test("an optimistic reader sees deletion even when it missed publication", async () => {
+      const session = useSessions()[0];
+      const graffiti = wrap();
+      const channels = [crypto.randomUUID()];
+      const object = await graffiti.post({ value: {}, channels }, session);
+      const discovery = graffiti.discover(channels, {}, session);
+      expect(await discovery.next()).toMatchObject({ value: { object } });
+      const end = await discovery.next();
+      expect(end.done).toBe(true);
+      if (!end.done) throw new Error("Expected the discovery cursor");
+
+      // No backend query observes the object between publication and deletion.
+      await graffiti.flush(object.url, session);
+      await graffiti.delete(object, session);
+      const updates = graffiti.continueDiscover(end.value.cursor, session);
+      expect(await updates.next()).toMatchObject({
+        value: { object, tombstone: true },
+      });
+      expect((await updates.next()).done).toBe(true);
+    });
+
     test.each([false, true])(
       "preparation assigns the final identity without publishing (private: %s)",
       async (privateObject) => {

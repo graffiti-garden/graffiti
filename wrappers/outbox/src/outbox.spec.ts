@@ -430,6 +430,35 @@ describe("Outbox", () => {
     );
   });
 
+  test("canceling posts removes their waiting work while other uploads are stalled", async () => {
+    const { graffiti, local, postPrepared, cacheName } = setup();
+    const release = Promise.withResolvers<void>();
+    postPrepared.mockImplementation(async (...args) => {
+      await release.promise;
+      await local.postPrepared(...args);
+    });
+    const objects: GraffitiObjectBase[] = [];
+    for (let n = 0; n < 64; n++) {
+      objects.push(await graffiti.post({ value: { n }, channels: [] }, session));
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(postPrepared).toHaveBeenCalledTimes(4));
+    try {
+      for (const object of objects.slice(4)) await graffiti.delete(object, session);
+    } finally {
+      release.resolve();
+    }
+    const locks = vi.spyOn(OutboxStore.prototype, "lock");
+    await vi.waitFor(async () => {
+      expect(await new OutboxStore(cacheName).all()).toEqual([]);
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    // There must not be a second queue of obsolete jobs to drain. Apart from
+    // retaining memory, each one would acquire a lock and read Cache Storage.
+    expect(locks).not.toHaveBeenCalled();
+    expect(postPrepared).toHaveBeenCalledTimes(4);
+  });
+
   test("credentials are not cached and another actor cannot interfere with a queued post", async () => {
     const { graffiti, cacheName, postPrepared } = setup();
     const credentials = { ...session, token: "secret" };

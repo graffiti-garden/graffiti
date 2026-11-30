@@ -55,8 +55,11 @@ export class OutboxStore<Prepared extends PreparedPost> {
       await changes.set("clock", sequence);
       const result = await work(sequence);
       try {
+        // Implementations may return an explicit undefined allowed list;
+        // CBOR represents this by omitting the optional property.
+        const { allowed, ...publicObject } = object;
         await changes.set(`change:${sequence % HISTORY}`, {
-          object,
+          object: allowed === undefined ? publicObject : object,
           sequence,
           ...(tombstone ? { tombstone } : {}),
         });
