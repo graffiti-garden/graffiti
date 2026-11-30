@@ -85,6 +85,9 @@ export class DecentralizedTestEnvironment {
       "0007_rename_user_to_account.sql",
       "0008_session_kinds.sql",
       "0009_inbox_pins.sql",
+      "0010_remove_inbox_labels.sql",
+      "0011_inbox_arrival.sql",
+      "0012_inbox_retention.sql",
     ]) {
       const sql = await readFile(
         join(SERVER_ROOT, "migrations", migration),
@@ -95,9 +98,8 @@ export class DecentralizedTestEnvironment {
         .split(";")
         .map((statement) => statement.trim())
         .filter(Boolean);
-      for (const statement of statements) {
-        await database.prepare(statement).run();
-      }
+      // Match Wrangler: a migration, including any table rebuild, is atomic.
+      await database.batch(statements.map((statement) => database.prepare(statement)));
     }
 
     const now = Date.now();
@@ -148,6 +150,11 @@ export class DecentralizedTestEnvironment {
   async database() {
     if (!this.miniflare) throw new Error("Miniflare did not start");
     return this.miniflare.getD1Database("DB");
+  }
+
+  async collectExpiredMessages() {
+    if (!this.miniflare) throw new Error("Miniflare did not start");
+    return (await this.miniflare.getWorker()).scheduled({ cron: "17 * * * *" });
   }
 
   async storedR2ObjectExists(key: string): Promise<boolean> {

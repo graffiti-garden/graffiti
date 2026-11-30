@@ -1,7 +1,7 @@
 import { afterEach, assert, describe, expect, test, vi } from "vitest";
 import { InboxHistory } from "./inbox-history";
 import { createMessageStore } from "./message-store";
-import { Inboxes, LABELED_MESSAGE_LABEL_KEY } from "../../1-services/4-inboxes";
+import { Inboxes, PINNED_BY_ME_KEY, type InboxMessageBase } from "../../1-services/4-inboxes";
 import { GraffitiErrorUnauthorized } from "../../1-services/utilities";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { GraffitiErrorCursorExpired, type GraffitiObjectBase } from "@graffiti-garden/api";
@@ -11,7 +11,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
   describe("InboxHistory", async () => {
     const inboxes = new InboxHistory();
 
-    test("send, get", async () => {
+    test("send and query", async () => {
       const tags = [randomBytes(), randomBytes()];
       const metadata = randomBytes();
       const object: GraffitiObjectBase = {
@@ -33,19 +33,10 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
       };
       const messageId = await inboxes.send(inboxEndpoint, sending);
 
-      // Get the message back
-      const message = await inboxes.get(inboxEndpoint, messageId, inboxToken);
-      assert(message !== null);
-      expect(message.m).toEqual(sending);
-      expect(message.l).toEqual(0);
-
       const iterator = inboxes.query<{}>(inboxEndpoint, tags, {}, inboxToken);
 
       const result = await iterator.next();
       assert(!result.done);
-
-      // No label yet so it must be zero
-      expect(result.value.l).toEqual(0);
 
       expect(result.value.m.t).toEqual(tags);
       expect(result.value.m.o).toEqual(object);
@@ -53,22 +44,6 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
 
       const endResult = await iterator.next();
       expect(endResult.done).toBe(true);
-
-      // Label the message
-      await inboxes.label(inboxEndpoint, messageId, 42, inboxToken);
-
-      const iterator2 = inboxes.query<{}>(inboxEndpoint, tags, {}, inboxToken);
-
-      const result2 = await iterator2.next();
-      assert(!result2.done);
-      expect(result2.value.l).toEqual(42);
-      const endResult2 = await iterator2.next();
-      expect(endResult2.done).toBe(true);
-
-      const message2 = await inboxes.get(inboxEndpoint, messageId, inboxToken);
-      assert(message2 !== null);
-      expect(message2.m).toEqual(sending);
-      expect(message2.l).toEqual(42);
     });
 
     test("query with continue", async () => {
@@ -112,9 +87,6 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
         inboxes.query(inboxEndpoint, tags, {}, "invalid-token").next(),
       ).rejects.toThrowError(GraffitiErrorUnauthorized);
       await expect(
-        inboxes.label(inboxEndpoint, "1", 1, "invalid-token"),
-      ).rejects.toThrowError(GraffitiErrorUnauthorized);
-      await expect(
         inboxes.export(inboxEndpoint, "invalid-token").next(),
       ).rejects.toThrowError(GraffitiErrorUnauthorized);
     }, 30000);
@@ -137,10 +109,14 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
       expect(limited.status).toBe(429);
       const decoded = dagCborDecode(Buffer.from(cursor, "base64url")) as
         Record<string, unknown>;
+      // Bulk cleanup invalidates old histories, even before their age limit.
+      const { version, ...legacy } = decoded;
+      const oldCursor = Buffer.from(dagCborEncode({ ...legacy, waitTil: 0 })).toString("base64url");
       const expired = Buffer.from(dagCborEncode({ ...decoded, createdAt: 0, waitTil: 0 }))
         .toString("base64url");
       for (const [body, status] of [
         [{ cursor: "invalid-cursor" }, 410],
+        [{ cursor: oldCursor }, 410],
         [{ cursor: expired }, 410],
         [{ cursor: "" }, 400],
         [{ unexpected: true }, 400],
@@ -151,6 +127,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
         });
         expect(response.status).toBe(status);
       }
+      expect(version).toBe(1);
       const unauthorized = await fetch(`${inboxEndpoint}/query`, {
         method: "POST", headers: { ...headers, Authorization: "Bearer invalid-token" },
         body: dagCborEncode({ cursor }).slice(),
@@ -168,10 +145,11 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
         "Content-Type": "application/cbor",
         Authorization: `Bearer ${inboxToken}`,
       };
-      const encodeCursor = (createdAt: number, waitTil: number) =>
-        Buffer.from(dagCborEncode({ sinceSeq: 0, createdAt, waitTil })).toString("base64url");
+      const encodeCursor = (createdAt: number, waitTil: number, version: number | null = 1) =>
+        Buffer.from(dagCborEncode({ ...(version === null ? {} : { version }), sinceSeq: 0, createdAt, waitTil })).toString("base64url");
       for (const [body, status] of [
         [{ cursor: "invalid-cursor" }, 410],
+        [{ cursor: encodeCursor(Date.now(), 0, null) }, 410],
         [{ cursor: encodeCursor(0, 0) }, 410],
         [{ cursor: encodeCursor(Date.now(), Date.now() + 60_000) }, 429],
         [{ cursor: "" }, 400],
@@ -305,7 +283,6 @@ const message = {
     },
     m: new Uint8Array([2]),
   },
-  l: 0,
 };
 
 function cborResponse(value: unknown) {
@@ -314,7 +291,7 @@ function cborResponse(value: unknown) {
   });
 }
 
-function queryPage(results: (typeof message)[], cursor: string, hasMore = false) {
+function queryPage<T extends InboxMessageBase>(results: T[], cursor: string, hasMore = false) {
   return cborResponse({ results, hasMore, cursor });
 }
 
@@ -343,6 +320,29 @@ export function inboxUnitTests() {
     afterEach(() => {
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
+    });
+
+    test.each(["query", "export"] as const)("%s passes fresh pin hints through without caching them", async kind => {
+      const first = { ...message, [PINNED_BY_ME_KEY]: true };
+      const second = { ...message, id: "message-2", [PINNED_BY_ME_KEY]: false };
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        // Old servers still include labels; the client strips them on receipt.
+        .mockResolvedValueOnce(queryPage([{ ...first, l: 2 }], "first", true))
+        .mockResolvedValueOnce(queryPage([second], "second"))
+        .mockResolvedValueOnce(queryPage([], "third"));
+      vi.stubGlobal("fetch", fetch);
+      const history = new InboxHistory();
+      const stream = () => kind === "query"
+        ? history.query(inboxUrl, message.m.t, {}, "token")
+        : history.export(inboxUrl, "token");
+      const fresh = [];
+      for await (const item of stream()) fresh.push(item);
+      expect(fresh).toEqual([first, second]);
+      // A later replay retains both bodies, but neither account-specific hint.
+      const replayed = [];
+      for await (const item of stream()) replayed.push(item);
+      expect(replayed).toEqual([message, { ...message, id: "message-2" }]);
+      expect(fetch).toHaveBeenCalledTimes(3);
     });
 
     describe("cursor transport", () => {
@@ -511,6 +511,27 @@ export function inboxUnitTests() {
     });
 
     describe("inbox query cache", () => {
+      test.each(["query", "export"] as const)("%s discards cached history when the server expires its cursor", async kind => {
+        const fetch = vi.fn<typeof globalThis.fetch>()
+          .mockResolvedValueOnce(queryPage([message], "before-cleanup"))
+          .mockResolvedValueOnce(new Response("Cursor expired", { status: 410 }))
+          .mockResolvedValueOnce(queryPage([], "after-cleanup"));
+        vi.stubGlobal("fetch", fetch);
+        const history = new InboxHistory();
+        const read = async () => {
+          const messages = [];
+          const stream = kind === "query"
+            ? history.query(inboxUrl, message.m.t, {}, "token")
+            : history.export(inboxUrl, "token");
+          for await (const item of stream) messages.push(item);
+          return messages;
+        };
+        expect(await read()).toEqual([message]);
+        // The old message remains in the body cache, but must no longer replay.
+        expect(await read()).toEqual([]);
+        expect(fetch).toHaveBeenCalledTimes(3);
+      });
+
       test("reuses completed queries, including empty results, unless refreshed", async () => {
         const fetch = vi.fn(async () => queryPage([message], "cursor"));
         vi.stubGlobal("fetch", fetch);

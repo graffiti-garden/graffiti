@@ -1,3 +1,4 @@
+import { INBOX_RETENTION_MS } from "./retention";
 import { Hono, type Context } from "hono";
 import type { Bindings } from "../../env";
 import { HTTPException } from "hono/http-exception";
@@ -5,13 +6,10 @@ import { getHeaderToken, verifySessionHeader } from "../../app/auth/session";
 import {
   sendMessage,
   setMessagePins,
-  labelMessage,
   queryMessages,
   exportMessages,
   MessageSchema,
-  LabeledMessageSchema,
   QueryMessageSchema,
-  getMessage,
 } from "./db";
 import { z, createRoute, OpenAPIHono } from "@hono/zod-openapi";
 import { augmentService, ExportBodySchema, getId } from "../shared";
@@ -23,7 +21,6 @@ import { bodyLimit } from "hono/body-limit";
 import { TagsSchema } from "./db";
 import { encodeBase64, decodeBase64 } from "../../app/auth/utils";
 
-const MESSAGE_RETENTION_PERIOD_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_MESSAGE_SIZE_BYTES = 32 * 1024; // 32 KiB
 const RATE_LIMIT_SECONDS = 1; // 1 second
 // Inbox returns 10 results for a fast initial response,
@@ -31,6 +28,8 @@ const RATE_LIMIT_SECONDS = 1; // 1 second
 // this lets the "loop" start faster (inbox -> DID -> storage)
 // while limiting the number of requests for large queries.
 const QUERY_PAGE_LIMITS = [10, 100, 500] as const;
+// Bulk backlog cleanup invalidates histories issued before this version.
+const INBOX_CURSOR_VERSION = 1;
 
 function getInboxId(context: Context<{ Bindings: Bindings }>) {
   return getId(context, "inbox");
@@ -41,15 +40,6 @@ const ObjectSchemaSchema = z
   .openapi({
     description: "A JSON Schema to filter the message data by.",
   });
-
-const LabelSchema = z.int().min(0).openapi({
-  description:
-    "An integer label for the message indicating whether it is worth keeping",
-  example: 1,
-});
-const LabelBodySchema = z.object({
-  l: LabelSchema.min(1),
-});
 
 const PinBodySchema = z
   .object({
@@ -68,6 +58,7 @@ const CursorBodySchema = z.object({ cursor: z.string().min(1) });
 const QueryRequestBodySchema = z.union([QueryBodySchema, CursorBodySchema]);
 
 const QueryCursorSchema = z.object({
+  version: z.literal(INBOX_CURSOR_VERSION),
   sinceSeq: SinceSeqSchema,
   tags: TagsSchema,
   objectSchema: ObjectSchemaSchema,
@@ -83,6 +74,7 @@ const QueryResultsSchema = z.object({
 });
 
 const ExportCursorSchema = z.object({
+  version: z.literal(INBOX_CURSOR_VERSION),
   sinceSeq: SinceSeqSchema,
   createdAt: z.number(),
   waitTil: z.number().optional(),
@@ -157,103 +149,12 @@ inbox.openapi(sendRoute, async (c) => {
   } catch (e) {
     throw new HTTPException(400, { message: "Invalid message format" });
   }
-  // TODO: allow user's to assign message IDs in their own inbox
-  // for portability... and perhaps assign labels too
+  // TODO: allow users to assign message IDs in their own inbox for portability.
   const { messageId, created } = await sendMessage(c, inboxId, message.m);
   const output = { id: messageId };
   return c.body(dagCborEncode(output).slice(), created ? 201 : 200, {
     "Content-Type": "application/cbor",
   });
-});
-
-const messageRoute = createRoute({
-  method: "get",
-  description: "Get a message from the inbox via its message ID",
-  tags: ["Inbox"],
-  path: "/message/{messageId}",
-  request: {
-    params: z.object({
-      messageId: z.string(),
-    }),
-  },
-  security: [{ oauth2: [] }],
-  responses: {
-    200: {
-      description: "Message retrieved",
-      content: {
-        "application/cbor": {
-          schema: LabeledMessageSchema,
-        },
-      },
-    },
-    401: { description: "Invalid authorization" },
-    403: {
-      description: "Cannot label an message in someone else's inbox",
-    },
-    404: { description: "Message not found" },
-  },
-});
-inbox.openapi(messageRoute, async (c) => {
-  let token: string | undefined = undefined;
-  try {
-    token = await getHeaderToken(c);
-  } catch {} // Not to worry if not present
-  const accountId = token ? (await verifySessionHeader(c)).accountId : undefined;
-  const inboxId = getInboxId(c);
-
-  const { messageId } = c.req.valid("param");
-
-  const message = await getMessage(c, inboxId, messageId, accountId);
-  return c.body(dagCborEncode(message).slice(), 200, {
-    "Content-Type": "application/cbor",
-  });
-});
-
-const labelRoute = createRoute({
-  method: "put",
-  description:
-    "Label an message in the inbox as 'ok', 'expired', 'incorrect', 'junk', etc.",
-  tags: ["Inbox"],
-  path: "/label/{messageId}",
-  request: {
-    params: z.object({
-      messageId: z.string(),
-    }),
-    body: {
-      content: {
-        "application/cbor": {
-          schema: LabelBodySchema,
-        },
-      },
-      required: true,
-    },
-  },
-  security: [{ oauth2: [] }],
-  responses: {
-    200: { description: "Message labeled successfully" },
-    401: { description: "Invalid authorization" },
-    403: {
-      description: "Cannot label an message in someone else's inbox",
-    },
-    404: { description: "Message not found" },
-  },
-});
-
-inbox.openapi(labelRoute, async (c) => {
-  const { accountId } = await verifySessionHeader(c);
-  const inboxId = getInboxId(c);
-  const { messageId } = c.req.valid("param");
-  const bodyBlob = await c.req.blob();
-  const bodyBytes = await bodyBlob.arrayBuffer();
-  let labelBody: z.infer<typeof LabelBodySchema>;
-  try {
-    const bodyDecoded = dagCborDecode(bodyBytes);
-    labelBody = LabelBodySchema.parse(bodyDecoded);
-  } catch (e) {
-    throw new HTTPException(400, { message: "Invalid label body format" });
-  }
-  await labelMessage(c, inboxId, messageId, labelBody.l, accountId);
-  return c.body(null, 200);
 });
 
 for (const operation of ["pin", "unpin"] as const) {
@@ -344,8 +245,9 @@ inbox.openapi(queryRoute, async (c) => {
   let tags: Uint8Array[] | undefined = undefined;
   let sinceSeq: number | undefined = undefined;
   let pageSizeStep = 0;
+  const scanStartedAt = Date.now();
+  let createdAt = scanStartedAt;
   if ("cursor" in queryBody) {
-    let createdAt: number;
     let waitTil: number | undefined;
     try {
       const cursorBytes = decodeBase64(queryBody.cursor);
@@ -361,7 +263,7 @@ inbox.openapi(queryRoute, async (c) => {
     } catch {
       throw new HTTPException(410, { message: "Invalid cursor" });
     }
-    if (createdAt + MESSAGE_RETENTION_PERIOD_MS < Date.now()) {
+    if (createdAt + INBOX_RETENTION_MS <= Date.now()) {
       throw new HTTPException(410, { message: "Cursor expired" });
     }
     if (waitTil && waitTil > Date.now()) {
@@ -371,9 +273,6 @@ inbox.openapi(queryRoute, async (c) => {
     tags = queryBody.tags;
     objectSchema = queryBody.schema;
   }
-
-  const createdAt = Date.now();
-
   const { results, hasMore, lastSeq } = await queryMessages(
     c,
     inboxId,
@@ -383,13 +282,20 @@ inbox.openapi(queryRoute, async (c) => {
     sinceSeq,
     QUERY_PAGE_LIMITS[pageSizeStep],
   );
+  // A query that crossed the deadline cannot renew a cursor after unread
+  // entries became eligible for expiration while it was running.
+  if ("cursor" in queryBody && createdAt + INBOX_RETENTION_MS <= Date.now()) {
+    throw new HTTPException(410, { message: "Cursor expired" });
+  }
 
   // Construct a cursor
   const cursorCBOR: z.infer<typeof QueryCursorSchema> = {
+    version: INBOX_CURSOR_VERSION,
     tags,
     objectSchema,
     sinceSeq: lastSeq,
-    createdAt,
+    // A slow paged continuation must not renew its own deadline until caught up.
+    createdAt: hasMore ? createdAt : scanStartedAt,
     pageSizeStep: Math.min(pageSizeStep + 1, QUERY_PAGE_LIMITS.length - 1),
     ...(!hasMore
       ? {
@@ -473,7 +379,7 @@ inbox.openapi(exportRoute, async (c) => {
     } catch (error) {
       throw new HTTPException(410, { message: "Invalid cursor." });
     }
-    if (createdAt + MESSAGE_RETENTION_PERIOD_MS < Date.now()) {
+    if (createdAt + INBOX_RETENTION_MS < Date.now()) {
       throw new HTTPException(410, { message: "Cursor expired" });
     }
     if (waitTil && waitTil > Date.now()) {
@@ -490,6 +396,7 @@ inbox.openapi(exportRoute, async (c) => {
   );
 
   const cursorCBOR: z.infer<typeof ExportCursorSchema> = {
+    version: INBOX_CURSOR_VERSION,
     sinceSeq: lastSeq,
     createdAt,
     ...(!hasMore

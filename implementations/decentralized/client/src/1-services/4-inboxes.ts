@@ -1,4 +1,4 @@
-import { GraffitiErrorNotFound, type JSONSchema, type GraffitiObject } from "@graffiti-garden/api";
+import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
 import {
@@ -11,7 +11,7 @@ import {
   strictObject,
   looseObject,
   custom,
-  number,
+  object,
   boolean,
 } from "zod/mini";
 
@@ -57,60 +57,6 @@ export class Inboxes {
         headers: { "Content-Type": "application/cbor", Authorization: `Bearer ${inboxToken}` },
         body: dagCborEncode({ ids: unique.slice(i, i + 100) }).slice(),
         signal: AbortSignal.timeout(INBOX_REQUEST_TIMEOUT_MS),
-      });
-    }
-  }
-
-  async get(
-    inboxUrl: string,
-    messageId: string,
-    inboxToken?: string | null,
-  ): Promise<LabeledMessageBase | null> {
-    const url = `${inboxUrl}/message/${messageId}`;
-    let response: Response | null = null;
-    try {
-      response = await fetchWithErrorHandling(url, {
-        method: "GET",
-        headers: {
-          ...(inboxToken
-            ? {
-                Authorization: `Bearer ${inboxToken}`,
-              }
-            : {}),
-        },
-      });
-    } catch (e) {
-      if (e instanceof GraffitiErrorNotFound) {
-        return null;
-      }
-      throw e;
-    }
-
-    const blob = await response.blob();
-    const cbor = dagCborDecode(await blob.arrayBuffer());
-    const parsed = LabeledMessageBaseSchema.parse(cbor);
-
-    return parsed;
-  }
-
-  async label(
-    inboxUrl: string,
-    messageId: string,
-    label: number,
-    inboxToken?: string | null,
-  ): Promise<void> {
-    verifyHTTPSEndpoint(inboxUrl);
-
-    if (inboxToken) {
-      const url = `${inboxUrl}/label/${messageId}`;
-
-      await fetchWithErrorHandling(url, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/cbor",
-          Authorization: `Bearer ${inboxToken}`,
-        },
-        body: new Uint8Array(dagCborEncode({ l: label })),
       });
     }
   }
@@ -194,24 +140,23 @@ export const MessageBaseSchema = strictObject({
 });
 type MessageBase = infer_<typeof MessageBaseSchema>;
 
-export const LABELED_MESSAGE_ID_KEY = "id";
-export const LABELED_MESSAGE_MESSAGE_KEY = "m";
-export const LABELED_MESSAGE_LABEL_KEY = "l";
+export const INBOX_MESSAGE_ID_KEY = "id";
+export const INBOX_MESSAGE_MESSAGE_KEY = "m";
 export const PINNED_BY_ME_KEY = "p";
-export const LabeledMessageBaseSchema = strictObject({
-  [LABELED_MESSAGE_ID_KEY]: string(),
-  [LABELED_MESSAGE_MESSAGE_KEY]: MessageBaseSchema,
-  [LABELED_MESSAGE_LABEL_KEY]: number(),
-  // Absent on older servers, cached announcements, and the legacy /message route.
+// Strip legacy envelope fields so this client can precede the server upgrade.
+export const InboxMessageBaseSchema = object({
+  [INBOX_MESSAGE_ID_KEY]: string(),
+  [INBOX_MESSAGE_MESSAGE_KEY]: MessageBaseSchema,
+  // Absent on older servers and cached announcements.
   [PINNED_BY_ME_KEY]: optional(boolean()),
 });
-export type LabeledMessageBase = infer_<typeof LabeledMessageBaseSchema>;
+export type InboxMessageBase = infer_<typeof InboxMessageBaseSchema>;
 
 export type Message<Schema extends JSONSchema> = MessageBase & {
   [MESSAGE_OBJECT_KEY]: GraffitiObject<Schema>;
 };
-export type LabeledMessage<Schema extends JSONSchema> = LabeledMessageBase & {
-  [LABELED_MESSAGE_MESSAGE_KEY]: {
+export type InboxMessage<Schema extends JSONSchema> = InboxMessageBase & {
+  [INBOX_MESSAGE_MESSAGE_KEY]: {
     [MESSAGE_OBJECT_KEY]: GraffitiObject<Schema>;
   };
 };
@@ -219,7 +164,7 @@ export type LabeledMessage<Schema extends JSONSchema> = LabeledMessageBase & {
 export const SendResponseSchema = strictObject({ id: string() });
 
 export const MessageResultSchema = strictObject({
-  results: array(LabeledMessageBaseSchema),
+  results: array(InboxMessageBaseSchema),
   hasMore: boolean(),
   cursor: string(),
 });

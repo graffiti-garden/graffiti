@@ -1,3 +1,4 @@
+import { DATABASE_NOW_MS, EXPIRED_MESSAGE_SQL } from "./retention";
 import type { Context } from "hono";
 import type { Bindings } from "../../env";
 import {
@@ -50,13 +51,10 @@ export const MessageSchema = z
     m: Uint8ArraySchema,
   })
   .strict();
-export const LabeledMessageSchema = z.object({
+export const PINNED_BY_ME_KEY = "p";
+export const QueryMessageSchema = z.object({
   id: z.string(),
   m: MessageSchema,
-  l: z.number(),
-});
-export const PINNED_BY_ME_KEY = "p";
-export const QueryMessageSchema = LabeledMessageSchema.extend({
   [PINNED_BY_ME_KEY]: z.boolean().openapi({
     description: "Whether the authenticated account pins this entry. False for anonymous queries.",
   }),
@@ -108,7 +106,7 @@ export async function sendMessage(
   messageId_?: string,
 ) {
   // Determine if the inbox is under the account's control,
-  // which we will later use to determine if we can label the message
+  // which identifies its owner for authenticated operations
   const info = await getInboxInfo(context, inboxId);
   if (!info) {
     throw new HTTPException(404, { message: "Inbox not found" });
@@ -122,130 +120,79 @@ export async function sendMessage(
     new Uint8Array(operationBytes),
   );
 
-  let messageId = messageId_ ?? randomBase64();
+  const messageId = messageId_ ?? randomBase64();
+  const database = context.env.DB;
 
-  const inserted = await context.env.DB.prepare(
-    `
-      INSERT INTO inbox_messages (
-        message_id,
-        hash,
-        inbox_seq,
-        tags,
-        object,
-        metadata
-      ) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(hash) DO NOTHING
-      RETURNING message_seq;
-    `,
-  )
-    .bind(
-      messageId,
-      messageHash,
-      inboxSeq,
-      dagCborEncode(message.t),
-      JSON.stringify(message.o),
-      dagCborEncode(message.m),
-    )
-    .first<{ message_seq: number }>();
+  // Arrival, sequence allocation, and tag indexing commit together. A query
+  // cannot advance past a message whose tags have not yet been inserted.
+  const statements = [
+    // Remove an expired copy of the message so a resend gets a fresh position in discovery.
+    // Non-expired copies, including pinned entries, remain for deduplication below.
+    database
+      .prepare(`
+        DELETE FROM inbox_messages AS m
+        WHERE hash = ? AND ${EXPIRED_MESSAGE_SQL}
+      `)
+      .bind(messageHash),
 
-  let created: boolean;
-  let messageSeq: number;
-  if (inserted) {
-    created = true;
-    messageSeq = inserted.message_seq;
-  } else {
-    created = false;
-    const result = await context.env.DB.prepare(
-      `SELECT message_seq, message_id FROM inbox_messages WHERE inbox_seq = ? AND hash = ?`,
-    )
-      .bind(inboxSeq, messageHash)
-      .first<{ message_seq: number; message_id: string }>();
-    if (!result) {
-      throw new HTTPException(500, {
-        message: "Duplicate message deleted during send?",
-      });
-    }
-    messageSeq = result.message_seq;
-    messageId = result.message_id;
+    // Skip duplicates before INSERT: ignoring a conflict would still advance
+    // the message_seq counter. Keep the stored message_id and created_at.
+    database
+      .prepare(`
+        INSERT INTO inbox_messages (
+          message_id,
+          hash,
+          inbox_seq,
+          tags,
+          object,
+          metadata,
+          created_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ${DATABASE_NOW_MS}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM inbox_messages WHERE hash = ?
+        )
+        RETURNING message_id
+      `)
+      .bind(
+        messageId,
+        messageHash,
+        inboxSeq,
+        dagCborEncode(message.t),
+        JSON.stringify(message.o),
+        dagCborEncode(message.m),
+        messageHash,
+      ),
+
+    // Insert all the tags for the message
+    database
+      .prepare(`
+        INSERT INTO inbox_message_tags (message_seq, inbox_seq, tag)
+        SELECT m.message_seq, m.inbox_seq, unhex(t.value)
+        FROM inbox_messages m CROSS JOIN json_each(?) t
+        WHERE m.hash = ?
+        ON CONFLICT (message_seq, tag) DO NOTHING
+      `)
+      .bind(JSON.stringify(message.t.map((tag) => tag.toHex())), messageHash),
+
+    // Return the stored ID, which may belong to a previous copy of the message if it was resent.
+    database
+      .prepare("SELECT message_id FROM inbox_messages WHERE hash = ?")
+      .bind(messageHash),
+  ];
+
+  // Execute in order as one transaction; any failure rolls back every step.
+  const results = await database.batch<{ message_id: string }>(statements);
+  const stored = results[results.length - 1].results[0];
+  if (!stored) {
+    throw new HTTPException(500, { message: "Message was not stored" });
   }
 
-  const statements: D1PreparedStatement[] = [];
-
-  if (created) {
-    for (const tag of message.t) {
-      statements.push(
-        context.env.DB.prepare(
-          `
-          INSERT INTO inbox_message_tags (
-            message_seq,
-            inbox_seq,
-            tag
-          ) VALUES (?, ?, ?);
-        `,
-        ).bind(messageSeq, inboxSeq, tag),
-      );
-    }
-    await context.env.DB.batch(statements);
-  }
-
-  return { messageId, created };
-}
-
-export async function getMessage(
-  context: Context<{ Bindings: Bindings }>,
-  inboxId: string,
-  messageId: string,
-  accountId?: number,
-) {
-  const info = await getInboxInfo(context, inboxId);
-
-  if (!info || !(info.accountId === accountId || info.accountId === 0)) {
-    throw new HTTPException(403, {
-      message: "Cannot read someone else's inbox",
-    });
-  }
-  const inboxSeq = info.inboxSeq;
-
-  const res = await context.env.DB.prepare(
-    `
-  SELECT
-    tags,
-    object,
-    metadata,
-    l.label AS label
-  FROM inbox_messages m
-  LEFT JOIN inbox_message_labels l
-    ON m.message_seq = l.message_seq AND l.account_id = ?
-  WHERE inbox_seq = ? AND message_id = ?
-  `,
-  )
-    .bind(accountId, inboxSeq, messageId)
-    .first<{
-      tags: ArrayBuffer;
-      object: string;
-      metadata: ArrayBuffer;
-      label: number | null;
-    }>();
-
-  if (!res) {
-    throw new HTTPException(404, { message: "Message not found" });
-  }
-
-  const messageRaw = {
-    t: dagCborDecode(new Uint8Array(res.tags)),
-    o: JSON.parse(res.object),
-    m: dagCborDecode(new Uint8Array(res.metadata)),
+  // The second statement (INSERT ... RETURNING) returns a row only for a new message.
+  return {
+    messageId: stored.message_id,
+    created: results[1].results.length > 0,
   };
-
-  const message = MessageSchema.parse(messageRaw);
-
-  const out: z.infer<typeof LabeledMessageSchema> = {
-    id: messageId,
-    m: message,
-    l: res.label ?? 0,
-  };
-
-  return out;
 }
 
 export async function queryMessages(
@@ -293,16 +240,12 @@ export async function queryMessages(
       m.metadata,`,
     accountId
       ? `EXISTS (SELECT 1 FROM inbox_message_pins p
-          WHERE p.message_seq = m.message_seq AND p.account_id = ?) AS pinned_by_me,`
-      : `0 AS pinned_by_me,`,
-    accountId ? `l.label AS label` : `NULL as label`,
+          WHERE p.message_seq = m.message_seq AND p.account_id = ?) AS pinned_by_me`
+      : `0 AS pinned_by_me`,
     `FROM message_candidates c
     JOIN inbox_messages m
-      ON m.message_seq = c.message_seq`,
-    accountId
-      ? `LEFT JOIN inbox_message_labels l
-      ON c.message_seq = l.message_seq AND l.account_id = ?`
-      : ``,
+      ON m.message_seq = c.message_seq
+    WHERE NOT (${EXPIRED_MESSAGE_SQL})`,
     `ORDER BY m.message_seq ASC
     LIMIT ?`,
   ].join("\n");
@@ -311,7 +254,7 @@ export async function queryMessages(
     inboxSeq,
     ...tags,
     sinceSeq,
-    ...(accountId ? [accountId, accountId] : []),
+    ...(accountId ? [accountId] : []),
     limit + 1,
   ];
 
@@ -323,7 +266,6 @@ export async function queryMessages(
       tags: ArrayBuffer;
       object: string;
       metadata: ArrayBuffer;
-      label: number | null;
       pinned_by_me: number;
     }>();
 
@@ -342,13 +284,12 @@ export async function queryMessages(
         m: dagCborDecode(new Uint8Array(r.metadata)),
       };
       const message = MessageSchema.parse(messageRaw);
-      const messageWithLabel: z.infer<typeof QueryMessageSchema> = {
+      const inboxMessage: z.infer<typeof QueryMessageSchema> = {
         id: r.message_id,
         m: message,
-        l: r.label ?? 0,
         [PINNED_BY_ME_KEY]: r.pinned_by_me === 1,
       };
-      return messageWithLabel;
+      return inboxMessage;
     })
     .filter((r) => objectValidator.validate(r.m.o).valid);
 
@@ -357,48 +298,6 @@ export async function queryMessages(
     hasMore,
     lastSeq,
   };
-}
-
-export async function labelMessage(
-  context: Context<{ Bindings: Bindings }>,
-  inboxId: string,
-  messageId: string,
-  label: number,
-  accountId: number,
-) {
-  const info = await getInboxInfo(context, inboxId);
-  if (!info || !(info.accountId === accountId || info.accountId === 0)) {
-    throw new HTTPException(403, {
-      message: "Cannot label a message in someone else's inbox",
-    });
-  }
-  const inboxSeq = info.inboxSeq;
-
-  // Make sure the message is in the indbox
-  const result = await context.env.DB.prepare(
-    `SELECT message_seq FROM inbox_messages WHERE inbox_seq = ? AND message_id = ?`,
-  )
-    .bind(inboxSeq, messageId)
-    .first<{ message_seq: number }>();
-  if (!result) {
-    throw new HTTPException(404, {
-      message: "Message not found",
-    });
-  }
-  const messageSeq = result.message_seq;
-
-  await context.env.DB.prepare(
-    `
-    INSERT INTO inbox_message_labels (
-      message_seq,
-      account_id,
-      label
-    ) VALUES (?, ?, ?)
-    ON CONFLICT (message_seq, account_id) DO UPDATE SET label = EXCLUDED.label;
-  `,
-  )
-    .bind(messageSeq, accountId, label)
-    .run();
 }
 
 export async function setMessagePins(
@@ -427,19 +326,21 @@ export async function setMessagePins(
     return;
   }
 
-  const matching = `SELECT message_seq FROM inbox_messages
-    WHERE inbox_seq = ? AND message_id IN (SELECT value FROM json_each(?))`;
+  const matching = `SELECT m.message_seq FROM inbox_messages m
+    WHERE m.inbox_seq = ? AND m.message_id IN (SELECT value FROM json_each(?))
+      AND NOT (${EXPIRED_MESSAGE_SQL})`;
   // Validate and insert in one transaction. A batch with any missing ID pins
   // nothing; retrying a successful batch leaves the existing pins unchanged.
-  const [count] = await context.env.DB.batch<{ count: number }>([
-    context.env.DB.prepare(`SELECT COUNT(*) AS count FROM (${matching})`)
-      .bind(info.inboxSeq, encodedIds),
+  const [, count] = await context.env.DB.batch<{ count: number }>([
     context.env.DB.prepare(`
       INSERT INTO inbox_message_pins (message_seq, account_id)
       SELECT message_seq, ? FROM (${matching})
       WHERE (SELECT COUNT(*) FROM (${matching})) = ?
       ON CONFLICT (message_seq, account_id) DO NOTHING
     `).bind(accountId, info.inboxSeq, encodedIds, info.inboxSeq, encodedIds, ids.length),
+    // The deadline may pass between statements; a successful pin keeps its row live.
+    context.env.DB.prepare(`SELECT COUNT(*) AS count FROM (${matching})`)
+      .bind(info.inboxSeq, encodedIds),
   ]);
   if (count.results[0]?.count !== ids.length) {
     throw new HTTPException(404, { message: "Message not found" });
@@ -474,24 +375,20 @@ export async function exportMessages(
       object,
       metadata,
       EXISTS (SELECT 1 FROM inbox_message_pins p
-        WHERE p.message_seq = inbox_messages.message_seq AND p.account_id = ?) AS pinned_by_me,
-      l.label AS label
+        WHERE p.message_seq = inbox_messages.message_seq AND p.account_id = ?) AS pinned_by_me
     FROM inbox_messages
-    LEFT JOIN inbox_message_labels l
-      ON inbox_messages.message_seq = l.message_seq AND l.account_id = ?
     WHERE inbox_seq = ? AND inbox_messages.message_seq > ?
     ORDER BY inbox_messages.message_seq ASC
     LIMIT ?
   `,
   )
-    .bind(accountId, accountId, inboxSeq, sinceSeq, INBOX_QUERY_LIMIT + 1)
+    .bind(accountId, inboxSeq, sinceSeq, INBOX_QUERY_LIMIT + 1)
     .all<{
       message_seq: number;
       message_id: string;
       tags: ArrayBuffer;
       object: string;
       metadata: ArrayBuffer;
-      label: number | null;
       pinned_by_me: number;
     }>();
 
@@ -509,13 +406,12 @@ export async function exportMessages(
       m: dagCborDecode(new Uint8Array(r.metadata)),
     };
     const message = MessageSchema.parse(messageRaw);
-    const messageWithLabel: z.infer<typeof QueryMessageSchema> = {
+    const inboxMessage: z.infer<typeof QueryMessageSchema> = {
       id: r.message_id,
       m: message,
-      l: r.label ?? 0,
       [PINNED_BY_ME_KEY]: r.pinned_by_me === 1,
     };
-    return messageWithLabel;
+    return inboxMessage;
   });
 
   return {

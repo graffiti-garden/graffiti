@@ -7,12 +7,14 @@ export type MessageState = {
   digest: string;
   storageKey: string;
   status: "pending" | "verified" | "invalid" | "deleted";
+  // Retain proof of validation when the storage key is later deleted.
+  verified?: true;
 };
 
 // Only Graffiti assigns verification/deletion state. Payloads live in the
 // shared message store; these reader-scoped records contain references only.
 export class VerificationState {
-  private store = createCache<MessageState[]>("graffiti-verification-state-v2");
+  private store = createCache<MessageState[]>("graffiti-verification-state-v3");
 
   async read(url: string): Promise<MessageState[]> {
     return (await (await this.store).get(url)) ?? [];
@@ -41,8 +43,10 @@ export class VerificationState {
       const deleted = messages.some(m => m.storageKey === entry.storageKey && m.status === "deleted");
       const status = deleted ? "deleted"
         : previous && previous.status !== "pending" ? previous.status : entry.status;
-      if (previous) previous.status = status;
-      else messages.push({ ...entry, status });
+      const next = previous ?? { ...entry, status };
+      next.status = status;
+      if (entry.status === "verified") next.verified = true;
+      if (!previous) messages.push(next);
       return status;
     });
   }
