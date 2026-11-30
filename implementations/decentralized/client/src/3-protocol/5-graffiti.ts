@@ -1355,6 +1355,22 @@ export class GraffitiDecentralized implements Graffiti {
           }
           // The entry is gone, not necessarily the object. Retire only its pin.
         }
+        // A delivered object can be deleted while its pin is queued or in
+        // flight. Recheck after the request so a late pin cannot undo cleanup.
+        const deleted = new Map<string, string>();
+        await Promise.all(ids.map(async id => {
+          const url = batch.get(id);
+          if (!url) return;
+          const entries = await this.verification.read(url);
+          if (entries.some(entry => entry.scope === recipient &&
+            entry.inbox === inboxEndpoint && entry.id === id && entry.status === "deleted")) {
+            deleted.set(id, url);
+          }
+        }));
+        if (deleted.size) {
+          await this.inboxes.unpin(inboxEndpoint, [...deleted.keys()], personalToken);
+          for (const url of deleted.values()) addHint(scan, url, inboxEndpoint);
+        }
         for (const id of ids) {
           pending.delete(id);
           batch.delete(id);
