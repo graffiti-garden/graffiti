@@ -28,7 +28,7 @@ export function verificationStateTests() {
       expect(await first.remember(url, entry)).toBe("verified");
       const snapshot = await first.read(url);
       snapshot[0].storageKey = "mutated";
-      expect(await second.read(url)).toEqual([{ ...entry, status: "verified" }]);
+      expect(await second.read(url)).toEqual([{ ...entry, status: "verified", verified: true }]);
     });
 
     test("keeps deletion ahead of late verification without deleting a different storage key", async () => {
@@ -50,7 +50,7 @@ export function verificationStateTests() {
       const forged = structuredClone(entry);
       forged.digest = "different-body";
       await expect(cache.remember(url, forged)).rejects.toThrow("Inbox changed an existing announcement");
-      expect(await cache.read(url)).toEqual([{ ...entry, status: "verified" }]);
+      expect(await cache.read(url)).toEqual([{ ...entry, status: "verified", verified: true }]);
     });
 
     test("does not lose deletion during a concurrent verification update", async () => {

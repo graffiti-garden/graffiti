@@ -28,6 +28,7 @@ import { Handles } from "./3-protocol/2-handles";
 import { authorizationTests } from "./1-services/1-authorization-tests";
 import { didTests } from "./1-services/2-dids-tests";
 import { storageBucketTests } from "./1-services/3-storage-buckets-tests";
+import { inboxRetentionTests } from "./1-services/4-inbox-retention-tests";
 import { inboxPinTests } from "./1-services/4-inbox-pins-tests";
 import { inboxTests, inboxUnitTests } from "./3-protocol/4-discovery/inbox-history-tests";
 import { inboxCacheTests } from "./3-protocol/4-discovery/message-store-tests";
@@ -39,6 +40,9 @@ import { sessionTests } from "./3-protocol/1-sessions/sessions-tests";
 import { handleTests } from "./3-protocol/2-handles-tests";
 import { readCacheTests } from "./3-protocol/5-read-cache-tests";
 import { publicationPinTests, publicationPinIntegrationTests } from "./3-protocol/5-publication-pin-tests";
+import { unpinCleanupTests, unpinCleanupIntegrationTests } from "./3-protocol/5-unpin-cleanup-tests";
+import { deletionHintTests } from "./3-protocol/5-deletion-hint-tests";
+import { personalInboxPinTests } from "./3-protocol/5-personal-inbox-pin-tests";
 import { verificationStateTests } from "./3-protocol/4-discovery/verification-state-tests";
 import { objectEncodingTests } from "./3-protocol/3-object-encoding-tests";
 import { GraffitiDecentralized } from "./3-protocol/5-graffiti";
@@ -100,6 +104,7 @@ describe("GraffitiDecentralized Tests", () => {
   );
 
   inboxPinTests(environment);
+  inboxRetentionTests(environment);
 
   // Primitive tests
   stringEncodingTests();
@@ -146,8 +151,9 @@ describe("GraffitiDecentralized Tests", () => {
   objectEncodingTests();
   readCacheTests(() => useGraffiti(), () => sessions);
   publicationPinIntegrationTests(environment, () => useGraffiti(), () => sessions);
+  unpinCleanupIntegrationTests(environment, () => useGraffiti(), () => sessions);
 
-  test.each([3, 4])("verifies records independently of invalid server label %i", async (label) => {
+  test("encodes the record kind in announcement metadata", async () => {
     const writer = useGraffiti();
     const session = sessions[0];
     const object = await writer.post({ value: { text: "rollout check" }, channels: [], allowed: [] }, session);
@@ -162,10 +168,6 @@ describe("GraffitiDecentralized Tests", () => {
     const metadata = dagCborDecode(messages[0].m.m);
     expect(metadata).toHaveProperty("r", 0);
     expect(metadata).not.toHaveProperty("kind");
-    const messageId = messages[0].id;
-    // Labels can come from an older client or another device. Only this
-    // client's verification determines whether the record is valid.
-    await inboxes.label(personalInbox.serviceEndpoint, messageId, label, personalInbox.token);
     const read = useGraffiti().get(object.url, {}, { session });
     await expect(read).resolves.toEqual(object);
     await writer.delete(object.url, session);
@@ -447,6 +449,9 @@ inboxUnitTests();
 discoveryCursorTests();
 discoveryErrorTests();
 publicationPinTests();
+personalInboxPinTests();
+deletionHintTests();
+unpinCleanupTests();
 sessionTests();
 
 inboxCacheTests();
