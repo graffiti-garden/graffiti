@@ -17,11 +17,11 @@ export type CacheQueryValue = {
   waitTil?: number;
   // Changes on every cached page write, even if the page is empty and neither
   // messageIds nor cursor changes. A tab waiting on the query lock can use this
-  // to detect and reuse a page fetched by another tab. Older entries lack it.
-  generation?: string;
+  // to detect and reuse a page fetched by another tab.
+  generation: string;
   // Whether the server has another page; needed when reusing another tab's
-  // cached page. Older cache entries lack this and are refreshed on next query.
-  hasMore?: boolean;
+  // cached page.
+  hasMore: boolean;
 };
 
 // Callers use announcement identities; message key encoding and tables stay private.
