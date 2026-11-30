@@ -1,5 +1,8 @@
-import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
+import { GraffitiErrorCursorExpired, GraffitiErrorForbidden, type JSONSchema, type GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
+import { emptyInboxRoutes, readInboxRoute, type InboxRoute } from "./inbox-routes";
+import { isSharedCursor, sharedQuery } from "./shared-inbox/pages";
+import { sharedIdPrefix, sendSharedProjection, setSharedPins } from "./shared-inbox/transport";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
 import {
   type infer as infer_,
@@ -18,12 +21,16 @@ import {
 // Keep the deadline active through the response body. Query history and locks
 // are handled by the caller; this client has no persistent state.
 const INBOX_REQUEST_TIMEOUT_MS = 30_000;
+const hostedShared = (endpoint: string) => new URL(endpoint).pathname.replace(/\/$/, "") === "/i/shared";
 
 export class Inboxes {
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
-  async send(inboxUrl: string, message: Message<{}>): Promise<string> {
+  async send(inboxUrl: string, message: Message<{}>, route?: InboxRoute): Promise<string> {
     verifyHTTPSEndpoint(inboxUrl);
+    route ??= message.t.length === 1 ? readInboxRoute(message.t[0]) : undefined;
+    if (route) return sendSharedProjection(inboxUrl, route, message);
+    if (hostedShared(inboxUrl)) throw new Error("Shared inbox send requires a channel or URL");
     const url = `${inboxUrl}/send`;
 
     const response = await fetchWithErrorHandling(url, {
@@ -51,6 +58,12 @@ export class Inboxes {
   private async updatePins(inboxUrl: string, operation: "pin" | "unpin", ids: string[], inboxToken: string) {
     verifyHTTPSEndpoint(inboxUrl);
     const unique = [...new Set(ids)];
+    const shared = unique.filter(id => id.startsWith(sharedIdPrefix));
+    if (shared.length) {
+      if (shared.length !== unique.length) throw new Error("Mixed inbox message ID formats");
+      return setSharedPins(inboxUrl, shared, inboxToken, operation === "pin");
+    }
+    if (unique.length && hostedShared(inboxUrl)) throw new Error("Unknown shared inbox message ID format");
     for (let i = 0; i < unique.length; i += 100) {
       await fetchWithErrorHandling(`${inboxUrl}/${operation}`, {
         method: "POST",
@@ -67,6 +80,18 @@ export class Inboxes {
     inboxToken?: string | null,
     signal?: AbortSignal,
   ) {
+    verifyHTTPSEndpoint(inboxUrl);
+    if ("cursor" in query) {
+      if (isSharedCursor(query.cursor)) return sharedQuery(inboxUrl, query, signal);
+      if (hostedShared(inboxUrl) || query.cursor.startsWith("graffiti.shared.")) throw new GraffitiErrorCursorExpired("Unknown shared inbox cursor");
+    } else {
+      if (emptyInboxRoutes(query.tags)) return sharedQuery(inboxUrl, { routes: [], schema: query.schema }, signal);
+      const routes = query.tags.map(readInboxRoute);
+      if (hostedShared(inboxUrl) || routes.some(route => route !== undefined)) {
+        if (!routes.every(route => route !== undefined)) throw new Error("Mixed inbox query tag formats");
+        return sharedQuery(inboxUrl, { routes, schema: query.schema }, signal);
+      }
+    }
     return this.fetchPage(inboxUrl, "query", query, inboxToken, signal);
   }
 
@@ -76,6 +101,7 @@ export class Inboxes {
     cursor?: string,
     signal?: AbortSignal,
   ) {
+    if (hostedShared(inboxUrl)) throw new GraffitiErrorForbidden("Cannot export the shared inbox");
     return this.fetchPage(inboxUrl, "export", cursor === undefined ? {} : { cursor }, inboxToken, signal);
   }
 

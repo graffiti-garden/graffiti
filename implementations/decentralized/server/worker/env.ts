@@ -8,6 +8,8 @@ export type Bindings = {
   STORAGE: R2Bucket;
   BUCKETS: DurableObjectNamespace<StorageBucketDO>;
   BASE_HOST: string;
+  SHARED_INBOX_QE_URL?: string;
+  SHARED_INBOX_QE_TOKEN?: string;
 };
 
 export function getOrigin(context: Context) {

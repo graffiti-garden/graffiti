@@ -29,6 +29,7 @@ import {
 } from "@ipld/dag-cbor";
 
 import { DecentralizedIdentifiers } from "../1-services/2-dids";
+import { inboxChannelTags, inboxRoutes, inboxRouteTag } from "../1-services/inbox-routes";
 import { Authorization } from "../1-services/1-authorization";
 import { StorageBuckets } from "../1-services/3-storage-buckets";
 import {
@@ -630,7 +631,7 @@ export class GraffitiDecentralized implements Graffiti {
       const iterator = this.querySingleEndpoint<{}>(
         service.serviceEndpoint,
         {
-          tags,
+          tags: service.serviceEndpoint === personalInbox ? tags : [inboxRouteTag({ url: objectUrl })],
           objectSchema: {},
         },
         service.token,
@@ -718,7 +719,7 @@ export class GraffitiDecentralized implements Graffiti {
       for (const inbox of resolvedSession.sharedInboxes) {
         try {
           for await (const item of this.querySingleEndpoint<{}>(inbox.serviceEndpoint,
-            { tags: [new TextEncoder().encode(objectUrl)], objectSchema: {} }, inbox.token, session.actor)) {
+            { tags: inboxRoutes(object).map(inboxRouteTag), objectSchema: { properties: { url: { const: objectUrl } } } }, inbox.token, session.actor)) {
             if ("error" in item) throw item.error;
           }
         } catch (error) { console.warn("Could not locate shared announcements for cleanup:", error); }
@@ -927,6 +928,7 @@ export class GraffitiDecentralized implements Graffiti {
       throw new GraffitiErrorCursorExpired("Discovery reader changed");
     }
 
+    channels = [...new Set(channels)];
     // Turn the channels into tags
     const tags = await Promise.all(
       channels.map((c) =>
@@ -937,19 +939,23 @@ export class GraffitiDecentralized implements Graffiti {
       ),
     );
 
-    const iterators: SingleEndpointQueryIterator<Schema>[] = allInboxes.map(
+    // Channel names are projected for the reader below. Apply the complete schema
+    // there, and give the inbox only conditions that still hold on a masked copy.
+    const matches = await compileGraffitiObjectSchema(schema);
+    const candidateSchema = discoveryCandidateSchema(schema);
+    const iterators: SingleEndpointQueryIterator<JSONSchema>[] = allInboxes.map(
       (i) => {
         const cursor = cursors[i.serviceEndpoint];
-        return this.querySingleEndpoint<Schema>(
+        return this.querySingleEndpoint<JSONSchema>(
           i.serviceEndpoint,
           cursor
             ? {
                 cursor,
-                objectSchema: schema,
+                objectSchema: candidateSchema,
               }
             : {
-                tags,
-                objectSchema: schema,
+                tags: i.serviceEndpoint === personalInbox ? tags : inboxChannelTags(channels),
+                objectSchema: candidateSchema,
               },
           i.token,
           session?.actor,
@@ -958,7 +964,7 @@ export class GraffitiDecentralized implements Graffiti {
       },
     );
 
-    const render = (item: SingleEndpointQueryResult<Schema>, origin: string): GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined => {
+    const render = (item: SingleEndpointQueryResult<JSONSchema>, origin: string): GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined => {
       if (item.kind === RECORD_KIND_MEDIA) return;
       const { object, tombstone, tags: receivedTags } = item;
       // Inbox announcements can omit channel names, so recover the queried
@@ -976,11 +982,12 @@ export class GraffitiDecentralized implements Graffiti {
           origin,
         };
       }
-      const maskedObject = maskGraffitiObject(
+      const maskedObject = object.actor === session?.actor && object.channels.length ? object : maskGraffitiObject(
         { ...object, channels: matchedChannels },
         matchedChannels,
         session?.actor,
-      ) as typeof object;
+      );
+      if (!matches(maskedObject)) return;
       // The same inbox item can arrive through multiple inboxes.
       const deleted = tombstone === true;
       if (lastTombstoneState.get(object.url) === deleted) return;
@@ -991,13 +998,13 @@ export class GraffitiDecentralized implements Graffiti {
     };
 
     const indexedIteratorNexts = iterators.map<
-      Promise<IndexedSingleEndpointQueryResult<Schema>>
-    >((it, index) => indexedSingleEndpointQueryNext<Schema>(it, index));
+      Promise<IndexedSingleEndpointQueryResult<JSONSchema>>
+    >((it, index) => indexedSingleEndpointQueryNext<JSONSchema>(it, index));
     let active = indexedIteratorNexts.length;
 
     try {
       while (active > 0) {
-        const next: IndexedSingleEndpointQueryResult<Schema> =
+        const next: IndexedSingleEndpointQueryResult<JSONSchema> =
           await Promise.race<any>(indexedIteratorNexts);
         if (next.error !== undefined) {
           if (
@@ -1021,7 +1028,7 @@ export class GraffitiDecentralized implements Graffiti {
         } else {
           // Re-arm the iterator
           indexedIteratorNexts[next.index] =
-            indexedSingleEndpointQueryNext<Schema>(
+            indexedSingleEndpointQueryNext<JSONSchema>(
               iterators[next.index],
               next.index,
             );
@@ -1196,14 +1203,14 @@ export class GraffitiDecentralized implements Graffiti {
       // Send the object to each shared inbox
       const sharedInboxes = resolvedSession.sharedInboxes;
       const results = await Promise.allSettled(
-        sharedInboxes.map(async (inbox) => {
+        sharedInboxes.flatMap(inbox => inboxRoutes(object).map(async route => {
           const messageId = await this.inboxes.send(inbox.serviceEndpoint, {
             [MESSAGE_TAGS_KEY]: tags,
             [MESSAGE_OBJECT_KEY]: masked,
             [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : metadataBase),
-          });
+          }, route);
           toPin.push({ endpoint: inbox.serviceEndpoint, token: inbox.token, id: messageId });
-        }),
+        })),
       );
 
       // Publication requires every shared announcement. Recipient deliveries
@@ -1212,10 +1219,9 @@ export class GraffitiDecentralized implements Graffiti {
       if (!deleted && failed?.status === "rejected") {
         throw failed.reason;
       }
-      for (const [index, result] of results.entries()) {
+      for (const result of results) {
         if (result.status === "rejected") {
-          const inbox = sharedInboxes[index];
-          console.error("Error sending to inbox:", inbox);
+          console.error("Error sending a shared inbox announcement");
           console.error(result.reason);
         }
       }
@@ -1543,6 +1549,9 @@ export class GraffitiDecentralized implements Graffiti {
     } = metadata;
     const allowedTickets = MESSAGE_DATA_ALLOWED_TICKETS_KEY in metadata
       ? metadata[MESSAGE_DATA_ALLOWED_TICKETS_KEY] : undefined;
+    if (allowedTickets && recipient !== object.actor) {
+      return { error: new Error("Only the author can read the complete allowed list"), retryable: false };
+    }
     const resultBase = {
       kind: metadata[RECORD_KIND_KEY],
       messageId,
@@ -1844,6 +1853,26 @@ interface DiscoveryScan {
   hints: Map<string, string>;
   pendingHints: Map<string, PendingHint>;
 }
+function needsVisibleProjection(schema: unknown): boolean {
+  if (!schema || typeof schema !== "object") return false;
+  return Object.entries(schema).some(([keyword, value]) => {
+    if (keyword === "properties") return !!value && typeof value === "object" && ("channels" in value || "allowed" in value);
+    if (["allOf", "anyOf", "oneOf"].includes(keyword)) return Array.isArray(value) && value.some(needsVisibleProjection);
+    if (["not", "if", "then", "else"].includes(keyword)) return needsVisibleProjection(value);
+    return !["type", "required", "minProperties", "maxProperties", "$schema", "$comment", "title", "description", "default", "examples"].includes(keyword);
+  });
+}
+
+function discoveryCandidateSchema(schema: JSONSchema): JSONSchema {
+  if (typeof schema === "boolean" || !needsVisibleProjection(schema)) return schema;
+  // A reference may depend on its location in the original schema document.
+  if (/"\$(?:ref|dynamicRef|recursiveRef)"/.test(JSON.stringify(schema))) return true;
+  if (!schema.properties) return true;
+  const properties = Object.fromEntries(Object.entries(schema.properties)
+    .filter(([key]) => key === "value" || key === "actor" || key === "url"));
+  return { properties };
+}
+
 function newScan(recipient?: string | null, pending: PendingHint[] = []): DiscoveryScan {
   return { recipient: recipient ?? null,
     hints: new Map(pending.map(hint => [hint.url, hint.origin])),

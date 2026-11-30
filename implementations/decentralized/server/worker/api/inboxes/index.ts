@@ -1,4 +1,5 @@
 import { INBOX_RETENTION_MS } from "./retention";
+import { encryptedSharedInbox } from "./shared-qe";
 import { Hono, type Context } from "hono";
 import type { Bindings } from "../../env";
 import { HTTPException } from "hono/http-exception";
@@ -424,6 +425,9 @@ inbox.openapi(exportRoute, async (c) => {
   });
 });
 
+inboxes.route("/shared/qe/v1", encryptedSharedInbox);
+// The hosted shared inbox only accepts the versioned encrypted data protocol.
+inboxes.on(["POST", "PUT"], "/shared/*", c => c.text("Encrypted shared inbox protocol required", 410));
 inboxes.route("/:inboxId", inbox);
 
 export default inboxes;

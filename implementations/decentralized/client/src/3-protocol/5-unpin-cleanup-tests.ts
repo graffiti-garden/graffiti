@@ -3,7 +3,7 @@ import { decode as dagCborDecode, encode as dagCborEncode } from "@ipld/dag-cbor
 import { GraffitiErrorNotFound, type GraffitiSession } from "@graffiti-garden/api";
 import type { GraffitiDecentralized } from "./5-graffiti";
 import { Inboxes } from "../1-services/4-inboxes";
-import { DecentralizedTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../test/environment";
+import { DecentralizedTestEnvironment, sqliteTestInbox, decentralizedTestUsers } from "../../test/environment";
 import { ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, inboxEndpoint, actor, channel } from "./5-discovery-errors-tests";
 
 export function unpinCleanupTests() {
@@ -65,21 +65,21 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       const unrelated = await writer.post({ value: { keep: true }, channels: [crypto.randomUUID()] }, session);
       const original = await writer.post({ value: {}, channels: [crypto.randomUUID()] }, session);
       const originalRows = (await rows(original.url)).results;
-      const authorSharedId = originalRows.find(row => row.inbox_id === "shared")!.id;
-      await inboxes.pin(decentralizedSharedInbox, [authorSharedId], recipient.token);
+      const authorSharedId = originalRows.find(row => row.inbox_id === sqliteTestInbox.split("/").pop())!.id;
+      await inboxes.pin(sqliteTestInbox, [authorSharedId], recipient.token);
       // A fresh client must find the originals through discovery. It releases
       // neither another account's pin nor pins on an unrelated object.
       await useGraffiti().delete(original, session);
       const after = (await rows(original.url)).results;
       expect(after.filter(row => row.sponsor === owner.accountId)).toEqual([]);
       expect(after.filter(row => row.sponsor === recipient.accountId).map(row => row.id)).toEqual([authorSharedId]);
-      expect((await rows(unrelated.url)).results.filter(row => row.sponsor === owner.accountId)).toHaveLength(2);
-      // Both new deletion hints remain unpinned; neither refers to an old entry ID.
+      expect((await rows(unrelated.url)).results.filter(row => row.sponsor === owner.accountId)).toHaveLength(3);
+      // All three new deletion hints remain unpinned; neither refers to an old entry ID.
       const hints = after.filter(row => {
         const bytes = dagCborDecode<Uint8Array>(new Uint8Array(row.metadata));
         return dagCborDecode<Record<string, unknown>>(bytes).d === true;
       });
-      expect(hints).toHaveLength(2);
+      expect(hints).toHaveLength(3);
       expect(hints.every(row => row.sponsor === null)).toBe(true);
       await writer.delete(unrelated, session);
     });

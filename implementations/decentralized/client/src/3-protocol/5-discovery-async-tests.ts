@@ -1,3 +1,4 @@
+import { CHANNEL_ATTESTATION_METHOD_SHA256_ED25519 } from "../2-primitives/3-channel-attestations";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorInvalidSchema, type GraffitiObject, type JSONSchema } from "@graffiti-garden/api";
 import { GraffitiDecentralized } from "./5-graffiti";
@@ -28,7 +29,7 @@ class PrefetchGraffiti extends GraffitiDecentralized {
       messageId: "announcement",
       object: object as GraffitiObject<Schema>,
       storageBucketKey: "key",
-      tags: "tags" in query ? query.tags : [],
+      tags: "tags" in query ? [await this.channelAttestations.register(CHANNEL_ATTESTATION_METHOD_SHA256_ED25519, channel)] : [],
       allowedTickets: undefined,
     };
     throw this.failure;
