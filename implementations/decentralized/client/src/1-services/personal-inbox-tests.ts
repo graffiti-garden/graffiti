@@ -112,6 +112,41 @@ export function personalInboxTests(environment: DecentralizedTestEnvironment) {
       expect(authorized.status).toBe(200);
     });
 
+    test("sends nothing to an unsupported recipient or stale personal session", async () => {
+      const [writer, reader] = decentralizedTestUsers;
+      const legacy = "https://unmigrated.example/i/old";
+      const original = DecentralizedIdentifiers.prototype.resolve;
+      const resolved = vi.spyOn(DecentralizedIdentifiers.prototype, "resolve").mockImplementation(async function (this: DecentralizedIdentifiers, actor) {
+        const doc = await original.call(this, actor);
+        return actor === reader.actor ? { ...doc, service: doc.service?.map(s =>
+          s.id === "#graffitiPersonalInbox" ? { ...s, serviceEndpoint: legacy } : s) } : doc;
+      });
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      class TestClient extends GraffitiDecentralized {
+        savedPersonal() { return this.sessions.resolveSession(writer).personalInbox; }
+      }
+      const client = new TestClient({ defaultInboxEndpoints: [decentralizedSharedInbox] });
+      const saved = client.savedPersonal();
+      const before = saved.serviceEndpoint;
+      try {
+        const start = vi.mocked(fetch).mock.calls.length;
+        await client.post({ value: { secret: true }, channels: ["private"], allowed: [reader.actor] }, writer);
+        const requests = vi.mocked(fetch).mock.calls.slice(start).map(([input]) => input instanceof Request ? input.url : String(input));
+        expect(requests.some(url => url.startsWith(legacy))).toBe(false);
+        expect(logged).toHaveBeenCalledWith(expect.objectContaining({ message: "Personal inbox has no supported public key" }));
+
+        // Simulate a persisted pre-cutover owner session. Validation precedes both storage and inbox writes.
+        saved.serviceEndpoint = legacy;
+        const sent = vi.mocked(fetch).mock.calls.length;
+        await expect(client.post({ value: {}, channels: [] }, writer)).rejects.toThrow("no supported public key");
+        expect(vi.mocked(fetch).mock.calls).toHaveLength(sent);
+      } finally {
+        saved.serviceEndpoint = before;
+        logged.mockRestore();
+        resolved.mockRestore();
+      }
+    });
+
     test("uses the unchanged post, discover, get, delete and pin contracts for a real recipient", async () => {
       const [writer, reader] = decentralizedTestUsers;
       const { serviceId, recovery } = await generateInboxCredential();
@@ -120,7 +155,6 @@ export function personalInboxTests(environment: DecentralizedTestEnvironment) {
       const rename = (id: string) => db.prepare("UPDATE inboxes SET inbox_id = ? WHERE account_id = ?").bind(id, reader.accountId).run();
       await rename(serviceId);
       mockCacheStorage();
-      await new PersonalInboxAuth(async () => recovery).ownerKey(endpoint, serviceId, reader.token);
       const originalResolve = DecentralizedIdentifiers.prototype.resolve;
       const did = vi.spyOn(DecentralizedIdentifiers.prototype, "resolve").mockImplementation(async function (this: DecentralizedIdentifiers, id) {
         const doc = await originalResolve.call(this, id);
@@ -133,11 +167,16 @@ export function personalInboxTests(environment: DecentralizedTestEnvironment) {
         return user.actor === reader.actor ? { ...record, personalInbox: { ...record.personalInbox, serviceEndpoint: endpoint } } : record;
       });
       try {
-        const graffiti = new GraffitiDecentralized({ defaultInboxEndpoints: [decentralizedSharedInbox] });
+        class TestClient extends GraffitiDecentralized {
+          inboxGrant(actor: string) { return this.sessions.resolveSession({ actor }).personalInbox.token; }
+        }
+        const graffiti = new TestClient({ defaultInboxEndpoints: [decentralizedSharedInbox] });
+        const grant = graffiti.inboxGrant(reader.actor);
+        await new PersonalInboxAuth(async () => recovery).ownerKey(endpoint, serviceId, grant);
         const known = "only-known-channel", hidden = "undisclosed-channel";
         const posted = await graffiti.post({ value: { time: 420 }, channels: [known, hidden], allowed: [reader.actor, writer.actor] }, writer);
         const inbox = new Inboxes();
-        const mail = await inbox.export(endpoint, reader.token);
+        const mail = await inbox.export(endpoint, grant);
         const delivery = mail.results.find(row => row.m.o.url === posted.url)!;
         expect(delivery.m.o).toMatchObject({ channels: [], allowed: [reader.actor], value: { time: 420 } });
         const raw = await db.prepare("SELECT object, tags, metadata FROM inbox_messages WHERE message_id = ?")
@@ -147,7 +186,7 @@ export function personalInboxTests(environment: DecentralizedTestEnvironment) {
         expect(Buffer.from(raw!.metadata).includes(Buffer.from(posted.url))).toBe(false);
         expect((await fetch(endpoint + "/send", { method: "PUT", body: encode({ m: testMessage }).slice() })).status).toBe(400);
         expect(await inbox.getAuthorizationEndpoint(endpoint)).toMatch(/^oauth2:/);
-        await expect(inbox.export(endpoint, writer.token)).rejects.toThrow();
+        await expect(inbox.export(endpoint, graffiti.inboxGrant(writer.actor))).rejects.toThrow();
         const schema = { properties: { value: { properties: { time: { minimum: 400 } }, required: ["time"] } } } as const;
         const found = [];
         for await (const result of graffiti.discover([known], schema, reader)) {
@@ -156,7 +195,7 @@ export function personalInboxTests(environment: DecentralizedTestEnvironment) {
         }
         expect(found).toContainEqual({ ...posted, channels: [known], allowed: [reader.actor] });
         expect((await graffiti.get(posted.url, {}, { session: reader })).value).toEqual({ time: 420 });
-        expect((await inbox.export(endpoint, reader.token)).results.find(row => row.id === delivery.id)?.p).toBe(true);
+        expect((await inbox.export(endpoint, grant)).results.find(row => row.id === delivery.id)?.p).toBe(true);
         await graffiti.delete(posted.url, writer);
         const removed = [];
         for await (const item of graffiti.discover([known], schema, reader)) {
@@ -164,7 +203,7 @@ export function personalInboxTests(environment: DecentralizedTestEnvironment) {
           if (item.tombstone) removed.push(item.object);
         }
         expect(removed).toContainEqual({ ...posted, channels: [known], allowed: [reader.actor] });
-        const final = await inbox.export(endpoint, reader.token);
+        const final = await inbox.export(endpoint, grant);
         expect(final.results.find(row => row.id === delivery.id)?.p).toBe(false);
       } finally {
         did.mockRestore(); session.mockRestore();

@@ -126,6 +126,8 @@ at this host. It emits sealed rows, removes their tag indexes, and switches the
 service IDs. It preserves message IDs, arrival order, and pins. Apply the complete
 delta to the frozen source database. Deploy the updated clients and restart the worker
 before admitting writes. Existing users sign in again to pick up the new inbox URL.
+Updated clients refuse an unsupported personal service before sending a delivery,
+including when the endpoint comes from a saved session.
 The delta is repeatable on that snapshot. Historical plaintext backups need separate
 retirement. This format provides mailbox confidentiality with a long-lived recipient
 key. The host can still observe the inbox, delivery times, ciphertext sizes and pins.

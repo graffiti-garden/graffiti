@@ -1,6 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GraffitiLoginEvent, GraffitiLogoutEvent, GraffitiSessionInitializedEvent } from "@graffiti-garden/api";
 import { Authorization } from "../../1-services/1-authorization";
+import { Inboxes } from "../../1-services/4-inboxes";
+import { generateInboxCredential } from "../../1-services/personal-inbox-auth";
 import { GraffitiErrorUnauthorized } from "../../1-services/utilities";
 import { Sessions } from "./sessions";
 import { LOGIN_ATTEMPT_PARAM, type LoginAttempt } from "./login-attempt";
@@ -10,6 +12,10 @@ import * as modal from "@graffiti-garden/modal";
 
 export function sessionTests() {
   describe("Sessions", () => {
+    let personalEndpoint: string;
+    beforeAll(async () => {
+      personalEndpoint = "https://provider.example/i/" + (await generateInboxCredential()).serviceId;
+    });
     const mocks = {
       cookies: new Map<string, string>(),
       partitioned: new Map<string, string>(),
@@ -120,15 +126,17 @@ export function sessionTests() {
       const authorization = {
         eventTarget: new EventTarget(), login: vi.fn(), logout: vi.fn(), endLogin: vi.fn(), completingLoginId,
       };
+      const inboxes = new Inboxes();
+      vi.spyOn(inboxes, "getAuthorizationEndpoint").mockResolvedValue("oauth2:https://provider.example");
       const sessions = new Sessions({
         authorization: authorization as unknown as Authorization,
         dids: { resolve: async () => ({ service: [
           { id: "#graffitiStorageBucket", type: "GraffitiStorageBucket", serviceEndpoint: "https://provider.example/bucket" },
-          { id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: "https://provider.example/inbox" },
+          { id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: personalEndpoint },
           { id: "#graffitiSharedInbox_0", type: "GraffitiInbox", serviceEndpoint: "https://provider.example/shared" },
         ] }) } as any,
         storageBuckets: { getAuthorizationEndpoint: async () => "oauth2:https://provider.example" } as any,
-        inboxes: { getAuthorizationEndpoint: async () => "oauth2:https://provider.example" } as any,
+        inboxes,
       });
       const events: GraffitiLoginEvent["detail"][] = [];
       sessions.sessionEvents.addEventListener("login", event => events.push((event as GraffitiLoginEvent).detail));

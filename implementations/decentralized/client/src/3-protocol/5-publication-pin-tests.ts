@@ -104,6 +104,8 @@ export function publicationPinTests() {
       const { graffiti, send, pin } = setup();
       const recipient = "did:web:recipient.test";
       const inbox = "https://recipient.test/inbox";
+      // This fixture exercises delivery failures with a mock transport.
+      vi.spyOn(graffiti.services.inboxes, "personalEndpoint").mockImplementation(url => url);
       vi.spyOn(graffiti.services.dids, "resolve").mockResolvedValue({
         id: recipient, service: [{ id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: inbox }],
       });

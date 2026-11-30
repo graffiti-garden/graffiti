@@ -133,7 +133,7 @@ export class DecentralizedTestEnvironment {
         .run();
     }
 
-    this.installMocks();
+    await this.installMocks();
   }
 
   async stop() {
@@ -163,7 +163,15 @@ export class DecentralizedTestEnvironment {
     return (await storage.head(key)) !== null;
   }
 
-  private installMocks() {
+  private async installMocks() {
+    const { Inboxes } = await import("../src/1-services/4-inboxes");
+    // Raw D1 fixtures exercise the generic transport directly. Every other
+    // personal DID in the test environment uses the production endpoint check.
+    const checkPersonalEndpoint = Inboxes.prototype.personalEndpoint;
+    this.mocks.push(vi.spyOn(Inboxes.prototype, "personalEndpoint").mockImplementation(function (this: InstanceType<typeof Inboxes>, url) {
+      if (decentralizedTestUsers.some(user => url === user.inboxEndpoint)) return url;
+      return checkPersonalEndpoint.call(this, url);
+    }));
     const documents = new Map<string, DIDDocument>();
     for (const user of decentralizedTestUsers) {
       documents.set(user.handleDid, {

@@ -254,7 +254,7 @@ export class Sessions {
     const storageBucketEndpoint: string =
       serviceToEndpoint(storageBucketService);
     const personalInboxEndpoint: string =
-      serviceToEndpoint(personalInboxService);
+      this.services.inboxes.personalEndpoint(serviceToEndpoint(personalInboxService));
     const sharedInboxEndpoints: string[] =
       sharedInboxServices.map(serviceToEndpoint);
     const servicesWithTypes = [
@@ -461,6 +461,8 @@ export class Sessions {
       if (!wasKnown) this.forget(session.actor);
       throw new Error("Not logged in");
     }
+    // Saved sessions can predate the current personal inbox service.
+    this.services.inboxes.personalEndpoint(resolvedSession.personalInbox.serviceEndpoint);
     return resolvedSession;
   }
 }
