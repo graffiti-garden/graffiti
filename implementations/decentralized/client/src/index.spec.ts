@@ -43,6 +43,7 @@ import { unpinCleanupTests, unpinCleanupIntegrationTests } from "./3-protocol/5-
 import { deletionHintTests } from "./3-protocol/5-deletion-hint-tests";
 import { personalInboxPinTests } from "./3-protocol/5-personal-inbox-pin-tests";
 import { verificationStateTests } from "./3-protocol/4-discovery/verification-state-tests";
+import { assertionMigrationTests } from "../test/assertion-migration-tests";
 import { objectEncodingTests } from "./3-protocol/3-object-encoding-tests";
 import { GraffitiDecentralized } from "./3-protocol/5-graffiti";
 import { discoveryAsyncTests } from "./3-protocol/5-discovery-async-tests";
@@ -456,3 +457,5 @@ inboxCacheTests();
 verificationStateTests();
 
 discoveryAsyncTests();
+
+assertionMigrationTests();

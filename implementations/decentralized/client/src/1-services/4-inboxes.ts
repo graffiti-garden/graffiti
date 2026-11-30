@@ -1,5 +1,6 @@
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
+import { emptyInboxRoutes, readInboxRoute, type InboxRoute } from "./inbox-routes";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
 import {
   type infer as infer_,
@@ -15,6 +16,8 @@ import {
   boolean,
 } from "zod/mini";
 
+import { publicInboxTag } from "./plain-inbox-tags";
+
 // Keep the deadline active through the response body. Query history and locks
 // are handled by the caller; this client has no persistent state.
 const INBOX_REQUEST_TIMEOUT_MS = 30_000;
@@ -22,7 +25,7 @@ const INBOX_REQUEST_TIMEOUT_MS = 30_000;
 export class Inboxes {
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
-  async send(inboxUrl: string, message: Message<{}>): Promise<string> {
+  async send(inboxUrl: string, message: Message<{}>, route?: InboxRoute): Promise<string> {
     verifyHTTPSEndpoint(inboxUrl);
     const url = `${inboxUrl}/send`;
 
@@ -31,7 +34,9 @@ export class Inboxes {
       headers: {
         "Content-Type": "application/cbor",
       },
-      body: new Uint8Array(dagCborEncode({ m: message })),
+      body: new Uint8Array(dagCborEncode({
+        m: route ? { ...message, t: [await publicInboxTag(route)] } : message,
+      })),
     });
 
     const blob = await response.blob();
@@ -87,6 +92,13 @@ export class Inboxes {
     signal?: AbortSignal,
   ) {
     verifyHTTPSEndpoint(inboxUrl);
+    if (type === "query" && "tags" in body && Array.isArray(body.tags)) {
+      const tags = emptyInboxRoutes(body.tags) ? [] : await Promise.all(body.tags.map((tag: Uint8Array) => {
+        const route = readInboxRoute(tag);
+        return route ? publicInboxTag(route) : tag;
+      }));
+      body = { ...body, tags };
+    }
     // Keep the deadline active while the response body is being read, too.
     const timeout = AbortSignal.timeout(INBOX_REQUEST_TIMEOUT_MS);
     const response = await fetchWithErrorHandling(

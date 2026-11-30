@@ -29,6 +29,7 @@ import {
 } from "@ipld/dag-cbor";
 
 import { DecentralizedIdentifiers } from "../1-services/2-dids";
+import { inboxChannelTags, inboxRoutes, inboxRouteTag } from "../1-services/inbox-routes";
 import { Authorization } from "../1-services/1-authorization";
 import { StorageBuckets } from "../1-services/3-storage-buckets";
 import {
@@ -54,9 +55,10 @@ import {
   matchChannels,
   type ChannelMask,
 } from "../2-primitives/3-channel-attestations";
-import { inboxRoutes, publicInboxTag } from "../1-services/inbox-routes";
+import { publicInboxTag } from "../1-services/plain-inbox-tags";
 import { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 
+import { discoveryCandidateSchema, projectChannels } from "./discovery-projection";
 import type { LoginAttempt } from "./1-sessions/login-attempt";
 import { Handles } from "./2-handles";
 import {
@@ -626,7 +628,7 @@ export class GraffitiDecentralized implements Graffiti {
       const iterator = this.querySingleEndpoint<{}>(
         service.serviceEndpoint,
         {
-          tags,
+          tags: service.serviceEndpoint === personalInbox ? tags : [inboxRouteTag({ url: objectUrl })],
           objectSchema: {},
         },
         service.token,
@@ -710,7 +712,7 @@ export class GraffitiDecentralized implements Graffiti {
     if (!Array.isArray(object.allowed)) {
       // Learn shared originals through validation while the bytes still exist,
       // before removing any pins.
-      const sharedTags = await Promise.all(inboxRoutes(object).map(route => publicInboxTag(route)));
+      const sharedTags = inboxRoutes(object).map(inboxRouteTag);
       for (const inbox of resolvedSession.sharedInboxes) {
         try {
           for (let i = 0; i < sharedTags.length; i += 64) {
@@ -927,25 +929,14 @@ export class GraffitiDecentralized implements Graffiti {
       throw new GraffitiErrorCursorExpired("Discovery reader changed");
     }
 
+    const matches = await compileGraffitiObjectSchema<Schema>(schema);
+    const candidateSchema = discoveryCandidateSchema(schema);
     channels = [...new Set(channels)];
-    const routes = channels.map(channel => ({ channel }));
-    const sharedTags = await Promise.all(routes.map(route => publicInboxTag(route)));
-    const personalTags = session
-      ? await Promise.all(routes.map(route => publicInboxTag(route, session.actor)))
+    // Turn the channels into tags
+    const tags = session
+      ? await Promise.all(channels.map(channel => publicInboxTag({ channel }, session.actor)))
       : [];
 
-    const matches = await compileGraffitiObjectSchema<Schema>(schema);
-    let inboxSchema: JSONSchema = schema;
-    if (needsVisibleProjection(schema)) {
-      // Keep any independently required value/actor/URL predicates when the
-      // same schema also asks about visible channels. References can depend
-      // on the original schema document, so leave those for final validation.
-      const stable = typeof schema === "object" && schema.properties
-        ? Object.fromEntries(Object.entries(schema.properties).filter(([name]) => ["value", "actor", "url"].includes(name)))
-        : {};
-      inboxSchema = Object.keys(stable).length && !/"\$(ref|dynamicRef|recursiveRef)"/.test(JSON.stringify(stable))
-        ? { properties: stable } : true;
-    }
     const iterators: SingleEndpointQueryIterator<JSONSchema>[] = allInboxes.map(
       (i) => {
         const cursor = cursors[i.serviceEndpoint];
@@ -954,11 +945,11 @@ export class GraffitiDecentralized implements Graffiti {
           cursor
             ? {
                 cursor,
-                objectSchema: inboxSchema,
+                objectSchema: candidateSchema,
               }
             : {
-                tags: i.serviceEndpoint === personalInbox ? personalTags : sharedTags,
-                objectSchema: inboxSchema,
+                tags: i.serviceEndpoint === personalInbox ? tags : inboxChannelTags(channels),
+                objectSchema: candidateSchema,
               },
           i.token,
           session?.actor,
@@ -967,23 +958,17 @@ export class GraffitiDecentralized implements Graffiti {
       },
     );
 
-    const visibleObject: DiscoveryProjection = async (object, channelMask) => {
-      if (!channelMask) return;
-      const matchedChannels = await matchChannels(channelMask, object.actor, channels);
-      if (!matchedChannels.length) return;
-      // An author's personal copy carries the complete authenticated list.
-      if (object.actor === session?.actor && object.channels.length) return object;
-      return maskGraffitiObject(
-        { ...object, channels: matchedChannels },
-        matchedChannels,
-        session?.actor,
-      );
-    };
     const render = async (item: SingleEndpointQueryResult<JSONSchema>, origin: string): Promise<GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined> => {
       if (item.kind === RECORD_KIND_MEDIA) return;
       const { object, tombstone } = item;
-      const maskedObject = await visibleObject(object, item.channelMask);
-      if (!maskedObject) return { error: new Error("Inbox returned object without matching channels"), origin };
+      const matchedChannels = item.channelMask ? await matchChannels(item.channelMask, object.actor, channels) : [];
+      if (matchedChannels.length === 0) {
+        return {
+          error: new Error("Inbox returned object without matching channels"),
+          origin,
+        };
+      }
+      const maskedObject = projectChannels(object, matchedChannels, session?.actor);
       if (!matches(maskedObject)) return;
       // The same inbox item can arrive through multiple inboxes.
       const deleted = tombstone === true;
@@ -992,6 +977,12 @@ export class GraffitiDecentralized implements Graffiti {
       return deleted
         ? { tombstone: true, object: maskedObject }
         : { object: maskedObject };
+    };
+
+    const visibleObject: DiscoveryProjection = async (object, mask) => {
+      if (!mask) return;
+      const matched = await matchChannels(mask, object.actor, channels);
+      if (matched.length) return projectChannels(object, matched, session?.actor);
     };
 
     const indexedIteratorNexts = iterators.map<
@@ -1127,6 +1118,8 @@ export class GraffitiDecentralized implements Graffiti {
       [MESSAGE_DATA_STORAGE_BUCKET_KEY]: storageBucketKey,
     };
 
+    // Stored commitments carry the assertions; shared routing is a separate input.
+    const tags: Uint8Array[] = [];
     const routes = inboxRoutes(object);
     const personalTags = (recipient: string) =>
       Promise.all(routes.map(route => publicInboxTag(route, recipient)));
@@ -1200,18 +1193,16 @@ export class GraffitiDecentralized implements Graffiti {
 
       // Send the object to each shared inbox
       const sharedInboxes = resolvedSession.sharedInboxes;
-      // A reader querying one channel must not receive other channels' routing
-      // capabilities. A distinct URL announcement also serves get().
-      const results = await Promise.allSettled(sharedInboxes.flatMap(inbox =>
-        routes.map(async route => {
+      const results = await Promise.allSettled(
+        sharedInboxes.flatMap(inbox => inboxRoutes(object).map(async route => {
           const messageId = await this.inboxes.send(inbox.serviceEndpoint, {
-            [MESSAGE_TAGS_KEY]: [await publicInboxTag(route)],
+            [MESSAGE_TAGS_KEY]: tags,
             [MESSAGE_OBJECT_KEY]: masked,
             [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : metadataBase),
-          });
+          }, route);
           toPin.push({ endpoint: inbox.serviceEndpoint, token: inbox.token, id: messageId });
-        })
-      ));
+        })),
+      );
 
       // Publication requires every shared announcement. Recipient deliveries
       // and deletion announcements retain their existing best-effort behavior.
@@ -1219,10 +1210,9 @@ export class GraffitiDecentralized implements Graffiti {
       if (!deleted && failed?.status === "rejected") {
         throw failed.reason;
       }
-      for (const [index, result] of results.entries()) {
+      for (const result of results) {
         if (result.status === "rejected") {
-          const inbox = sharedInboxes[Math.floor(index / routes.length)];
-          console.error("Error sending to inbox:", inbox);
+          console.error("Error sending a shared inbox announcement");
           console.error(result.reason);
         }
       }
@@ -1801,20 +1791,6 @@ const SingleEndpointCursorSchema = strictObject({
 
 type DiscoveryProjection = (object: GraffitiObjectBase, mask?: ChannelMask) =>
   Promise<GraffitiObjectBase | undefined>;
-
-// An inbox can filter stable fields such as value or actor directly. Its
-// stored channel list can be empty even when the reader knows an authenticated channel.
-// For predicates that can inspect the projected fields, apply the full schema
-// after verification so the inbox does not discard a matching original or hint.
-function needsVisibleProjection(schema: unknown): boolean {
-  if (!schema || typeof schema !== "object") return false;
-  return Object.entries(schema).some(([keyword, value]) => {
-    if (keyword === "properties") return !!value && typeof value === "object" && ("channels" in value || "allowed" in value);
-    if (["allOf", "anyOf", "oneOf"].includes(keyword)) return Array.isArray(value) && value.some(needsVisibleProjection);
-    if (["not", "if", "then", "else"].includes(keyword)) return needsVisibleProjection(value);
-    return !["type", "required", "minProperties", "maxProperties", "$schema", "$comment", "title", "description", "default", "examples"].includes(keyword);
-  });
-}
 
 interface SingleEndpointQueryResult<Schema extends JSONSchema> {
   channelMask?: ChannelMask;

@@ -40,11 +40,9 @@ export function publicationPinTests() {
     test("each shared announcement has exactly one independent route", async () => {
       const { graffiti, send } = setup();
       const object = await graffiti.post({ value: {}, channels: ["first", "second"] }, { actor });
-      const announcements = send.mock.calls.filter(([endpoint]) => endpoint === shared).map(([, m]) => m);
-      expect(announcements).toHaveLength(3);
-      expect(announcements.every(m => m.t.length === 1 && m.o.channels.length === 0)).toBe(true);
-      expect(announcements[0].t).toEqual([new TextEncoder().encode(object.url)]);
-      expect(announcements[1].t).not.toEqual(announcements[2].t);
+      const copies = send.mock.calls.filter(([endpoint]) => endpoint === shared);
+      expect(copies.map(([, , route]) => route)).toEqual([{ url: object.url }, { channel: "first" }, { channel: "second" }]);
+      expect(copies.every(([, m]) => m.t.length === 0 && m.o.channels.length === 0)).toBe(true);
     });
 
     test("recipient copies omit ticket indices and use recipient-scoped routing", async () => {

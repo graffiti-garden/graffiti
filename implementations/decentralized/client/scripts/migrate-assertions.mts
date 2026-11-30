@@ -10,7 +10,8 @@ import * as z from "zod/mini";
 import { DecentralizedIdentifiers } from "../src/1-services/2-dids";
 import { StorageBuckets } from "../src/1-services/3-storage-buckets";
 import { Inboxes, Uint8ArraySchema, type Message } from "../src/1-services/4-inboxes";
-import { inboxRoutes, publicInboxTag } from "../src/1-services/inbox-routes";
+import { inboxRoutes } from "../src/1-services/inbox-routes";
+import { publicInboxTag } from "../src/1-services/plain-inbox-tags";
 import { StringEncoder, STRING_ENCODER_METHOD_BASE64URL } from "../src/2-primitives/1-string-encoding";
 import { ContentAddresses, CONTENT_ADDRESS_METHOD_SHA256 } from "../src/2-primitives/2-content-addresses";
 import { isChannelMaskSalt } from "../src/2-primitives/3-channel-attestations";
@@ -23,7 +24,15 @@ import {
   DID_SERVICE_ID_GRAFFITI_STORAGE_BUCKET, DID_SERVICE_TYPE_GRAFFITI_INBOX, DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET,
 } from "../src/3-protocol/1-sessions/sessions";
 
-const configSchema = z.strictObject({ actor: z.url(), tokens: z.record(z.string(), z.string()) });
+import { exportOldInbox, readOldRecord } from "./old-assertion-services";
+
+const archivedDid = z.object({
+  id: z.url(), service: z.array(z.object({ id: z.string(), type: z.string(), serviceEndpoint: z.unknown() })),
+});
+const configSchema = z.strictObject({
+  actor: z.url(), tokens: z.record(z.string(), z.string()),
+  sourceToken: z.string(), sourceDidDocument: z.optional(archivedDid),
+});
 const selfMetadata = z.strictObject({
   k: z.string(), r: z.optional(RecordKindSchema), s: z.optional(z.array(Uint8ArraySchema)),
 });
@@ -107,14 +116,14 @@ async function loadPlan(path: string, object: GraffitiObjectBase, kind?: RecordK
 }
 
 export async function migrateAssertions(configuration: unknown, journal: string, report = console.log) {
-  const { actor, tokens } = configSchema.parse(configuration);
+  const { actor, tokens, sourceToken, sourceDidDocument } = configSchema.parse(configuration);
   const dids = new DecentralizedIdentifiers();
   const inboxes = new Inboxes();
   const buckets = new StorageBuckets();
   const myDoc = await dids.resolve(actor);
   if (myDoc.id !== actor) throw new Error("DID document does not belong to the configured actor");
 
-  function endpoint(document: typeof myDoc, id: string, type: string) {
+  function endpoint(document: typeof myDoc | z.infer<typeof archivedDid>, id: string, type: string) {
     const value = document.service?.find(service => service.id === id && service.type === type)?.serviceEndpoint;
     if (typeof value !== "string" || new URL(value).protocol !== "https:") throw new Error("Missing HTTPS service " + id);
     return value;
@@ -123,6 +132,10 @@ export async function migrateAssertions(configuration: unknown, journal: string,
     if (!Object.hasOwn(tokens, url) || !tokens[url]) throw new Error("Missing credential for configured service " + url);
     return tokens[url];
   }
+  const oldDoc = sourceDidDocument ?? myDoc;
+  if (oldDoc.id !== actor) throw new Error("Historical DID document belongs to a different actor");
+  const oldPersonal = endpoint(oldDoc, DID_SERVICE_ID_GRAFFITI_PERSONAL_INBOX, DID_SERVICE_TYPE_GRAFFITI_INBOX);
+  const oldBucket = endpoint(oldDoc, DID_SERVICE_ID_GRAFFITI_STORAGE_BUCKET, DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET);
   const personal = endpoint(myDoc, DID_SERVICE_ID_GRAFFITI_PERSONAL_INBOX, DID_SERVICE_TYPE_GRAFFITI_INBOX);
   const bucket = endpoint(myDoc, DID_SERVICE_ID_GRAFFITI_STORAGE_BUCKET, DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET);
   const shared = (myDoc.service ?? [])
@@ -151,8 +164,8 @@ export async function migrateAssertions(configuration: unknown, journal: string,
       for (const url of shared) {
         const ids = [];
         for (const route of routes) ids.push(await inboxes.send(url, {
-          o: maskGraffitiObject(object, []), t: [await publicInboxTag(route)], m: encode(meta),
-        }));
+          o: maskGraffitiObject(object, []), t: [], m: encode(meta),
+        }, route));
         await inboxes.pin(url, ids, token(url));
       }
     }
@@ -165,7 +178,7 @@ export async function migrateAssertions(configuration: unknown, journal: string,
   let cursor: string | undefined;
   let errors = 0;
   do {
-    const page = await inboxes.export(personal, token(personal), cursor);
+    const page = await exportOldInbox(oldPersonal, sourceToken, cursor);
     for (const { m } of page.results) {
       if (m.o.actor !== actor) continue;
       try {
@@ -173,7 +186,7 @@ export async function migrateAssertions(configuration: unknown, journal: string,
         if (metadata && typeof metadata === "object" && "d" in metadata && metadata.d === true) continue;
         const source = selfMetadata.parse(metadata);
         let bytes: Uint8Array;
-        try { bytes = await buckets.get(bucket, source.k, { maxBytes: MAX_OBJECT_SIZE_BYTES }); }
+        try { bytes = await readOldRecord(oldBucket, source.k, MAX_OBJECT_SIZE_BYTES); }
         catch (error) {
           if (!(error instanceof GraffitiErrorNotFound)) throw error;
           report(JSON.stringify({ unavailable: m.o.url }));

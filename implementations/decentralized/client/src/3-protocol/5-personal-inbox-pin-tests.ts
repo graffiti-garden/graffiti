@@ -1,4 +1,5 @@
-import { inboxRoutes, publicInboxTag } from "../1-services/inbox-routes";
+import { inboxRoutes } from "../1-services/inbox-routes";
+import { publicInboxTag } from "../1-services/plain-inbox-tags";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectStream } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
