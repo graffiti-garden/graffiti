@@ -1,16 +1,16 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import type { JSONSchema } from "json-schema-to-ts";
 import type {
   GraffitiObject,
   GraffitiObjectBase,
   GraffitiPostObject,
 } from "@graffiti-garden/api";
-import type { ChannelAttestations } from "../2-primitives/3-channel-attestations";
+import { isChannelMaskSalt, maskChannels, matchChannels, type ChannelMask } from "../2-primitives/3-channel-attestations";
 import type { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 import {
   CONTENT_ADDRESS_METHOD_SHA256,
   type ContentAddresses,
 } from "../2-primitives/2-content-addresses";
-import { randomBytes } from "@noble/hashes/utils.js";
 import {
   encode as dagCborEncode,
   decode as dagCborDecode,
@@ -24,7 +24,6 @@ import {
   optional,
   strictObject,
 } from "zod/mini";
-import { CHANNEL_ATTESTATION_METHOD_SHA256_ED25519 } from "../2-primitives/3-channel-attestations";
 import { ALLOWED_ATTESTATION_METHOD_HMAC_SHA256 } from "../2-primitives/4-allowed-attestations";
 import {
   STRING_ENCODER_METHOD_BASE64URL,
@@ -44,7 +43,6 @@ export class ObjectEncoding {
   constructor(
     protected readonly primitives: {
       readonly stringEncoder: StringEncoder;
-      readonly channelAttestations: ChannelAttestations;
       readonly allowedAttestations: AllowedAttestations;
       readonly contentAddresses: ContentAddresses;
     },
@@ -56,7 +54,6 @@ export class ObjectEncoding {
     kind?: RecordKind,
   ): Promise<{
     object: GraffitiObject<Schema>;
-    tags: Uint8Array[];
     objectBytes: Uint8Array;
     allowedTickets: Uint8Array[] | undefined;
   }> {
@@ -65,32 +62,12 @@ export class ObjectEncoding {
 
     const uniqueChannels = [...new Set(partialObject.channels)];
 
-    // Create a verifiable attestation that the actor
-    // knows the included channels without
-    // directly revealing any channel to anyone who doesn't
-    // know the channel already
-    const channelAttestationAndPublicIds = await Promise.all(
-      uniqueChannels.map((channel) =>
-        this.primitives.channelAttestations.attest(
-          // TODO: get this from the DID document of the actor
-          CHANNEL_ATTESTATION_METHOD_SHA256_ED25519,
-          actor,
-          channel,
-        ),
-      ),
-    );
-    const channelAttestations = channelAttestationAndPublicIds.map(
-      (c) => c.attestation,
-    );
-    const channelPublicIds = channelAttestationAndPublicIds.map(
-      (c) => c.channelPublicId,
-    );
-
+    const mask = await maskChannels(actor, uniqueChannels);
     const objectData: infer_<typeof ObjectDataSchema> = {
       ...(kind === undefined ? {} : { [RECORD_KIND_KEY]: kind }),
       [VALUE_PROPERTY]: partialObject.value,
-      [CHANNEL_ATTESTATIONS_PROPERTY]: channelAttestations,
-      [NONCE_PROPERTY]: randomBytes(32),
+      [CHANNEL_MASK_PROPERTY]: mask.commitments.sort(compareDigests),
+      [NONCE_PROPERTY]: mask.salt,
     };
 
     let allowedTickets: Uint8Array[] | undefined = undefined;
@@ -114,7 +91,7 @@ export class ObjectEncoding {
       );
       objectData[ALLOWED_ATTESTATIONS_PROPERTY] = allowedAttestations.map(
         (a) => a.attestation,
-      );
+      ).sort(compareDigests);
       allowedTickets = allowedAttestations.map((a) => a.ticket);
     }
 
@@ -138,8 +115,6 @@ export class ObjectEncoding {
     // Use it to compute the object's URL
     const objectUrl = encodeObjectUrl(actor, objectContentAddress);
 
-    const tags = [new TextEncoder().encode(objectUrl), ...channelPublicIds];
-
     const object: GraffitiObject<Schema> = {
       value: partialObject.value,
       channels: uniqueChannels,
@@ -155,7 +130,6 @@ export class ObjectEncoding {
     // Return object URL and allowed secrets
     return {
       object,
-      tags,
       objectBytes,
       allowedTickets,
     };
@@ -163,19 +137,17 @@ export class ObjectEncoding {
 
   async validate(
     object: GraffitiObjectBase,
-    tags: Uint8Array[],
     objectBytes: Uint8Array,
     privateObjectInfo?:
       | {
           recipient: string;
           allowedTicket: Uint8Array;
-          allowedIndex: number;
         }
       | {
           allowedTickets: Uint8Array[];
         },
     kind?: RecordKind,
-  ): Promise<void> {
+  ): Promise<ChannelMask> {
     if (objectBytes.byteLength > MAX_OBJECT_SIZE_BYTES) {
       throw new Error("Object is too big");
     }
@@ -183,15 +155,6 @@ export class ObjectEncoding {
     if (actor !== object.actor) {
       throw new Error("Object actor does not match URL actor");
     }
-
-    const objectUrlTag = tags.at(0);
-    if (!objectUrlTag) {
-      throw new Error("No object URL tag");
-    }
-    if (new TextDecoder().decode(objectUrlTag) !== object.url) {
-      throw new Error("Object URL tag does not match object URL");
-    }
-    const channelPublicIds = tags.slice(1);
 
     // Make sure the object content address matches the object content
     const contentAddressBytes =
@@ -219,7 +182,6 @@ export class ObjectEncoding {
 
     // And extract the values
     const value = objectData[VALUE_PROPERTY];
-    const channelAttestations = objectData[CHANNEL_ATTESTATIONS_PROPERTY];
     const allowedAttestations = objectData[ALLOWED_ATTESTATIONS_PROPERTY];
 
     // Validate that the object's value matches
@@ -232,51 +194,11 @@ export class ObjectEncoding {
       throw new Error("Object value does not match storage value");
     }
 
-    // Validate the object's channels
-    if (channelAttestations.length !== channelPublicIds.length) {
-      throw new Error("Not as many channel attestations and public ids");
-    }
-    for (const [index, attestation] of channelAttestations.entries()) {
-      const channelPublicId = channelPublicIds[index];
-      const isValid = await this.primitives.channelAttestations.validate(
-        attestation,
-        actor,
-        channelPublicId,
-      );
-      if (!isValid) {
-        throw new Error("Invalid channel attestation");
-      }
-    }
+    const mask = { salt: objectData[NONCE_PROPERTY], commitments: objectData[CHANNEL_MASK_PROPERTY] };
     if (object.channels.length) {
-      // If any channels are included, they all must be included
-      if (object.channels.length !== channelPublicIds.length) {
-        throw new Error(
-          "Number of claimed channels does not match attestations/public IDs",
-        );
-      }
-      const channelAttestationMethod =
-        await this.primitives.channelAttestations.getMethod(
-          channelPublicIds[0],
-        );
-      const expectedChannelPublicIds = await Promise.all(
-        object.channels.map((channel) =>
-          this.primitives.channelAttestations.register(
-            channelAttestationMethod,
-            channel,
-          ),
-        ),
-      );
-      for (const [
-        index,
-        expectedPublicId,
-      ] of expectedChannelPublicIds.entries()) {
-        const actualPublicId = channelPublicIds[index];
-        if (
-          expectedPublicId.length !== actualPublicId.length ||
-          !expectedPublicId.every((b, i) => b === actualPublicId[i])
-        ) {
-          throw new Error("Channel public id does not match expected");
-        }
+      const matches = await matchChannels(mask, actor, [...new Set(object.channels)]);
+      if (matches.length !== object.channels.length || matches.length !== mask.commitments.length) {
+        throw new Error("Object channels do not match stored commitments");
       }
     }
 
@@ -286,57 +208,51 @@ export class ObjectEncoding {
         throw new Error("Object is public but thought to be private");
       }
 
-      let recipients: string[];
-      let allowedTickets: Uint8Array[];
-      let attestations: Uint8Array[];
       if ("recipient" in privateObjectInfo) {
-        recipients = [privateObjectInfo.recipient];
-        allowedTickets = [privateObjectInfo.allowedTicket];
-        attestations = allowedAttestations.filter(
-          (_, i) => i === privateObjectInfo.allowedIndex,
-        );
+        const { recipient, allowedTicket } = privateObjectInfo;
+        if (object.allowed?.length !== 1 || object.allowed[0] !== recipient) {
+          throw new Error("Recipient does not match the masked allowed list");
+        }
+        if (!await this.primitives.allowedAttestations.includes(allowedAttestations, recipient, allowedTicket)) {
+          throw new Error("Invalid allowed ticket for recipient");
+        }
       } else {
-        recipients = [...(object.allowed ?? [])];
-        allowedTickets = privateObjectInfo.allowedTickets;
-        attestations = allowedAttestations;
-      }
-
-      // All recipients must be in the allowed list
-      if (recipients.length !== object.allowed?.length) {
-        throw new Error("Recipient count does not match object allowed list");
-      }
-      if (!recipients.every((r) => object.allowed?.includes(r))) {
-        throw new Error("Recipient not in object allowed list");
-      }
-
-      for (const [index, recipient] of recipients.entries()) {
-        const allowedTicket = allowedTickets.at(index);
-        const allowedAttestation = attestations.at(index);
-        if (!allowedTicket) {
-          throw new Error("Missing allowed ticket for recipient");
+        const recipients = object.allowed;
+        const tickets = privateObjectInfo.allowedTickets;
+        if (!recipients || recipients.length !== tickets.length || recipients.length !== allowedAttestations.length) {
+          throw new Error("Recipient count does not match stored attestations");
         }
-        if (!allowedAttestation) {
-          throw new Error("Missing allowed attestation for recipient");
-        }
-        const isValid = await this.primitives.allowedAttestations.validate(
-          allowedAttestation,
-          recipient,
-          allowedTicket,
-        );
-
-        if (!isValid) {
-          throw new Error("Invalid allowed attestation for recipient");
+        // New records store an unordered set. Each ticket must open a different
+        // commitment so a repeated ticket cannot stand in for a missing member.
+        const unopened = new Set(allowedAttestations.map(bytes => bytesToHex(bytes)));
+        for (const [i, recipient] of recipients.entries()) {
+          const proof = await this.primitives.allowedAttestations.open(recipient, tickets[i]);
+          if (!unopened.delete(bytesToHex(proof))) {
+            throw new Error("Invalid allowed ticket for recipient");
+          }
         }
       }
     } else if (allowedAttestations) {
       throw new Error("Object is private but no recipient info provided");
+    } else if (Array.isArray(object.allowed)) {
+      throw new Error("Object claims an allowed list absent from storage");
     }
+    return mask;
   }
+}
+
+// Commitments are 32-byte HMACs. Their order must not encode the channel or
+// recipient's original position in the author's list.
+function compareDigests(a: Uint8Array, b: Uint8Array): number {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
 }
 
 // A compact data representation of the object data
 const VALUE_PROPERTY = "v";
-const CHANNEL_ATTESTATIONS_PROPERTY = "c";
+const CHANNEL_MASK_PROPERTY = "c";
 const ALLOWED_ATTESTATIONS_PROPERTY = "a";
 const NONCE_PROPERTY = "n";
 
@@ -349,16 +265,13 @@ export const RECORD_KIND_MEDIA = 1;
 export const RecordKindSchema = literal([RECORD_KIND_OBJECT, RECORD_KIND_MEDIA]);
 export type RecordKind = infer_<typeof RecordKindSchema>;
 
-const Uint8ArraySchema = custom<Uint8Array>(
-  (v): v is Uint8Array => v instanceof Uint8Array,
-);
-
+const DigestSchema = custom<Uint8Array>((v): v is Uint8Array => v instanceof Uint8Array && v.length === 32);
 const ObjectDataSchema = strictObject({
   [RECORD_KIND_KEY]: optional(RecordKindSchema),
   [VALUE_PROPERTY]: looseObject({}),
-  [CHANNEL_ATTESTATIONS_PROPERTY]: array(Uint8ArraySchema),
-  [ALLOWED_ATTESTATIONS_PROPERTY]: optional(array(Uint8ArraySchema)),
-  [NONCE_PROPERTY]: Uint8ArraySchema,
+  [ALLOWED_ATTESTATIONS_PROPERTY]: optional(array(DigestSchema)),
+  [CHANNEL_MASK_PROPERTY]: array(DigestSchema),
+  [NONCE_PROPERTY]: custom<Uint8Array>(isChannelMaskSalt),
 });
 
 export const GRAFFITI_OBJECT_URL_PREFIX = "graffiti:";
@@ -403,7 +316,7 @@ export function decodeObjectUrl(objectUrl: string) {
 }
 
 function cleanUndefined(value: any): any {
-  if (value === undefined) return null;
+  if (value === undefined || value === null) return null;
 
   if (Array.isArray(value)) {
     return value.map(cleanUndefined);

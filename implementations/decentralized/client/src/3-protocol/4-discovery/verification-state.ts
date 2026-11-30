@@ -1,3 +1,4 @@
+import type { ChannelMask } from "../../2-primitives/3-channel-attestations";
 import { createCache } from "./cache";
 
 export type MessageState = {
@@ -6,6 +7,8 @@ export type MessageState = {
   id: string;
   digest: string;
   storageKey: string;
+  // Verified against the content-addressed storage bytes; usable offline and after deletion.
+  channelMask?: ChannelMask;
   status: "pending" | "verified" | "invalid" | "deleted";
   // Retain proof of validation when the storage key is later deleted.
   verified?: true;
@@ -14,7 +17,7 @@ export type MessageState = {
 // Only Graffiti assigns verification/deletion state. Payloads live in the
 // shared message store; these reader-scoped records contain references only.
 export class VerificationState {
-  private store = createCache<MessageState[]>("graffiti-verification-state-v4");
+  private store = createCache<MessageState[]>("graffiti-verification-state-v6");
 
   async read(url: string): Promise<MessageState[]> {
     return (await (await this.store).get(url)) ?? [];
@@ -45,7 +48,10 @@ export class VerificationState {
         : previous && previous.status !== "pending" ? previous.status : entry.status;
       const next = previous ?? { ...entry, status };
       next.status = status;
-      if (entry.status === "verified") next.verified = true;
+      if (entry.status === "verified") {
+        next.verified = true;
+        if (entry.channelMask) next.channelMask = entry.channelMask;
+      }
       if (!previous) messages.push(next);
       return status;
     });

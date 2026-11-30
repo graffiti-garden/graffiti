@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorInvalidSchema, type GraffitiObject, type JSONSchema } from "@graffiti-garden/api";
+import { maskChannels, type ChannelMask } from "../2-primitives/3-channel-attestations";
 import { GraffitiDecentralized } from "./5-graffiti";
 
 const inboxEndpoint = "https://example.test/inbox";
@@ -16,19 +17,19 @@ class PrefetchGraffiti extends GraffitiDecentralized {
 
   protected override async *querySingleEndpoint<Schema extends JSONSchema>(
     _endpoint: string,
-    query: { tags: Uint8Array[]; objectSchema: Schema } | { cursor: string },
+    _query: { tags: Uint8Array[]; objectSchema: Schema } | { cursor: string },
   ): AsyncGenerator<{
     messageId: string;
     object: GraffitiObject<Schema>;
     storageBucketKey: string;
-    tags: Uint8Array[];
+    channelMask: ChannelMask;
     allowedTickets: undefined;
   }, string> {
     yield {
       messageId: "announcement",
       object: object as GraffitiObject<Schema>,
       storageBucketKey: "key",
-      tags: "tags" in query ? query.tags : [],
+      channelMask: await maskChannels(object.actor, object.channels),
       allowedTickets: undefined,
     };
     throw this.failure;
@@ -57,7 +58,6 @@ export function discoveryAsyncTests() {
       messageId: message.id,
       object,
       storageBucketKey: "key",
-      tags: [],
       allowedTickets: undefined,
     };
 

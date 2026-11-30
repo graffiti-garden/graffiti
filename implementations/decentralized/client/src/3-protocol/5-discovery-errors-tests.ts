@@ -1,3 +1,5 @@
+import { inboxRoutes } from "../1-services/inbox-routes";
+import { publicInboxTag } from "../1-services/plain-inbox-tags";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { mockCacheStorage } from "./4-discovery/cache-tests";
 import {
@@ -29,7 +31,7 @@ class ValidationGraffiti extends CursorGraffiti {
     const encoded = await this.objectEncoding.encode<{}>({ value: { text: id }, channels: [channel] }, actor, kind);
     const message: InboxMessage<{}> = {
       id,
-      m: { o: encoded.object, t: encoded.tags, m: dagCborEncode({
+      m: { o: encoded.object, t: await Promise.all(inboxRoutes(encoded.object).map(route => publicInboxTag(route))), m: dagCborEncode({
         k: id, ...(kind === undefined ? {} : { [RECORD_KIND_KEY]: kind }),
       }) },
     };
@@ -154,6 +156,31 @@ export function discoveryErrorTests() {
       expect(read).toHaveBeenCalledTimes(4);
     });
 
+    test("rejects obsolete recipient-index metadata before fetching the object", async () => {
+      const graffiti = new ValidationGraffiti();
+      const { message } = await graffiti.announcement("indexed");
+      message.m.m = dagCborEncode({ k: "indexed", a: new Uint8Array(35), i: 0 });
+      serveMessages(graffiti, [message]);
+      const read = vi.spyOn(graffiti.services.buckets, "get");
+      const result = await collectDiscovery(graffiti.discover([channel], {}));
+      expect(result.entries).toEqual([{ error: new Error("Invalid inbox message metadata"), origin: inboxEndpoint }]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    test("a relabeled announcement cannot authenticate a different channel", async () => {
+      const graffiti = new ValidationGraffiti();
+      const { message, bytes } = await graffiti.announcement("relabeled");
+      message.m.o.channels = [];
+      message.m.t = [await publicInboxTag({ channel: "another-channel" })];
+      serveMessages(graffiti, [message]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
+      const reported = await collectDiscovery(graffiti.discover(["another-channel"], {}));
+      expect(reported.entries).toEqual([{ error: expect.any(Error), origin: inboxEndpoint }]);
+      const replay = await collectDiscovery(graffiti.discover(["another-channel"], {}, { refresh: false }));
+      expect(replay.entries).toEqual(reported.entries);
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+
     test("backs off actual failures, caps the delay, and still recovers", async () => {
       const graffiti = new ValidationGraffiti();
       const { message, bytes } = await graffiti.announcement("offline");
@@ -229,7 +256,7 @@ export function discoveryErrorTests() {
 
       // Either half being lost must expire the cursor, rather than silently
       // dropping a retry or applying verification to unknown content.
-      caches(missing === "payload" ? "graffiti-inbox-messages-v3" : "graffiti-verification-state-v4").entries.clear();
+      caches(missing === "payload" ? "graffiti-inbox-messages-v3" : "graffiti-verification-state-v6").entries.clear();
       await expect(finishDiscovery(new ValidationGraffiti().continueDiscover<{}>(cursor)))
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
     });
@@ -246,6 +273,7 @@ export function discoveryErrorTests() {
       expect(state).toEqual([{
         scope: null, inbox: inboxEndpoint, id: message.id,
         digest: expect.any(String), storageKey: message.id, status: "verified", verified: true,
+        channelMask: { salt: expect.any(Uint8Array), commitments: [expect.any(Uint8Array)] },
       }]);
       const cache = caches("graffiti-inbox-messages-v3");
       expect(cache.entries.size).toBe(1);
@@ -270,7 +298,7 @@ export function discoveryErrorTests() {
       const { message, bytes } = await graffiti.announcement("failed-write");
       serveMessages(graffiti, [message]);
       const read = vi.spyOn(graffiti.services.buckets, "get").mockRejectedValueOnce(new TypeError("Offline")).mockResolvedValue(bytes);
-      const write = caches("graffiti-verification-state-v4").put;
+      const write = caches("graffiti-verification-state-v6").put;
       write.mockRejectedValueOnce(new DOMException("Write failed", "QuotaExceededError"));
       const failed = await collectDiscovery(graffiti.discover<{}>([channel], {}));
       expect(write).toHaveBeenCalled();

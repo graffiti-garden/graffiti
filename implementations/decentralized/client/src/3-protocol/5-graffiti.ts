@@ -29,6 +29,7 @@ import {
 } from "@ipld/dag-cbor";
 
 import { DecentralizedIdentifiers } from "../1-services/2-dids";
+import { inboxChannelTags, inboxRoutes, inboxRouteTag } from "../1-services/inbox-routes";
 import { Authorization } from "../1-services/1-authorization";
 import { StorageBuckets } from "../1-services/3-storage-buckets";
 import {
@@ -51,11 +52,13 @@ import {
 } from "../2-primitives/1-string-encoding";
 import { ContentAddresses, CONTENT_ADDRESS_METHOD_SHA256 } from "../2-primitives/2-content-addresses";
 import {
-  CHANNEL_ATTESTATION_METHOD_SHA256_ED25519,
-  ChannelAttestations,
+  matchChannels,
+  type ChannelMask,
 } from "../2-primitives/3-channel-attestations";
+import { publicInboxTag } from "../1-services/plain-inbox-tags";
 import { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 
+import { discoveryCandidateSchema, projectChannels } from "./discovery-projection";
 import type { LoginAttempt } from "./1-sessions/login-attempt";
 import { Handles } from "./2-handles";
 import {
@@ -110,10 +113,8 @@ const MessageMetaDataSelfSchema = extend(MessageMetadataBaseSchema, {
   [MESSAGE_DATA_ALLOWED_TICKETS_KEY]: optional(array(Uint8ArraySchema)),
 });
 const MESSAGE_DATA_ALLOWED_TICKET_KEY = "a";
-const MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY = "i";
 const MessageMetadataPrivateSchema = extend(MessageMetadataBaseSchema, {
   [MESSAGE_DATA_ALLOWED_TICKET_KEY]: Uint8ArraySchema,
-  [MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY]: int().check(nonnegative()),
 });
 const MessageMetadataSchema = union([
   MessageMetadataBaseSchema,
@@ -149,7 +150,6 @@ export class GraffitiDecentralized implements Graffiti {
 
   protected readonly stringEncoder = new StringEncoder();
   protected readonly contentAddresses = new ContentAddresses();
-  protected readonly channelAttestations = new ChannelAttestations();
   protected readonly allowedAttestations = new AllowedAttestations();
 
   protected readonly sessions = new Sessions({
@@ -162,7 +162,6 @@ export class GraffitiDecentralized implements Graffiti {
   protected readonly objectEncoding = new ObjectEncoding({
     stringEncoder: this.stringEncoder,
     contentAddresses: this.contentAddresses,
-    channelAttestations: this.channelAttestations,
     allowedAttestations: this.allowedAttestations,
   });
 
@@ -530,7 +529,7 @@ export class GraffitiDecentralized implements Graffiti {
     const resolvedSession = this.sessions.resolveSession(session);
 
     // Encode the object
-    const { object, tags, objectBytes, allowedTickets } =
+    const { object, objectBytes, allowedTickets } =
       await this.objectEncoding.encode<Schema>(partialObject, session.actor, kind);
 
     // Generate a random key under which to store the object
@@ -558,7 +557,6 @@ export class GraffitiDecentralized implements Graffiti {
     try {
       await this.announceObject(
         object,
-        tags,
         allowedTickets,
         storageBucketKey,
         session,
@@ -630,7 +628,7 @@ export class GraffitiDecentralized implements Graffiti {
       const iterator = this.querySingleEndpoint<{}>(
         service.serviceEndpoint,
         {
-          tags,
+          tags: service.serviceEndpoint === personalInbox ? tags : [inboxRouteTag({ url: objectUrl })],
           objectSchema: {},
         },
         service.token,
@@ -708,18 +706,23 @@ export class GraffitiDecentralized implements Graffiti {
     const {
       object,
       storageBucketKey,
-      tags,
       allowedTickets,
     } = existing;
 
     if (!Array.isArray(object.allowed)) {
       // Learn shared originals through validation while the bytes still exist,
       // before removing any pins.
+      const sharedTags = inboxRoutes(object).map(inboxRouteTag);
       for (const inbox of resolvedSession.sharedInboxes) {
         try {
-          for await (const item of this.querySingleEndpoint<{}>(inbox.serviceEndpoint,
-            { tags: [new TextEncoder().encode(objectUrl)], objectSchema: {} }, inbox.token, session.actor)) {
-            if ("error" in item) throw item.error;
+          for (let i = 0; i < sharedTags.length; i += 64) {
+            const query = {
+              tags: sharedTags.slice(i, i + 64),
+              objectSchema: { properties: { url: { const: objectUrl } } },
+            };
+            for await (const item of this.querySingleEndpoint(inbox.serviceEndpoint, query, inbox.token, session.actor)) {
+              if ("error" in item) throw item.error;
+            }
           }
         } catch (error) { console.warn("Could not locate shared announcements for cleanup:", error); }
       }
@@ -739,7 +742,6 @@ export class GraffitiDecentralized implements Graffiti {
     // Announce the deletion to all inboxes
     await this.announceObject(
       object,
-      tags,
       allowedTickets,
       storageBucketKey,
       session,
@@ -927,29 +929,27 @@ export class GraffitiDecentralized implements Graffiti {
       throw new GraffitiErrorCursorExpired("Discovery reader changed");
     }
 
+    const matches = await compileGraffitiObjectSchema<Schema>(schema);
+    const candidateSchema = discoveryCandidateSchema(schema);
+    channels = [...new Set(channels)];
     // Turn the channels into tags
-    const tags = await Promise.all(
-      channels.map((c) =>
-        this.channelAttestations.register(
-          CHANNEL_ATTESTATION_METHOD_SHA256_ED25519,
-          c,
-        ),
-      ),
-    );
+    const tags = session
+      ? await Promise.all(channels.map(channel => publicInboxTag({ channel }, session.actor)))
+      : [];
 
-    const iterators: SingleEndpointQueryIterator<Schema>[] = allInboxes.map(
+    const iterators: SingleEndpointQueryIterator<JSONSchema>[] = allInboxes.map(
       (i) => {
         const cursor = cursors[i.serviceEndpoint];
-        return this.querySingleEndpoint<Schema>(
+        return this.querySingleEndpoint<JSONSchema>(
           i.serviceEndpoint,
           cursor
             ? {
                 cursor,
-                objectSchema: schema,
+                objectSchema: candidateSchema,
               }
             : {
-                tags,
-                objectSchema: schema,
+                tags: i.serviceEndpoint === personalInbox ? tags : inboxChannelTags(channels),
+                objectSchema: candidateSchema,
               },
           i.token,
           session?.actor,
@@ -958,29 +958,18 @@ export class GraffitiDecentralized implements Graffiti {
       },
     );
 
-    const render = (item: SingleEndpointQueryResult<Schema>, origin: string): GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined => {
+    const render = async (item: SingleEndpointQueryResult<JSONSchema>, origin: string): Promise<GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined> => {
       if (item.kind === RECORD_KIND_MEDIA) return;
-      const { object, tombstone, tags: receivedTags } = item;
-      // Inbox announcements can omit channel names, so recover the queried
-      // channels from their tags before applying the usual object mask.
-      const matchedChannels = channels.filter((_, index) =>
-        receivedTags.some(
-          (receivedTag) =>
-            tags[index].length === receivedTag.length &&
-            tags[index].every((byte, i) => byte === receivedTag[i]),
-        ),
-      );
+      const { object, tombstone } = item;
+      const matchedChannels = item.channelMask ? await matchChannels(item.channelMask, object.actor, channels) : [];
       if (matchedChannels.length === 0) {
         return {
           error: new Error("Inbox returned object without matching channels"),
           origin,
         };
       }
-      const maskedObject = maskGraffitiObject(
-        { ...object, channels: matchedChannels },
-        matchedChannels,
-        session?.actor,
-      ) as typeof object;
+      const maskedObject = projectChannels(object, matchedChannels, session?.actor);
+      if (!matches(maskedObject)) return;
       // The same inbox item can arrive through multiple inboxes.
       const deleted = tombstone === true;
       if (lastTombstoneState.get(object.url) === deleted) return;
@@ -990,14 +979,20 @@ export class GraffitiDecentralized implements Graffiti {
         : { object: maskedObject };
     };
 
+    const visibleObject: DiscoveryProjection = async (object, mask) => {
+      if (!mask) return;
+      const matched = await matchChannels(mask, object.actor, channels);
+      if (matched.length) return projectChannels(object, matched, session?.actor);
+    };
+
     const indexedIteratorNexts = iterators.map<
-      Promise<IndexedSingleEndpointQueryResult<Schema>>
-    >((it, index) => indexedSingleEndpointQueryNext<Schema>(it, index));
+      Promise<IndexedSingleEndpointQueryResult<JSONSchema>>
+    >((it, index) => indexedSingleEndpointQueryNext<JSONSchema>(it, index));
     let active = indexedIteratorNexts.length;
 
     try {
       while (active > 0) {
-        const next: IndexedSingleEndpointQueryResult<Schema> =
+        const next: IndexedSingleEndpointQueryResult<JSONSchema> =
           await Promise.race<any>(indexedIteratorNexts);
         if (next.error !== undefined) {
           if (
@@ -1021,7 +1016,7 @@ export class GraffitiDecentralized implements Graffiti {
         } else {
           // Re-arm the iterator
           indexedIteratorNexts[next.index] =
-            indexedSingleEndpointQueryNext<Schema>(
+            indexedSingleEndpointQueryNext<JSONSchema>(
               iterators[next.index],
               next.index,
             );
@@ -1031,14 +1026,14 @@ export class GraffitiDecentralized implements Graffiti {
             yield { error: item.error, origin: allInboxes[next.index].serviceEndpoint };
             continue;
           }
-          const visible = render(item, allInboxes[next.index].serviceEndpoint);
+          const visible = await render(item, allInboxes[next.index].serviceEndpoint);
           if (visible) yield visible;
         }
       }
-      for await (const { item, origin } of this.checkDeletionHints<Schema>(scan, schema)) {
+      for await (const { item, origin } of this.checkDeletionHints<Schema>(scan, schema, visibleObject)) {
         if ("error" in item) yield { error: item.error, origin };
         else {
-          const visible = render(item, origin);
+          const visible = await render(item, origin);
           if (visible) yield visible;
         }
       }
@@ -1055,7 +1050,7 @@ export class GraffitiDecentralized implements Graffiti {
 
     return {
       cursor: JSON.stringify({
-        protocol: 5,
+        protocol: 7,
         scope: scan.recipient,
         hints: [...scan.pendingHints.values()],
         channels,
@@ -1108,7 +1103,6 @@ export class GraffitiDecentralized implements Graffiti {
 
   async announceObject(
     object: GraffitiObjectBase,
-    tags: Uint8Array[],
     allowedTickets: Uint8Array[] | undefined,
     storageBucketKey: string,
     session: GraffitiSession,
@@ -1124,6 +1118,11 @@ export class GraffitiDecentralized implements Graffiti {
       [MESSAGE_DATA_STORAGE_BUCKET_KEY]: storageBucketKey,
     };
 
+    // Stored commitments carry the assertions; shared routing is a separate input.
+    const tags: Uint8Array[] = [];
+    const routes = inboxRoutes(object);
+    const personalTags = (recipient: string) =>
+      Promise.all(routes.map(route => publicInboxTag(route, recipient)));
     const toPin: { endpoint: string; token: string; id: string }[] = [];
     const allowed = object.allowed;
     if (Array.isArray(allowed)) {
@@ -1166,12 +1165,11 @@ export class GraffitiDecentralized implements Graffiti {
           const privateMetadata: MessageMetadata = {
             ...metadataBase,
             [MESSAGE_DATA_ALLOWED_TICKET_KEY]: allowedTickets[recipientIndex],
-            [MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY]: recipientIndex,
           };
           await this.inboxes.send(
             personalInbox.serviceEndpoint,
             {
-              [MESSAGE_TAGS_KEY]: tags,
+              [MESSAGE_TAGS_KEY]: await personalTags(recipient),
               [MESSAGE_OBJECT_KEY]: masked,
               [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : privateMetadata),
             },
@@ -1196,14 +1194,14 @@ export class GraffitiDecentralized implements Graffiti {
       // Send the object to each shared inbox
       const sharedInboxes = resolvedSession.sharedInboxes;
       const results = await Promise.allSettled(
-        sharedInboxes.map(async (inbox) => {
+        sharedInboxes.flatMap(inbox => inboxRoutes(object).map(async route => {
           const messageId = await this.inboxes.send(inbox.serviceEndpoint, {
             [MESSAGE_TAGS_KEY]: tags,
             [MESSAGE_OBJECT_KEY]: masked,
             [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : metadataBase),
-          });
+          }, route);
           toPin.push({ endpoint: inbox.serviceEndpoint, token: inbox.token, id: messageId });
-        }),
+        })),
       );
 
       // Publication requires every shared announcement. Recipient deliveries
@@ -1212,10 +1210,9 @@ export class GraffitiDecentralized implements Graffiti {
       if (!deleted && failed?.status === "rejected") {
         throw failed.reason;
       }
-      for (const [index, result] of results.entries()) {
+      for (const result of results) {
         if (result.status === "rejected") {
-          const inbox = sharedInboxes[index];
-          console.error("Error sending to inbox:", inbox);
+          console.error("Error sending a shared inbox announcement");
           console.error(result.reason);
         }
       }
@@ -1232,7 +1229,7 @@ export class GraffitiDecentralized implements Graffiti {
         : {}),
     };
     const personalMessageId = await this.inboxes.send(resolvedSession.personalInbox.serviceEndpoint, {
-      [MESSAGE_TAGS_KEY]: tags,
+      [MESSAGE_TAGS_KEY]: await personalTags(object.actor),
       [MESSAGE_OBJECT_KEY]: object,
       [MESSAGE_METADATA_KEY]: dagCborEncode(deleted ? { d: true } : selfMetadata),
     });
@@ -1455,7 +1452,7 @@ export class GraffitiDecentralized implements Graffiti {
             // Each continuation keeps its own pending IDs. Another consumer's
             // successful retry must not consume this consumer's delivery.
             return JSON.stringify({
-              version: 5,
+              version: 7,
               scope: recipient ?? null,
               cursor: doneValue,
               pending: [...pending.values()],
@@ -1523,7 +1520,7 @@ export class GraffitiDecentralized implements Graffiti {
     scan: DiscoveryScan = newScan(recipient),
   ): Promise<SingleEndpointQueryItem<Schema> | void> {
     const messageId = message.id;
-    const { o: object, m: metadataBytes, t: receivedTags } = message.m;
+    const { o: object, m: metadataBytes } = message.m;
 
     let metadata: MessageMetadata;
     try {
@@ -1543,13 +1540,15 @@ export class GraffitiDecentralized implements Graffiti {
     } = metadata;
     const allowedTickets = MESSAGE_DATA_ALLOWED_TICKETS_KEY in metadata
       ? metadata[MESSAGE_DATA_ALLOWED_TICKETS_KEY] : undefined;
-    const resultBase = {
+    if (allowedTickets && recipient !== object.actor) {
+      return { error: new Error("Only the author can read the complete allowed list"), retryable: false };
+    }
+    const resultBase: SingleEndpointQueryResult<Schema> = {
       kind: metadata[RECORD_KIND_KEY],
       messageId,
       object,
       storageBucketKey,
       allowedTickets,
-      tags: receivedTags,
     };
     const scope = recipient ?? null;
     const digest = await this.digestMessage(message.m);
@@ -1567,16 +1566,21 @@ export class GraffitiDecentralized implements Graffiti {
         if (cached.verified) addHint(scan, object.url, inboxEndpoint);
         return;
       }
-      if (cached.status === "verified") return resultBase;
+      if (cached.status === "verified") return { ...resultBase, channelMask: cached.channelMask };
     }
     const remember = (status: MessageState["status"]) => this.verification.remember(object.url, {
       scope, inbox: inboxEndpoint, id: messageId, digest, storageKey: storageBucketKey, status,
+      ...(resultBase.channelMask && { channelMask: resultBase.channelMask }),
     });
     const retry = async (error: Error): Promise<SingleEndpointQueryItem<Schema> | void> => {
       // InboxHistory has persisted the payload. Save this reader's state
       // before advancing; each consumer still owns its pending deliveries.
       const status = await remember("pending");
-      if (status === "verified") return resultBase;
+      if (status === "verified") {
+        const concurrent = (await this.verification.read(object.url)).find(entry =>
+          entry.scope === scope && entry.inbox === inboxEndpoint && entry.id === messageId);
+        return { ...resultBase, channelMask: concurrent?.channelMask };
+      }
       if (status === "deleted") { addHint(scan, object.url, inboxEndpoint); return; }
       if (status === "invalid") return;
       return { error, retryable: true };
@@ -1611,9 +1615,9 @@ export class GraffitiDecentralized implements Graffiti {
       const privateObjectInfo = allowedTickets
         ? { allowedTickets }
         : MESSAGE_DATA_ALLOWED_TICKET_KEY in metadata
-          ? { recipient: recipient ?? "null", allowedTicket: metadata[MESSAGE_DATA_ALLOWED_TICKET_KEY], allowedIndex: metadata[MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY] }
+          ? { recipient: recipient ?? "null", allowedTicket: metadata[MESSAGE_DATA_ALLOWED_TICKET_KEY] }
           : undefined;
-      await this.objectEncoding.validate(object, receivedTags, objectBytes, privateObjectInfo, metadata[RECORD_KIND_KEY]);
+      resultBase.channelMask = await this.objectEncoding.validate(object, objectBytes, privateObjectInfo, metadata[RECORD_KIND_KEY]);
     } catch (error) {
       validationError = new Error("Invalid inbox object", { cause: error });
     }
@@ -1656,7 +1660,7 @@ export class GraffitiDecentralized implements Graffiti {
   }
 
   private async *checkDeletionHints<Schema extends JSONSchema>(
-    scan: DiscoveryScan, schema: Schema,
+    scan: DiscoveryScan, schema: Schema, project?: DiscoveryProjection,
   ): AsyncGenerator<{ item: SingleEndpointQueryItem<Schema>; origin: string }> {
     const matches = await compileGraffitiObjectSchema<Schema>(schema);
     const due = new Set([...scan.pendingHints.values()]
@@ -1682,17 +1686,19 @@ export class GraffitiDecentralized implements Graffiti {
           if (!message || await this.digestMessage(message.m) !== entry.digest) {
             throw new GraffitiErrorCursorExpired("Verified announcement is no longer cached");
           }
-          return message;
+          const object = project ? await project(message.m.o, entry.channelMask) : message.m.o;
+          return { message, object };
         };
         let original = verified[0];
-        let message = await readOriginal(original);
-        // Shared copies can omit channels that an author's copy includes.
-        // Use a verified copy matching this query when rendering its deletion.
+        let copy = await readOriginal(original);
+        // An inbox copy can omit the channels authenticated by its stored mask.
+        // Compare the same visible object a live discovery would return.
         for (const candidate of verified.slice(1)) {
-          if (matches(message.m.o)) break;
+          if (copy.object && matches(copy.object)) break;
           original = candidate;
-          message = await readOriginal(original);
+          copy = await readOriginal(original);
         }
+        const { message, object } = copy;
         let endpoint: Promise<string> | undefined;
         const checks = await Promise.all([...new Set(verified.map(entry => entry.storageKey))].map(async key => {
           if (verified.filter(entry => entry.storageKey === key).every(entry => entry.status === "deleted")) return true;
@@ -1709,11 +1715,10 @@ export class GraffitiDecentralized implements Graffiti {
         // Recheck after I/O: another discovery may have verified a rotated key.
         verified = (await this.verification.read(url)).filter(entry => entry.scope === scan.recipient && entry.verified);
         const deleted = checks.every(Boolean) && verified.every(entry => entry.status === "deleted");
-        const object = message.m.o;
-        if (deleted && matches(object)) {
+        if (deleted && object && matches(object)) {
           const metadata = MessageMetadataSchema.parse(dagCborDecode(message.m.m));
           yield { origin, item: {
-            object, messageId: original.id, storageBucketKey: original.storageKey, tags: message.m.t,
+            object, messageId: original.id, storageBucketKey: original.storageKey, channelMask: original.channelMask,
             allowedTickets: "s" in metadata ? metadata.s : undefined,
             kind: metadata[RECORD_KIND_KEY], tombstone: true,
           } };
@@ -1759,8 +1764,8 @@ const PendingHintSchema = strictObject({
 });
 type PendingHint = infer_<typeof PendingHintSchema>;
 const CursorSchema = strictObject({
-  // The metadata migration replaced announcement IDs and reset their caches.
-  protocol: literal(5),
+  // Earlier checkpoints subscribe only to the pre-commitment routing tags.
+  protocol: literal(7),
   scope: nullable(string()),
   hints: array(PendingHintSchema),
   cursors: record(url(), string()),
@@ -1778,18 +1783,21 @@ const PendingMessageSchema = strictObject({
   pin: optional(literal(true)),
 });
 const SingleEndpointCursorSchema = strictObject({
-  version: literal(5),
+  version: literal(7),
   scope: nullable(string()),
   cursor: string(),
   pending: array(PendingMessageSchema),
 });
 
+type DiscoveryProjection = (object: GraffitiObjectBase, mask?: ChannelMask) =>
+  Promise<GraffitiObjectBase | undefined>;
+
 interface SingleEndpointQueryResult<Schema extends JSONSchema> {
+  channelMask?: ChannelMask;
   kind?: RecordKind;
   messageId: string;
   object: GraffitiObject<Schema>;
   storageBucketKey: string;
-  tags: Uint8Array[];
   allowedTickets: Uint8Array[] | undefined;
   tombstone?: boolean;
 }

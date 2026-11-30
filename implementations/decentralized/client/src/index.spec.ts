@@ -1,5 +1,4 @@
 // Register the cache tests' verification spy before importing its consumers.
-import { channelAttestationCacheTests } from "./2-primitives/3-channel-attestations-cache-tests";
 import type {
   Graffiti,
   JSONSchema,
@@ -44,6 +43,7 @@ import { unpinCleanupTests, unpinCleanupIntegrationTests } from "./3-protocol/5-
 import { deletionHintTests } from "./3-protocol/5-deletion-hint-tests";
 import { personalInboxPinTests } from "./3-protocol/5-personal-inbox-pin-tests";
 import { verificationStateTests } from "./3-protocol/4-discovery/verification-state-tests";
+import { assertionMigrationTests } from "../test/assertion-migration-tests";
 import { objectEncodingTests } from "./3-protocol/3-object-encoding-tests";
 import { GraffitiDecentralized } from "./3-protocol/5-graffiti";
 import { discoveryAsyncTests } from "./3-protocol/5-discovery-async-tests";
@@ -110,8 +110,9 @@ describe("GraffitiDecentralized Tests", () => {
   stringEncodingTests();
   contentAddressesTests();
   channelAttestationTests();
-  channelAttestationCacheTests();
   allowedAttestationTests();
+
+  assertionMigrationTests(() => sessions.map(session => sessionMethods.resolveSession(session)));
 
   // Protocol tests
   handleTests(handles[0]);

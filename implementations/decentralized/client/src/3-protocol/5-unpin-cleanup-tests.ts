@@ -73,13 +73,13 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       const after = (await rows(original.url)).results;
       expect(after.filter(row => row.sponsor === owner.accountId)).toEqual([]);
       expect(after.filter(row => row.sponsor === recipient.accountId).map(row => row.id)).toEqual([authorSharedId]);
-      expect((await rows(unrelated.url)).results.filter(row => row.sponsor === owner.accountId)).toHaveLength(2);
-      // Both new deletion hints remain unpinned; neither refers to an old entry ID.
+      expect((await rows(unrelated.url)).results.filter(row => row.sponsor === owner.accountId)).toHaveLength(3);
+      // URL, channel and author hints remain unpinned.
       const hints = after.filter(row => {
         const bytes = dagCborDecode<Uint8Array>(new Uint8Array(row.metadata));
         return dagCborDecode<Record<string, unknown>>(bytes).d === true;
       });
-      expect(hints).toHaveLength(2);
+      expect(hints).toHaveLength(3);
       expect(hints.every(row => row.sponsor === null)).toBe(true);
       await writer.delete(unrelated, session);
     });

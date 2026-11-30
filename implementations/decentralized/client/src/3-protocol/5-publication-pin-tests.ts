@@ -1,3 +1,4 @@
+import { decode as dagCborDecode } from "@ipld/dag-cbor";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { GraffitiSession } from "@graffiti-garden/api";
 import { GraffitiDecentralized } from "./5-graffiti";
@@ -35,6 +36,31 @@ function setup() {
 export function publicationPinTests() {
   describe("Publication pins", () => {
     afterEach(() => vi.restoreAllMocks());
+
+    test("each shared announcement has exactly one independent route", async () => {
+      const { graffiti, send } = setup();
+      const object = await graffiti.post({ value: {}, channels: ["first", "second"] }, { actor });
+      const copies = send.mock.calls.filter(([endpoint]) => endpoint === shared);
+      expect(copies.map(([, , route]) => route)).toEqual([{ url: object.url }, { channel: "first" }, { channel: "second" }]);
+      expect(copies.every(([, m]) => m.t.length === 0 && m.o.channels.length === 0)).toBe(true);
+    });
+
+    test("recipient copies omit ticket indices and use recipient-scoped routing", async () => {
+      const { graffiti, send } = setup();
+      const allowed = ["did:web:first.test", "did:web:second.test"];
+      vi.spyOn(graffiti.services.dids, "resolve").mockImplementation(async id => ({
+        id, service: [{ id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: "https://recipient.test/inbox" }],
+      }));
+      await graffiti.post({ value: {}, channels: ["channel"], allowed }, { actor });
+      const recipients = send.mock.calls.filter(([endpoint]) => endpoint === "https://recipient.test/inbox").map(([, m]) => m);
+      expect(recipients).toHaveLength(2);
+      expect(recipients[0].t[1]).not.toEqual(recipients[1].t[1]);
+      for (const m of recipients) {
+        expect(m.o.channels).toEqual([]);
+        expect(dagCborDecode(m.m)).toHaveProperty("a");
+        expect(dagCborDecode(m.m)).not.toHaveProperty("i");
+      }
+    });
 
     test("waits for both shared and personal pins before publishing", async () => {
       const { graffiti, pin, unpin, remove } = setup();
@@ -141,7 +167,7 @@ export function publicationPinIntegrationTests(
       `).bind(object.url).all<{ owner: number; sponsor: number }>();
       const sponsor = decentralizedTestUsers[0].accountId;
       expect((await pins()).results).toEqual([
-        ...(!privateObject ? [{ owner: 0, sponsor }] : []),
+        ...(!privateObject ? [{ owner: 0, sponsor }, { owner: 0, sponsor }] : []),
         { owner: sponsor, sponsor },
       ]);
       // The complete author copy is enough, even when the author is allowed.
@@ -157,7 +183,7 @@ export function publicationPinIntegrationTests(
       if (privateObject) {
         // Delivery itself is anonymous. The recipient sponsors its own entry
         // only after verifying the object and its private access ticket.
-        // Skipping the author must preserve this recipient's ticket index.
+        // A single ticket authenticates the recipient without describing their position.
         expect((await useGraffiti().get(object.url, {}, { session: recipient })).url).toBe(object.url);
         const recipientId = decentralizedTestUsers[1].accountId;
         expect((await pins()).results).toEqual([

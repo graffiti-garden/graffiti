@@ -169,6 +169,27 @@ export function deletionHintTests() {
       expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
     });
 
+    test("matches live and deleted masked copies on verified visible channels", async () => {
+      const graffiti = new ValidationGraffiti();
+      const { message, bytes } = await graffiti.announcement("salted");
+      const masked = { ...message, m: { ...message.m, o: { ...message.m.o, channels: [] } } };
+      serveMessages(graffiti, [masked]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
+      const visible = { properties: { channels: { contains: { const: channel } } } } as const;
+      const hidden = { properties: { channels: { maxItems: 0 } } } as const;
+      const matches = await collectDiscovery(graffiti.discover([channel], visible));
+      const misses = await collectDiscovery(graffiti.discover([channel], hidden));
+      expect(matches.entries).toEqual([{ object: message.m.o }]);
+      expect(misses.entries).toEqual([]);
+
+      read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(masked)]));
+      expect((await collectDiscovery(graffiti.continueDiscover(matches.cursor))).entries)
+        .toEqual([{ tombstone: true, object: message.m.o }]);
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(masked)]));
+      expect((await collectDiscovery(graffiti.continueDiscover(misses.cursor))).entries).toEqual([]);
+    });
+
     test("bounds deferred deletion checks without replaying healthy announcements", async () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
       const graffiti = new ValidationGraffiti();
