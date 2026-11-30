@@ -8,7 +8,7 @@ import { getValue, getValues, putValue, deleteValue, exportKeys } from "./db";
 import { bodyLimit } from "hono/body-limit";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 
-const MAX_VALUE_SIZE = 25 * 1024 * 1024; // 25mb
+const MAX_VALUE_SIZE = 25 * 1024 * 1024 + 29; // 25 MiB plaintext and AEAD framing
 // Every batch-capable server accepts this baseline, so clients do not need
 // to ask what a server's accepted batch size is. In testing, larger batches
 // give little additional benefit.
@@ -16,12 +16,12 @@ const MAX_BATCH_KEYS = 32;
 // 1mb of value bytes keeps the buffered CBOR response bounded and lets one
 // request carry 32 Graffiti validation values of up to 32kb each. Both the
 // per-value limit and keys.length * maxValueBytes must fit this budget.
-const MAX_BATCH_TOTAL_VALUE_BYTES = 1024 * 1024; // 1mb = 32 * 32kb
+const MAX_BATCH_TOTAL_VALUE_BYTES = 1024 * 1024 + MAX_BATCH_KEYS * 29; // plus the per-value encryption overhead
 // 32kb covers 32 maximum-length keys (255 UTF-16 code units each). Such
 // keys can occupy about 24 KiB in UTF-8, plus CBOR framing.
 const MAX_BATCH_BODY_BYTES = 32 * 1024;
 
-const KeySchema = z.string().min(1).max(255);
+const KeySchema = z.string().regex(/^b1\.[A-Za-z0-9_-]{43}$/);
 const BinaryDataSchema = z.string().openapi({
   type: "string",
   format: "binary",
@@ -40,7 +40,7 @@ const getValueRoute = createRoute({
   description:
     "Gets the binary data value associated with a key from the bucket.",
   tags: ["Storage Bucket"],
-  path: "/value/{key}",
+  path: "/v1/value/{key}",
   request: {
     params: z.object({
       key: KeySchema,
@@ -96,7 +96,7 @@ const getValuesRoute = createRoute({
   method: "post",
   description: "Gets the binary data values associated with several key from the bucket. Results are in key order",
   tags: ["Storage Bucket"],
-  path: "/values",
+  path: "/v1/values",
   request: {
     body: {
       required: true,
@@ -122,7 +122,7 @@ const getValuesRoute = createRoute({
 });
 
 storageBucket.use(
-  "/values",
+  "/v1/values",
   bodyLimit({
     maxSize: MAX_BATCH_BODY_BYTES,
     onError: () => {
@@ -148,9 +148,9 @@ storageBucket.openapi(getValuesRoute, async (c) => {
 
 const putValueRoute = createRoute({
   method: "put",
-  description: "Puts a binary data value in the bucket associated with a key.",
+  description: "Store a ciphertext under its locator. Graffiti-Bucket-Export-Key carries the owner’s compact JWE, and Graffiti-Bucket-Owner identifies its recovery credential.",
   tags: ["Storage Bucket"],
-  path: "/value/{key}",
+  path: "/v1/value/{key}",
   request: {
     params: z.object({
       key: KeySchema,
@@ -170,11 +170,12 @@ const putValueRoute = createRoute({
     201: { description: "Successfully uploaded value" },
     401: { description: "Invalid authorization" },
     403: { description: "Cannot upload to someone else's bucket" },
+    409: { description: "Bucket uses another recovery credential" },
     413: { description: "Body is too large" },
   },
 });
 storageBucket.use(
-  "/value/:key",
+  "/v1/value/:key",
   bodyLimit({
     maxSize: MAX_VALUE_SIZE,
     onError: (c) => {
@@ -199,7 +200,7 @@ const deleteValueRoute = createRoute({
   method: "delete",
   description: "Deletes the binary value associated with a key from the bucket",
   tags: ["Storage Bucket"],
-  path: "/value/{key}",
+  path: "/v1/value/{key}",
   request: {
     params: z.object({
       key: KeySchema,
@@ -224,7 +225,7 @@ storageBucket.openapi(
     method: "post",
     description: "Export all keys that have values within a bucket",
     tags: ["Storage Bucket"],
-    path: "/export",
+    path: "/v1/export",
     request: {
       body: {
         required: true,
@@ -240,7 +241,7 @@ storageBucket.openapi(
         content: {
           "application/cbor": {
             schema: z.object({
-              keys: z.array(z.string()),
+              keys: z.array(z.object({ locator: KeySchema, wrapped: z.string() })),
               cursor: z.string().nullable(),
             }),
           },

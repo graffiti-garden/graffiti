@@ -20,6 +20,8 @@ import {
 } from "zod/mini";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
+import { bearerToken } from "./utilities";
+import { ownerCredentials } from "./owner-authorization";
 
 const AUTHORIZATION_ENDPOINT_METHOD_PREFIX_OAUTH2 = "oauth2:";
 
@@ -159,6 +161,7 @@ export class Authorization {
             const callbackUrl = new URL(req.url ?? "/", redirectUri);
             await this.onCallbackUrl({
               loginId,
+              authorizationEndpoint,
               callbackUrl,
               configuration,
               expectedState: state,
@@ -264,6 +267,7 @@ export class Authorization {
       .then((configuration) =>
         this.onCallbackUrl({
           loginId,
+          authorizationEndpoint,
           callbackUrl,
           configuration,
           expectedState: state,
@@ -280,6 +284,7 @@ export class Authorization {
 
   protected async onCallbackUrl(args: {
     loginId: string;
+    authorizationEndpoint: string;
     callbackUrl: URL;
     configuration: any;
     expectedState: string;
@@ -300,7 +305,6 @@ export class Authorization {
     });
 
     if (this.activeLoginId !== loginId) return;
-    const token = response.access_token;
     const scope = response.scope;
     const grantedEndpoints =
       scope?.split(" ").map(decodeURIComponent) || serviceEndpoints;
@@ -311,6 +315,9 @@ export class Authorization {
     ) {
       throw new Error("Not all requested service endpoints were granted.");
     }
+    const account = typeof response.graffiti_account === "string" ? response.graffiti_account : [...grantedEndpoints].sort();
+    const token = await ownerCredentials.grant(response.access_token, JSON.stringify([args.authorizationEndpoint, account]));
+    if (this.activeLoginId !== loginId) return;
 
     // Send a logged in event
     const loginEvent: LoginEvent = new CustomEvent("login", {
@@ -324,7 +331,7 @@ export class Authorization {
 
   async logout(authorizationEndpoint: string, token: string): Promise<void> {
     const configuration = await this.getAuthorizationConfiguration(authorizationEndpoint);
-    await tokenRevocation(configuration, token);
+    await tokenRevocation(configuration, bearerToken(token));
   }
 
   protected async getAuthorizationConfiguration(

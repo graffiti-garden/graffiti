@@ -4,7 +4,7 @@ import type { Bindings } from "../../env";
 // The bucket stores small objects (<32kb, typically Graffiti objects)
 // in SQL storage for fast retrieval. Larger objects are stored in R2.
 export const SMALL_VALUE_LIMIT = 32 * 1024;
-const MAX_VALUE_SIZE = 25 * 1024 * 1024;
+const MAX_VALUE_SIZE = 25 * 1024 * 1024 + 29; // version, nonce, GCM tag
 export const EXPORT_PAGE_SIZE = 100;
 
 // NULL value means the bytes live in R2. Even an empty SQLite value is non-NULL.
@@ -60,8 +60,9 @@ export class StorageBucketDO extends DurableObject<Bindings> {
     this.bucketId = state.id.name!;
     this.sql = state.storage.sql;
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, value BLOB, etag TEXT, CHECK ((value IS NULL) = (etag IS NULL))) WITHOUT ROWID",
+      "CREATE TABLE IF NOT EXISTS bucket_items_v1 (key TEXT PRIMARY KEY, value BLOB, etag TEXT, wrapped TEXT NOT NULL, CHECK ((value IS NULL) = (etag IS NULL))) WITHOUT ROWID",
     );
+    this.sql.exec("CREATE TABLE IF NOT EXISTS bucket_owner_v1 (id INTEGER PRIMARY KEY CHECK(id = 1), fingerprint TEXT NOT NULL)");
     // Keep the deletion marker in the bucket itself. A worker may have cached
     // its old database row, but it must not be able to write into it again.
     this.sql.exec("CREATE TABLE IF NOT EXISTS deleted_bucket (id INTEGER PRIMARY KEY)");
@@ -70,7 +71,7 @@ export class StorageBucketDO extends DurableObject<Bindings> {
 
   private entry(key: string) {
     return this.sql
-      .exec<Entry>("SELECT value, etag FROM entries WHERE key = ?", key)
+      .exec<Entry>("SELECT value, etag FROM bucket_items_v1 WHERE key = ?", key)
       .toArray()[0];
   }
 
@@ -124,7 +125,7 @@ export class StorageBucketDO extends DurableObject<Bindings> {
     const placeholders = keys.map(() => "?").join(", ");
     const rows = this.sql
       .exec<BatchEntry>(
-        `SELECT key, value, etag FROM entries WHERE key IN (${placeholders})`,
+        `SELECT key, value, etag FROM bucket_items_v1 WHERE key IN (${placeholders})`,
         ...keys,
       )
       .toArray();
@@ -162,14 +163,15 @@ export class StorageBucketDO extends DurableObject<Bindings> {
     key: string,
     bucketKey: string,
     value: ReadableStream<Uint8Array> | Uint8Array,
+    wrapped: string,
     length?: number,
   ) {
     // Reserve a new key before uploading, but leave existing small bytes in
     // place so GET can still return them while R2 receives the new value.
     // Reserving a new key confirms the database is not full yet.
     const inserted = this.sql.exec(
-      "INSERT OR IGNORE INTO entries (key, value, etag) VALUES (?, NULL, NULL)",
-      key,
+      "INSERT OR IGNORE INTO bucket_items_v1 (key, value, etag, wrapped) VALUES (?, NULL, NULL, ?)",
+      key, wrapped,
     ).rowsWritten > 0;
     try {
       // R2 receives only the body stream, not the Request's Content-Length
@@ -180,30 +182,49 @@ export class StorageBucketDO extends DurableObject<Bindings> {
         : (value as ReadableStream<Uint8Array>).pipeThrough(new FixedLengthStream(length));
       await this.env.STORAGE.put(bucketKey, body);
     } catch (error) {
-      if (inserted) this.sql.exec("DELETE FROM entries WHERE key = ?", key);
+      if (inserted) this.sql.exec("DELETE FROM bucket_items_v1 WHERE key = ?", key);
       throw error;
     }
     if (!inserted) {
       // If there was already a value, make it null only after R2 succeeds.
       this.sql.exec(
-        "UPDATE entries SET value = NULL, etag = NULL WHERE key = ? AND value IS NOT NULL",
-        key,
+        "UPDATE bucket_items_v1 SET value = NULL, etag = NULL, wrapped = ? WHERE key = ?",
+        wrapped, key,
       );
     }
   }
 
   private async put(key: string, request: Request) {
     if (this.deleted) return new Response("Bucket not found", { status: 404 });
-    const bucketKey = `${this.bucketId}/${key}`;
     if (!request.body) return new Response("Missing body", { status: 400 });
+    const owner = request.headers.get("Graffiti-Bucket-Owner");
+    const wrapped = request.headers.get("Graffiti-Bucket-Export-Key");
+    if (!owner || !/^[A-Za-z0-9_-]{43}$/.test(owner) || !wrapped || wrapped.length > 4096 ||
+      !/^[A-Za-z0-9_.-]+$/.test(wrapped)) return new Response("Missing or invalid encrypted bucket headers", { status: 400 });
+    const previous = this.sql.exec<{ fingerprint: string }>("SELECT fingerprint FROM bucket_owner_v1 WHERE id = 1").toArray()[0];
+    if (previous && previous.fingerprint !== owner) {
+      return new Response("This bucket uses another account recovery code", { status: 409 });
+    }
     const lengthHeader = request.headers.get("Content-Length");
     const length = lengthHeader === null ? NaN : Number(lengthHeader);
     if (Number.isSafeInteger(length) && length > MAX_VALUE_SIZE) {
       return new Response("Body is too large", { status: 413 });
     }
+    // Pin before an R2 upload can yield. A failed first write cannot leave
+    // an empty bucket tied to a credential that never stored an item.
+    if (!previous) this.sql.exec("INSERT INTO bucket_owner_v1 (id, fingerprint) VALUES (1, ?)", owner);
+    try {
+      return await this.putContents(key, request, wrapped, length);
+    } finally {
+      if (!previous) this.sql.exec("DELETE FROM bucket_owner_v1 WHERE NOT EXISTS (SELECT 1 FROM bucket_items_v1)");
+    }
+  }
+
+  private async putContents(key: string, request: Request, wrapped: string, length: number) {
+    const bucketKey = `${this.bucketId}/${key}`;
     if (Number.isSafeInteger(length) && length > SMALL_VALUE_LIMIT) {
       // If the object is large, put it in big storage (R2)
-      await this.putLarge(key, bucketKey, request.body, length);
+      await this.putLarge(key, bucketKey, request.body!, wrapped, length);
       return new Response(null, { status: 201 });
     }
 
@@ -212,15 +233,16 @@ export class StorageBucketDO extends DurableObject<Bindings> {
     if (value.length > MAX_VALUE_SIZE) return new Response("Body is too large", { status: 413 });
     if (value.length > SMALL_VALUE_LIMIT) {
       // If it is too big, put it in big storage
-      await this.putLarge(key, bucketKey, value);
+      await this.putLarge(key, bucketKey, value, wrapped);
     } else {
       // Otherwise put it in small storage (SQL)
       const etag = await etagFor(value);
       this.sql.exec(
-        "INSERT OR REPLACE INTO entries (key, value, etag) VALUES (?, ?, ?)",
+        "INSERT OR REPLACE INTO bucket_items_v1 (key, value, etag, wrapped) VALUES (?, ?, ?, ?)",
         key,
         value,
         etag,
+        wrapped,
       );
       await this.env.STORAGE.delete(bucketKey);
     }
@@ -236,7 +258,7 @@ export class StorageBucketDO extends DurableObject<Bindings> {
     const bucketKey = `${this.bucketId}/${key}`;
     // Delete R2 first so a failed R2 delete cannot produce a false 404.
     await this.env.STORAGE.delete(bucketKey);
-    this.sql.exec("DELETE FROM entries WHERE key = ?", key);
+    this.sql.exec("DELETE FROM bucket_items_v1 WHERE key = ?", key);
     return new Response(null, { status: 204 });
   }
 
@@ -244,16 +266,16 @@ export class StorageBucketDO extends DurableObject<Bindings> {
     await this.writes;
     if (this.deleted) return { keys: [], cursor: null };
     const rows = this.sql
-      .exec<{ key: string }>(
-        "SELECT key FROM entries WHERE key > ? ORDER BY key LIMIT ?",
+      .exec<{ key: string; wrapped: string }>(
+        "SELECT key, wrapped FROM bucket_items_v1 WHERE key > ? ORDER BY key LIMIT ?",
         cursor ?? "",
         EXPORT_PAGE_SIZE + 1,
       )
       .toArray();
-    const keys = rows.slice(0, EXPORT_PAGE_SIZE).map((row) => row.key);
+    const keys = rows.slice(0, EXPORT_PAGE_SIZE).map(row => ({ locator: row.key, wrapped: row.wrapped }));
     return {
       keys,
-      cursor: rows.length > EXPORT_PAGE_SIZE ? keys.at(-1)! : null,
+      cursor: rows.length > EXPORT_PAGE_SIZE ? keys.at(-1)!.locator : null,
     };
   }
 
@@ -266,14 +288,14 @@ export class StorageBucketDO extends DurableObject<Bindings> {
 
       while (true) {
         const keys = this.sql
-          .exec<{ key: string }>("SELECT key FROM entries LIMIT ?", EXPORT_PAGE_SIZE)
+          .exec<{ key: string }>("SELECT key FROM bucket_items_v1 LIMIT ?", EXPORT_PAGE_SIZE)
           .toArray()
           .map(({ key }) => key);
         if (!keys.length) break;
 
         await this.env.STORAGE.delete(keys.map((key) => `${this.bucketId}/${key}`));
         this.sql.exec(
-          `DELETE FROM entries WHERE key IN (${keys.map(() => "?").join(", ")})`,
+          `DELETE FROM bucket_items_v1 WHERE key IN (${keys.map(() => "?").join(", ")})`,
           ...keys,
         );
       }

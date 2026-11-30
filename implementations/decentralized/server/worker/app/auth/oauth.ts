@@ -121,7 +121,7 @@ oauth.post("/token", async (c) => {
   const { token } = await createSessionToken(c, result.account_id, "oauth");
 
   // Return the access token
-  return c.json({ access_token: token, token_type: "bearer" });
+  return c.json({ access_token: token, token_type: "bearer", graffiti_account: String(result.account_id) });
 });
 
 oauth.post("/revoke", async (c) => {

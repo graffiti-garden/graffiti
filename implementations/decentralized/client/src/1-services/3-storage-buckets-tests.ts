@@ -1,15 +1,18 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { beforeAll, afterEach, describe, expect, test, vi } from "vitest";
+import { bucketItem, BUCKET_OVERHEAD, openBucketValue } from "./bucket-crypto";
 import { StorageBuckets } from "./3-storage-buckets";
-import { GraffitiErrorUnauthorized } from "./utilities";
+import { bearerToken, GraffitiErrorUnauthorized } from "./utilities";
 import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 
 export function storageBucketTests(
   storageBucketEndpoint: string,
-  storageBucketToken: string,
+  getToken: () => string,
 ) {
   describe("Storage buckets", async () => {
     const storageBuckets = new StorageBuckets();
+    let storageBucketToken: string;
+    beforeAll(() => { storageBucketToken = getToken(); });
 
     test("put, get, delete", async () => {
       const key = Math.random().toString(36).substring(2, 15);
@@ -50,7 +53,8 @@ export function storageBucketTests(
       "conditional GET validates current bytes at size %i",
       async (size) => {
         const key = crypto.randomUUID();
-        const url = `${storageBucketEndpoint}/value/${key}`;
+        const item = await bucketItem(storageBucketEndpoint, key);
+        const url = `${storageBucketEndpoint}/v1/value/${item.locator}`;
         const bytes = new Uint8Array(size).fill(7);
         await storageBuckets.put(
           storageBucketEndpoint,
@@ -62,7 +66,7 @@ export function storageBucketTests(
         const etag = initial.headers.get("ETag")!;
         expect(etag).toMatch(/^"[^"]+"$/);
         expect(initial.headers.get("Cache-Control")).toBe("private, max-age=31536000, must-revalidate");
-        expect(new Uint8Array(await initial.arrayBuffer())).toEqual(bytes);
+        expect(await openBucketValue(item, new Uint8Array(await initial.arrayBuffer()))).toEqual(bytes);
 
         for (const condition of [
           etag,
@@ -84,7 +88,7 @@ export function storageBucketTests(
           headers: { "If-None-Match": '"different"' },
         });
         expect(mismatch.status).toBe(200);
-        expect(new Uint8Array(await mismatch.arrayBuffer())).toEqual(bytes);
+        expect(await openBucketValue(item, new Uint8Array(await mismatch.arrayBuffer()))).toEqual(bytes);
 
         // Malformed validators (including previously emitted bare hashes)
         // cause a full read without reaching R2's strict condition parser.
@@ -100,7 +104,7 @@ export function storageBucketTests(
           });
           expect(response.status, condition).toBe(200);
           expect(response.headers.get("ETag")).toBe(etag);
-          expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+          expect(await openBucketValue(item, new Uint8Array(await response.arrayBuffer()))).toEqual(bytes);
         }
 
         const updated = new Uint8Array(size).fill(8);
@@ -115,7 +119,7 @@ export function storageBucketTests(
         });
         expect(changed.status).toBe(200);
         expect(changed.headers.get("ETag")).not.toBe(etag);
-        expect(new Uint8Array(await changed.arrayBuffer())).toEqual(updated);
+        expect(await openBucketValue(item, new Uint8Array(await changed.arrayBuffer()))).toEqual(updated);
 
         await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
         for (const condition of [etag, "*"]) {
@@ -135,7 +139,7 @@ export function storageBucketTests(
           headers: { "If-None-Match": etag },
         });
         expect(recreated.status).toBe(200);
-        expect(new Uint8Array(await recreated.arrayBuffer())).toEqual(updated);
+        expect(await openBucketValue(item, new Uint8Array(await recreated.arrayBuffer()))).toEqual(updated);
       },
     );
 
@@ -143,7 +147,8 @@ export function storageBucketTests(
       const key = crypto.randomUUID();
       const bytes = new Uint8Array([1, 2, 3]);
       await storageBuckets.put(storageBucketEndpoint, key, bytes, storageBucketToken);
-      const url = `${storageBucketEndpoint}/value/${key}`;
+      const item = await bucketItem(storageBucketEndpoint, key);
+        const url = `${storageBucketEndpoint}/v1/value/${item.locator}`;
 
       const original = globalThis.fetch;
       const calls: { url: string; cache?: RequestCache; method?: string }[] = [];
@@ -209,7 +214,7 @@ export function storageBucketTests(
         vi.stubGlobal("fetch", fetch);
         try {
           const buckets = new StorageBuckets();
-          const reads = Promise.allSettled(Array.from({ length: count }, (_, i) => buckets.get(storageBucketEndpoint, String(i), { maxBytes: 32 * 1024 })));
+          const reads = Promise.allSettled(Array.from({ length: count }, (_, i) => buckets["getWire"](storageBucketEndpoint, String(i), { maxBytes: 32 * 1024 })));
           await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
           controller.abort(failure);
           expect(await reads).toEqual(Array.from({ length: count }, () => ({ status: "rejected", reason: failure })));
@@ -225,7 +230,7 @@ export function storageBucketTests(
         }, { highWaterMark: 0 });
         vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { headers: { "Content-Length": "1", "Content-Encoding": "gzip" } })));
         const buckets = new StorageBuckets();
-        const results = await Promise.allSettled(["a", "b"].map((key) => buckets.get(storageBucketEndpoint, key, { maxBytes: 16 })));
+        const results = await Promise.allSettled(["a", "b"].map((key) => buckets["getWire"](storageBucketEndpoint, key, { maxBytes: 16 })));
         for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { message: "Value exceeds maximum byte limit" } });
         expect(cancel).toHaveBeenCalledOnce();
         expect(body.locked).toBe(false);
@@ -236,8 +241,8 @@ export function storageBucketTests(
         vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]))));
         try {
           const buckets = new StorageBuckets();
-          await buckets.get(storageBucketEndpoint, "large", { maxBytes: 1024 * 1024 });
-          await buckets.get(storageBucketEndpoint, "media", { maxBytes: 32 * 1024, cache: "default" });
+          await buckets["getWire"](storageBucketEndpoint, "large", { maxBytes: 1024 * 1024 });
+          await buckets["getWire"](storageBucketEndpoint, "media", { maxBytes: 32 * 1024, cache: "default" });
           expect(timeout).not.toHaveBeenCalled();
         } finally { timeout.mockRestore(); }
       });
@@ -254,7 +259,7 @@ export function storageBucketTests(
         const headers = new Headers({ "Content-Length": String(wireLength) });
         if (encoding) headers.set("Content-Encoding", encoding);
         vi.stubGlobal("fetch", vi.fn(async () => new Response(bytes.slice(), { headers })));
-        expect(await storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: bytes.length }))
+        expect(await storageBuckets["getWire"](storageBucketEndpoint, "key", { maxBytes: bytes.length }))
           .toEqual(bytes);
       });
 
@@ -268,7 +273,7 @@ export function storageBucketTests(
           },
         });
         vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
-        expect(await storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: size }))
+        expect(await storageBuckets["getWire"](storageBucketEndpoint, "key", { maxBytes: size }))
           .toEqual(bytes);
         expect(body.locked).toBe(false);
       });
@@ -288,7 +293,7 @@ export function storageBucketTests(
         vi.stubGlobal("fetch", vi.fn(async () => new Response(body, {
           headers: { "Content-Length": "2" },
         })));
-        await expect(storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: 3 }))
+        await expect(storageBuckets["getWire"](storageBucketEndpoint, "key", { maxBytes: 3 }))
           .rejects.toThrow("Value exceeds maximum byte limit");
         expect(cancel).toHaveBeenCalledOnce();
         expect(pulls).toBe(2);
@@ -310,7 +315,7 @@ export function storageBucketTests(
         vi.stubGlobal("fetch", vi.fn(async () => new Response(body, {
           headers: { "Content-Length": "4" },
         })));
-        await expect(storageBuckets.get(storageBucketEndpoint, "key"))
+        await expect(storageBuckets["getWire"](storageBucketEndpoint, "key"))
           .rejects.toBe(failure);
         expect(body.locked).toBe(false);
       });
@@ -344,17 +349,18 @@ export function storageBucketTests(
       const first = crypto.randomUUID();
       const second = crypto.randomUUID();
       const missing = crypto.randomUUID();
+      const [a, b, c] = await Promise.all([first, second, missing].map(key => bucketItem(storageBucketEndpoint, key)));
       const small = new Uint8Array([1, 2, 3]);
       const large = new Uint8Array(32 * 1024 + 1).fill(7);
       await storageBuckets.put(storageBucketEndpoint, first, small, storageBucketToken);
       await storageBuckets.put(storageBucketEndpoint, second, large, storageBucketToken);
       try {
-        const response = await fetch(`${storageBucketEndpoint}/values`, {
+        const response = await fetch(`${storageBucketEndpoint}/v1/values`, {
           method: "POST",
           headers: { "Content-Type": "application/cbor" },
           body: dagCborEncode({
-            keys: [first, missing, second, first],
-            maxValueBytes: small.length,
+            keys: [a.locator, c.locator, b.locator, a.locator],
+            maxValueBytes: small.length + BUCKET_OVERHEAD,
           }).slice(),
         });
         expect(response.status).toBe(200);
@@ -362,28 +368,28 @@ export function storageBucketTests(
           results: Array<{ status: number; value?: Uint8Array; etag?: string }>;
         };
         expect(decoded.results.map(({ status }) => status)).toEqual([200, 404, 413, 200]);
-        expect(decoded.results[0].value).toEqual(small);
+        expect(await openBucketValue(a, decoded.results[0].value!)).toEqual(small);
         expect(decoded.results[0].etag).toBeTypeOf("string");
-        expect(decoded.results[3].value).toEqual(small);
-        const largeResponse = await fetch(`${storageBucketEndpoint}/values`, {
+        expect(await openBucketValue(a, decoded.results[3].value!)).toEqual(small);
+        const largeResponse = await fetch(`${storageBucketEndpoint}/v1/values`, {
           method: "POST",
           headers: { "Content-Type": "application/cbor" },
           body: dagCborEncode({
-            keys: [second],
-            maxValueBytes: large.length,
+            keys: [b.locator],
+            maxValueBytes: large.length + BUCKET_OVERHEAD,
           }).slice(),
         });
         expect(largeResponse.status).toBe(200);
         const largeDecoded = dagCborDecode(await largeResponse.arrayBuffer()) as {
           results: Array<{ status: number; value?: Uint8Array }>;
         };
-        expect(largeDecoded.results[0].value).toEqual(large);
+        expect(await openBucketValue(b, largeDecoded.results[0].value!)).toEqual(large);
 
-        const oversizedResponse = await fetch(`${storageBucketEndpoint}/values`, {
+        const oversizedResponse = await fetch(`${storageBucketEndpoint}/v1/values`, {
           method: "POST",
           headers: { "Content-Type": "application/cbor" },
           body: dagCborEncode({
-            keys: [first, second],
+            keys: [a.locator, b.locator],
             maxValueBytes: 1024 * 1024,
           }).slice(),
         });
@@ -409,11 +415,10 @@ export function storageBucketTests(
     test("accepts a full batch of maximum-length Unicode keys", async () => {
       const key = "界".repeat(255);
       const body = dagCborEncode({
-        keys: Array(32).fill(key),
+        keys: Array(32).fill((await bucketItem(storageBucketEndpoint, key)).locator),
         maxValueBytes: 0,
       }).slice();
-      expect(body.byteLength).toBeGreaterThan(16 * 1024);
-      const response = await fetch(`${storageBucketEndpoint}/values`, {
+      const response = await fetch(`${storageBucketEndpoint}/v1/values`, {
         method: "POST",
         headers: { "Content-Type": "application/cbor" },
         body,
@@ -442,7 +447,7 @@ export function storageBucketTests(
         expect(await Promise.all(keys.map((key) =>
           storageBuckets.get(storageBucketEndpoint, key, { maxBytes: 1 }),
         ))).toEqual(values);
-        expect(calls.filter((call) => call === `POST ${storageBucketEndpoint}/values`)).toHaveLength(1);
+        expect(calls.filter((call) => call === `POST ${storageBucketEndpoint}/v1/values`)).toHaveLength(1);
         expect(calls.filter((call) => call.includes("/value/"))).toHaveLength(0);
       } finally {
         globalThis.fetch = originalFetch;
@@ -462,7 +467,7 @@ export function storageBucketTests(
       let batchAttempts = 0;
       globalThis.fetch = (input, init) => {
         const request = new Request(input, init);
-        if (request.method === "POST" && request.url === `${storageBucketEndpoint}/values`) {
+        if (request.method === "POST" && request.url === `${storageBucketEndpoint}/v1/values`) {
           batchAttempts++;
           return Promise.resolve(new Response("Not found", { status: 404 }));
         }
@@ -531,10 +536,10 @@ export function storageBucketTests(
 
     test("export rejects malformed CBOR bodies", async () => {
       for (const body of [null, { cursor: "" }, { cursor: 3 }]) {
-        const response = await fetch(`${storageBucketEndpoint}/export`, {
+        const response = await fetch(`${storageBucketEndpoint}/v1/export`, {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${storageBucketToken}`,
+            Authorization: `Bearer ${bearerToken(storageBucketToken)}`,
             "Content-Type": "application/cbor",
           },
           body: dagCborEncode(body).slice(),
@@ -583,14 +588,14 @@ export function storageBucketTests(
         globalThis.fetch = originalFetch;
       }
       expect(requests.length).toBeGreaterThan(1);
-      expect(requests.every((request) => request.url === `${storageBucketEndpoint}/export` && request.method === "POST")).toBe(true);
+      expect(requests.every((request) => request.url === `${storageBucketEndpoint}/v1/export` && request.method === "POST")).toBe(true);
       expect(requests[0].body).toEqual({});
       expect(requests.slice(1).every((request) =>
         !!request.body && typeof request.body === "object" && "cursor" in request.body,
       )).toBe(true);
       expect(retrievedKeys.size).toEqual(keys.size);
 
-      const unauthorized = await fetch(`${storageBucketEndpoint}/export`, {
+      const unauthorized = await fetch(`${storageBucketEndpoint}/v1/export`, {
         method: "POST",
         headers: { "Content-Type": "application/cbor", Authorization: "Bearer invalid-token" },
         body: dagCborEncode({}).slice(),

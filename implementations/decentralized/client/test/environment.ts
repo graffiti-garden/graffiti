@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { Resolver, type DIDDocument } from "did-resolver";
 import { vi, type MockInstance } from "vitest";
+import { authorizeWithRecoveryCode, createRecoveryCode } from "../src/1-services/owner-authorization";
 import { Authorization } from "../src/1-services/1-authorization";
 
 const ORIGIN = "https://localhost:5173";
@@ -34,6 +35,7 @@ function createUser(index: number) {
     secret,
     token,
     accountId: index,
+    auth: "",
   };
 }
 
@@ -104,6 +106,7 @@ export class DecentralizedTestEnvironment {
 
     const now = Date.now();
     for (const user of decentralizedTestUsers) {
+      user.auth = await authorizeWithRecoveryCode(user.token, await createRecoveryCode());
       const hash = new Uint8Array(
         await crypto.subtle.digest("SHA-256", user.secret),
       );
@@ -208,7 +211,7 @@ export class DecentralizedTestEnvironment {
     );
 
     const tokens = new Map(
-      decentralizedTestUsers.map((user) => [user.actor, user.token]),
+      decentralizedTestUsers.map((user) => [user.actor, user.auth]),
     );
     this.mocks.push(
       vi.spyOn(Authorization.prototype, "login").mockImplementation(

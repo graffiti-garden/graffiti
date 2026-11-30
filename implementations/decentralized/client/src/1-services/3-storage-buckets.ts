@@ -1,15 +1,19 @@
 import {
   fetchWithErrorHandling,
+  ownerAuthorization,
+  ServiceConflict,
   getAuthorizationEndpoint,
-  verifyHTTPSEndpoint,
 } from "./utilities";
 import { string, array, object, optional, nullable } from "zod/mini";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";
+import { base64url } from "jose";
+import { BUCKET_OVERHEAD, bucketEndpoint, bucketItem, openBucketValue, sealBucketValue, unwrapItemKey, wrapItemKey } from "./bucket-crypto";
+import { ownerCredentials } from "./owner-authorization";
 
 // All batch-capable bucket servers accept these transport limits.
 const BATCH_KEYS = 32; // total number of keys in a batch request
-const BATCH_TOTAL_VALUE_BYTES = 1024 * 1024; // total response limit
+const BATCH_TOTAL_VALUE_BYTES = 1024 * 1024 + BATCH_KEYS * BUCKET_OVERHEAD; // ciphertext response limit
 const VALIDATION_READ_TIMEOUT_MS = 30_000;
 
 // Keep this at 0: Chromium can delay positive timers (even 2 ms) by ~1 s in
@@ -34,7 +38,7 @@ type PendingGet = {
 type BatchQueue = { requests: PendingGet[]; timer?: ReturnType<typeof setTimeout> };
 
 export class StorageBuckets {
-  getAuthorizationEndpoint = getAuthorizationEndpoint;
+  getAuthorizationEndpoint = (endpoint: string) => getAuthorizationEndpoint(bucketEndpoint(endpoint));
   private readonly queues = new Map<string, Map<number, BatchQueue>>();
   private readonly unsupportedBatchEndpoints = new Set<string>();
 
@@ -44,17 +48,31 @@ export class StorageBuckets {
     value: Uint8Array,
     authorizationToken: string,
   ): Promise<void> {
-    verifyHTTPSEndpoint(storageBucketEndpoint);
-    const url = `${storageBucketEndpoint}/value/${encodeURIComponent(key)}`;
+    storageBucketEndpoint = bucketEndpoint(storageBucketEndpoint);
+    const item = await bucketItem(storageBucketEndpoint, key);
+    const { publicBytes } = ownerAuthorization(authorizationToken);
+    const wrapped = await wrapItemKey(key, item.locator, publicBytes);
+    const owner = base64url.encode(new Uint8Array(await crypto.subtle.digest(
+      "SHA-256", dagCborEncode(["graffiti-bucket-owner-v1", storageBucketEndpoint, publicBytes]).slice(),
+    )));
+    const url = `${storageBucketEndpoint}/v1/value/${item.locator}`;
 
-    await fetchWithErrorHandling(url, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        Authorization: `Bearer ${authorizationToken}`,
-      },
-      body: value.slice(),
-    });
+    try {
+      await fetchWithErrorHandling(url, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${authorizationToken}`,
+          "Graffiti-Bucket-Owner": owner,
+          "Graffiti-Bucket-Export-Key": wrapped,
+        },
+        body: await sealBucketValue(item, value),
+        credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+      });
+    } catch (error) {
+      if (error instanceof ServiceConflict) await ownerCredentials.requestRecoveryOnNextLogin(authorizationToken);
+      throw error;
+    }
   }
 
   async delete(
@@ -62,11 +80,12 @@ export class StorageBuckets {
     key: string,
     authorizationToken: string,
   ): Promise<void> {
-    verifyHTTPSEndpoint(storageBucketEndpoint);
-    const url = `${storageBucketEndpoint}/value/${encodeURIComponent(key)}`;
+    storageBucketEndpoint = bucketEndpoint(storageBucketEndpoint);
+    const { locator } = await bucketItem(storageBucketEndpoint, key);
+    const url = `${storageBucketEndpoint}/v1/value/${locator}`;
 
     await fetchWithErrorHandling(url, {
-      method: "DELETE",
+      method: "DELETE", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
       headers: {
         Authorization: `Bearer ${authorizationToken}`,
       },
@@ -74,11 +93,21 @@ export class StorageBuckets {
   }
 
   async get(
+    storageBucketEndpoint: string, key: string, options: StorageReadOptions = {},
+  ): Promise<Uint8Array> {
+    storageBucketEndpoint = bucketEndpoint(storageBucketEndpoint);
+    const item = await bucketItem(storageBucketEndpoint, key);
+    const wire = await this.getWire(storageBucketEndpoint, item.locator, {
+      ...options, maxBytes: options.maxBytes === undefined ? undefined : options.maxBytes + BUCKET_OVERHEAD,
+    });
+    return openBucketValue(item, wire);
+  }
+
+  private async getWire(
     storageBucketEndpoint: string,
     key: string,
     { maxBytes, cache }: StorageReadOptions = {},
   ): Promise<Uint8Array> {
-    verifyHTTPSEndpoint(storageBucketEndpoint);
     // Direct reads use individual GETs so the native HTTP cache owns the bytes.
     // Verification remains fresh and can still share a batched storage request.
     if (cache !== undefined) return this.getOne(storageBucketEndpoint, key, { maxBytes, cache });
@@ -131,8 +160,8 @@ export class StorageBuckets {
 
   private async getBatch(endpoint: string, maxBytes: number, requests: PendingGet[]) {
     try {
-      const response = await fetch(`${endpoint}/values`, {
-        method: "POST",
+      const response = await fetch(`${endpoint}/v1/values`, {
+        method: "POST", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
         headers: { "Content-Type": "application/cbor", Accept: "application/cbor" },
         body: dagCborEncode({
           keys: requests.map(({ key }) => key),
@@ -191,9 +220,9 @@ export class StorageBuckets {
     key: string,
     { maxBytes, cache }: StorageReadOptions = {},
   ): Promise<Uint8Array> {
-    const url = `${storageBucketEndpoint}/value/${encodeURIComponent(key)}`;
+    const url = `${storageBucketEndpoint}/v1/value/${encodeURIComponent(key)}`;
     const response = await fetchWithErrorHandling(url, {
-      cache: cache ?? "no-cache",
+      cache: cache ?? "no-cache", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
       // Small protocol validation reads have a deadline covering headers and
       // body. Explicit media/cache reads and large downloads retain their policy.
       signal: cache === undefined && maxBytes !== undefined &&
@@ -227,7 +256,7 @@ export class StorageBuckets {
 
         total += value.length;
         if (maxBytes !== undefined && total > maxBytes) {
-          const error = new Error("Value exceeds maximum byte limit");
+          const error = new GraffitiErrorTooLarge("Value exceeds maximum byte limit");
           // Start cancellation without delaying or replacing the size error.
           void reader.cancel(error).catch(() => {});
           throw error;
@@ -254,8 +283,9 @@ export class StorageBuckets {
     storageBucketEndpoint: string,
     authorizationToken: string,
   ): AsyncGenerator<{ key: string }> {
-    verifyHTTPSEndpoint(storageBucketEndpoint);
-    const url = `${storageBucketEndpoint}/export`;
+    storageBucketEndpoint = bucketEndpoint(storageBucketEndpoint);
+    const url = `${storageBucketEndpoint}/v1/export`;
+    const privateKey = await ownerCredentials.privateKey(authorizationToken);
 
     let cursor: string | undefined = undefined;
     while (true) {
@@ -268,18 +298,19 @@ export class StorageBuckets {
             "Content-Type": "application/cbor",
           },
           body: new Uint8Array(dagCborEncode(cursor ? { cursor } : {})),
+          credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
         },
       );
 
-      const blob = await response.blob();
-      const cbor = dagCborDecode(await blob.arrayBuffer());
+      const cbor = dagCborDecode(await this.readBytes(response, 512 * 1024));
       const data = ExportSchema.parse(cbor);
 
-      for (const key of data.keys) {
-        yield { key };
+      for (const { locator, wrapped } of data.keys) {
+        yield { key: await unwrapItemKey(storageBucketEndpoint, locator, wrapped, privateKey) };
       }
 
       if (data.cursor) {
+        if (cursor === data.cursor) throw new Error("Repeated bucket export cursor");
         cursor = data.cursor;
       } else {
         break;
@@ -289,7 +320,7 @@ export class StorageBuckets {
 }
 
 const ExportSchema = object({
-  keys: array(string()),
+  keys: array(object({ locator: string(), wrapped: string() })),
   cursor: optional(nullable(string())),
 });
 

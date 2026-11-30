@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ownerCredentials } from "./owner-authorization";
 import { Authorization, PendingLoginStorage } from "./1-authorization";
 import * as oauth from "openid-client";
 import { Sessions } from "../3-protocol/1-sessions/sessions";
@@ -17,6 +18,7 @@ export function authorizationTests() {
       };
     }
     beforeEach(() => {
+      vi.spyOn(ownerCredentials, "grant").mockImplementation(async token => token);
       vi.spyOn(oauth, "discovery").mockResolvedValue({} as any);
       vi.spyOn(oauth, "randomState").mockReturnValue("oauth-state");
       vi.spyOn(oauth, "buildAuthorizationUrl").mockImplementation((_config, params) =>

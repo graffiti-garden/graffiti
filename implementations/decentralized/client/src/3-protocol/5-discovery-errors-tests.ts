@@ -9,6 +9,7 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 import { GraffitiDecentralized } from "./5-graffiti";
 import { RECORD_KIND_KEY, RECORD_KIND_MEDIA, type RecordKind } from "./3-object-encoding";
 import type { InboxMessage } from "../1-services/4-inboxes";
+import { bucketItem, sealBucketValue } from "../1-services/bucket-crypto";
 import { GraffitiErrorUnauthorized } from "../1-services/utilities";
 
 const inboxEndpoint = "https://example.test/inbox";
@@ -368,18 +369,22 @@ export function discoveryErrorTests() {
       const second = await graffiti.announcement("second");
       serveMessages(graffiti, [first.message, second.message]);
       const queryFetch = globalThis.fetch;
+      const wires = new Map(await Promise.all([first, second].map(async ({ message, bytes }) => {
+        const item = await bucketItem(bucketEndpoint, message.id);
+        return [item.locator, await sealBucketValue(item, bytes)] as const;
+      })));
       const failure = new TypeError("Connection lost during batch body");
       let reads = 0;
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (!String(input).startsWith(bucketEndpoint)) return queryFetch(input, init);
-        expect(String(input)).toBe(`${bucketEndpoint}/values`);
+        expect(String(input)).toBe(`${bucketEndpoint}/v1/values`);
         if (++reads === 1) return new Response(new ReadableStream({
           start(controller) { controller.error(failure); },
         }));
         // The batch response follows requested keys, not announcement order.
         const { keys } = dagCborDecode<{ keys: string[] }>(new Uint8Array(await new Response(init?.body).arrayBuffer()));
         return new Response(new Uint8Array(dagCborEncode({ results: keys.map(key => ({
-          status: 200, value: key === "first" ? first.bytes : second.bytes,
+          status: 200, value: wires.get(key)!,
         })) })));
       }));
 
@@ -441,7 +446,7 @@ export function discoveryErrorTests() {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (!String(input).startsWith(bucketEndpoint)) return queryFetch(input, init);
         expect(new Headers(init?.headers).has("Authorization")).toBe(false);
-        return ++reads === 1 ? new Response("Read failed", { status }) : new Response(bytes.slice());
+        return ++reads === 1 ? new Response("Read failed", { status }) : new Response(await sealBucketValue(await bucketItem(bucketEndpoint, "object"), bytes));
       }));
 
       const initial = await collectDiscovery(graffiti.discover<{}>([channel], {}, { actor }));
