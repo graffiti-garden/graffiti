@@ -145,6 +145,30 @@ export function deletionHintTests() {
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
     });
 
+    test("uses a matching original when an earlier verified copy omits channels", async () => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      const masked = { ...original.message, id: "masked", m: {
+        ...original.message.m, o: { ...original.message.m.o, channels: [] },
+      } };
+      // Learn a masked copy first, as a shared inbox would provide.
+      serveMessages(graffiti, [masked]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
+      await collectDiscovery(graffiti.discover([channel], {}));
+
+      // A later query matches the full author copy, but not the masked copy.
+      const schema = { properties: { channels: { contains: { const: channel } } } } as const;
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([original.message]));
+      const first = await collectDiscovery(graffiti.discover([channel], schema));
+      expect(first.entries).toEqual([{ object: original.message.m.o }]);
+
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message)]));
+      read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
+      const deleted = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+      // The earlier masked copy must not suppress this query's tombstone.
+      expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+    });
+
     test("bounds deferred deletion checks without replaying healthy announcements", async () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
       const graffiti = new ValidationGraffiti();
