@@ -122,6 +122,17 @@ describe("Graffiti signaling", () => {
     expect(report).toHaveBeenCalledWith(error);
   });
 
+  it("does not report a second error when failed flush already discarded the post", async () => {
+    const { relay, graffiti, report } = await setup();
+    const error = new Error("Publication failed");
+    vi.spyOn(graffiti, "flush").mockImplementationOnce(async (url, session) => {
+      await graffiti.delete(url, session);
+      throw error;
+    });
+    await expect(relay.publish("root", "offer")).rejects.toBe(error);
+    expect(report).toHaveBeenCalledExactlyOnceWith(error);
+  });
+
   it("removes a write that completes after the relay was closed", async () => {
     const { relay, graffiti } = await setup();
     const posted = Promise.withResolvers<void>();
@@ -155,21 +166,26 @@ describe("Graffiti signaling", () => {
     } as typeof graffiti.discover;
     const started = Promise.withResolvers<void>();
     const decrypted = Promise.withResolvers<void>();
+    const delivered = Promise.withResolvers<void>();
     let ready = false;
     const receive = vi.fn(async (_topic, payload) => {
       if (payload === "offer") {
         started.resolve();
         await decrypted.promise;
         ready = true;
-      } else if (!ready) throw new Error("Candidate arrived before the peer existed");
+      } else {
+        if (!ready) throw new Error("Candidate arrived before the peer existed");
+        delivered.resolve();
+      }
     });
     const stop = relay.subscribe("peer", receive);
     await started.promise;
     // Let all independently scheduled callbacks run while offer processing waits.
     await new Promise(resolve => setTimeout(resolve, 10));
     decrypted.resolve();
-    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(2));
+    await delivered.promise;
     stop();
+    expect(receive).toHaveBeenCalledTimes(2);
     expect(report).not.toHaveBeenCalled();
   });
 

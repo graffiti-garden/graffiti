@@ -101,7 +101,9 @@ export class GraffitiRelay {
       void iterator?.return({ cursor: "" }).catch(this.report);
     };
     const poll = async () => {
-      let delay = 1000;
+      // Graffiti paces continuation. Yield a task between pages, without adding
+      // another second to every step of the signaling handshake.
+      let delay = 0;
       try {
         iterator =
           cursor !== undefined
@@ -160,7 +162,9 @@ export class GraffitiRelay {
     try {
       await this.graffiti.delete(url, this.session);
     } catch (error) {
-      this.report(error);
+      // A failed explicit flush may already have discarded its pending post.
+      if (!(error instanceof Error) || error.name !== "GraffitiErrorNotFound")
+        this.report(error);
     }
   }
 
