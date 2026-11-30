@@ -939,3 +939,63 @@ Validation: all workspace type checks; 71 realtime unit/conformance/signaling
 tests; the real Trystero browser regression; the Vue cursor integration; package
 dry-run and changeset validation. The package exports only GraffitiRealtime.
 Public cursor HTML and Vue-plugin bytes match the locally tested sources.
+
+
+## November 30: separate outbox, current inbox protocol
+
+Reviewed the three packages against main `6f55fbd35`. Outbox remains responsible
+for durable pending posts and optimistic reads; Realtime keeps only its bounded
+live window; Streaming owns codec and frame lifetimes. The packages remain
+independent. Only the device/performance demos compose all three.
+
+The merge exposed a real discovery race: an optimistic reader can miss both
+publication and the server's now-unpinned original announcement. Recording a
+successful backend deletion in Outbox's local journal fixes the missing tombstone.
+Both pending cancellation and published deletion now share the same local cleanup.
+The regression passes against actual Decentralized services, not a mock backend.
+
+A stalled-upload test found a second queue of obsolete work: with four uploads
+held, canceling 60 expired waiting posts still left 60 jobs acquiring URL locks
+and reading Cache Storage after release. One cancelable schedule replaces the
+per-post timers plus p-limit backlog. The regression now observes zero obsolete
+lock requests, while the four-upload bound and explicit-flush priority still hold.
+Enqueue/cancel do not scan the whole schedule; resuming many cached writes does
+not perform a quadratic series of scans. The 30-second lock deadlines remain.
+
+Removed the extra one-second signaling pause and the streaming player's extra
+20 ms pause. Graffiti controls continuation pacing. Existing tests cover continuous
+polling, async SDP ordering, and backpressure. Signaling cleanup also recognizes
+that a failed explicit flush may already have discarded its object.
+
+The demos now use Realtime(Outbox(Decentralized)), with a five-second streaming
+grace period exceeding the three-second frame lifetime. Diagnostics use public
+preparation/publication hooks and browser APIs instead of the old integrated
+outbox's private fields. Removed the obsolete missing-clock injection for that
+old implementation; historical results above remain unchanged. The Vue cursor
+demo is 99 lines, including wrapper composition.
+
+Final synthetic run: two isolated Chromium contexts, real local Decentralized
+services, 1,500 canceled historical objects, a completed call and reload, then
+30 seconds of generated A/V. Command:
+
+```sh
+PERF_SECONDS=30 PERF_HISTORY=1500 PERF_SHARED=0 PERF_RELOAD=1 PERF_LABEL=separate-outbox-final npm run test:performance -w @graffiti-garden/streaming
+```
+
+- Video: 14.93 decoded frames/s; median lag 159 ms, p95 189 ms.
+- Audio: 50.03 decoded packets/s; median lag 126 ms, p95 134 ms; no measured silence.
+- First video after reload: 2.19 seconds.
+- Persistent audio/video uploads: zero. Metadata/catalog publication is expected.
+- Pending outbox: 224 at sample start, 266 at 30 seconds; journal stayed at 1,024.
+- Cursor demo username, movement, expiry, and reload tests passed too.
+
+Raw report: `/tmp/graffiti-performance-separate-outbox-final.json`. These are local
+synthetic measurements, not phone/WAN measurements or an hours-long soak. Logs
+still contain MoQ's existing audio-disconnect cleanup warning and expected GET
+404s for removed signaling records; no new suppression or library fork was added.
+
+Validation: 112 Outbox, 416 Decentralized, 63 Local, 72 Realtime unit tests, one real
+Trystero browser test, six Streaming browser tests, and two combined integration
+tests passed. A separate smoke check loaded the actual device demo, passed its
+Cache Storage probe, and observed no page errors. Final review found no further
+simplification that would preserve the agreed contracts and improve clarity.

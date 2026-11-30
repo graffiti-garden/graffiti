@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-const version = 12;
+const version = 13;
 const run = crypto.randomUUID();
 const diagnosticKey = "graffiti-streaming-diagnostics";
 let entries = [];
@@ -11,7 +11,7 @@ const previousEvent = entries.at(-1)?.event;
 const peers = new Set();
 const players = new Map();
 const traffic = { postedFrames: 0, postedBytes: 0, tracks: {}, pendingPosts: 0, maxPostMs: 0 };
-const storageDiagnostics = { durableOutbox: undefined, stages: {}, uploads: {}, failures: {} };
+const storageDiagnostics = { stages: {}, uploads: {}, failures: {} };
 const pendingStorage = new Set();
 let session;
 let sharing;
@@ -137,16 +137,15 @@ window.RTCPeerConnection = class extends NativePeerConnection {
   }
 };
 
-const [{ GraffitiDecentralized }, { GraffitiRealtime }, { publishStream, playStream, streamSchema }] = await Promise.all([
+const [{ GraffitiDecentralized }, { GraffitiOutbox }, { GraffitiRealtime }, { publishStream, playStream, streamSchema }] = await Promise.all([
   import("/decentralized/index.js"),
+  import("/outbox/index.js"),
   import("/realtime/index.js"),
   import("/streaming/index.js"),
 ]);
 
-const storage = new GraffitiDecentralized({ writeGracePeriod: 5000 });
-// Inspect this implementation only in the diagnostic demo. The streaming
-// library itself depends exclusively on the public Graffiti API.
-const implementation = storage.graffiti;
+const storage = new GraffitiDecentralized();
+const cacheName = "graffiti-streaming-outbox-v1";
 function timing(label, start) {
   const ms = Math.round(performance.now() - start);
   const stage = storageDiagnostics.stages[label] ??= { calls: 0, totalMs: 0, maxMs: 0 };
@@ -155,62 +154,46 @@ function timing(label, start) {
   stage.maxMs = Math.max(stage.maxMs, ms);
 }
 function measure(object, method, label) {
-  const original = object[method].bind(object);
-  object[method] = async (...args) => {
+  const original = object[method];
+  object[method] = async function (...args) {
     const start = performance.now();
     const pending = { label, start };
     pendingStorage.add(pending);
     try {
-      const result = await original(...args);
-      if (label === "cache.get" && args[0] === "clock") storageDiagnostics.outboxClock = result ?? null;
-      if (label === "cache.keys") storageDiagnostics.outboxRecords = result.filter(key => key !== "clock").length;
-      return result;
+      return await original.apply(this, args);
     }
     catch (error) { operationFailed(label, error); throw error; }
     finally { pendingStorage.delete(pending); timing(label, start); }
   };
 }
-measure(implementation.objectEncoding, "encode", "encode");
-for (const method of ["put", "delete", "read"]) measure(implementation.outbox, method, `outbox.${method}`);
-void implementation.outbox.store.then(async store => {
-  storageDiagnostics.durableOutbox = store.shared;
-  log("Outbox storage", { durable: store.shared });
-  for (const method of ["get", "set", "keys", "delete"]) measure(store, method, `cache.${method}`);
-  const initialClock = await store.get("clock");
-  storageDiagnostics.clockAtOpen = {
-    value: initialClock ?? null,
-    keyPresent: (await store.keys()).includes("clock"),
-  };
-  log("Restored outbox clock", storageDiagnostics.clockAtOpen);
-  const set = store.set.bind(store);
-  let checkedClock = false;
-  store.set = async (key, value) => {
-    await set(key, value);
-    if (key !== "clock" || checkedClock) return;
-    checkedClock = true;
-    // One read-back per page, not another cache operation on every media frame.
-    storageDiagnostics.clockReadBack = { written: value, read: await store.get(key) ?? null };
-    log("Outbox clock read-back", storageDiagnostics.clockReadBack);
-  };
-  const lock = store.lock.bind(store);
-  store.lock = async (work, mode = "exclusive") => {
-    const queued = performance.now();
-    const pending = { label: "lock.wait", mode, start: queued };
-    pendingStorage.add(pending);
-    try {
-      return await lock(async () => {
-        timing("lock.wait", queued);
-        pending.label = "lock.held";
-        pending.start = performance.now();
-        try { return await work(); }
-        finally { timing("lock.held", pending.start); }
-      }, mode);
-    } finally { pendingStorage.delete(pending); timing("lock.total", queued); }
-  };
+// Observe public hooks and browser operations; no Decentralized internals.
+measure(storage, "preparePost", "prepare");
+for (const method of ["match", "put", "keys", "delete"]) measure(Cache.prototype, method, `cache.${method}`);
+const outbox = new GraffitiOutbox({
+  graffiti: storage, cacheName, gracePeriod: 5000,
+  preparePost: storage.preparePost,
+  async postPrepared(prepared, session) {
+    const frame = prepared.object.value.moq;
+    const category = frame
+      ? (prepared.object.channels.includes(channel) ? frame.track : `other channel / ${frame.track}`)
+      : (prepared.object.value.liveStream ? "descriptor" : "signaling / other");
+    const counts = storageDiagnostics.uploads[category] ??= { attempted: 0, succeeded: 0, failed: 0 };
+    counts.attempted++;
+    try { await storage.postPrepared(prepared, session); counts.succeeded++; }
+    catch (error) { counts.failed++; operationFailed("postPrepared", error); throw error; }
+  },
 });
-void implementation.outbox.changes.then(cache => {
-  for (const method of ["get", "set"]) measure(cache, method, `journal.${method}`);
-});
+measure(outbox, "flush", "flush");
+let inspectingOutbox = false;
+setInterval(async () => {
+  if (inspectingOutbox) return;
+  inspectingOutbox = true;
+  try {
+    const cache = await caches.open(`${cacheName}:posts`);
+    storageDiagnostics.outboxRecords = (await cache.keys()).length;
+  } catch (error) { operationFailed("Outbox size", error); }
+  finally { inspectingOutbox = false; }
+}, 5000);
 storageDiagnostics.cacheRoundTrip = "pending";
 void (async () => {
   try {
@@ -251,7 +234,8 @@ setInterval(async () => {
           if (lock.name === name) continue;
           const category = lock.name.startsWith("graffiti:cache:") ? lock.name.slice("graffiti:cache:".length)
             : lock.name.startsWith("graffiti:inbox:") ? "inbox query"
-            : lock.name.startsWith("graffiti:outbox:") ? "URL upload" : "other";
+            : lock.name.startsWith(`${cacheName}:post:`) ? "URL upload"
+            : lock.name === `${cacheName}:changes` ? "outbox journal" : "other";
           const key = JSON.stringify({ category, mode: lock.mode, page: lock.clientId === self ? "this page" : "another page" });
           counts.set(key, (counts.get(key) ?? 0) + 1);
         }
@@ -264,47 +248,7 @@ setInterval(async () => {
   finally { inspectingLocks = false; }
 }, 5000);
 
-// Count actual bucket PUTs, separately from locally accepted post() calls.
-// Associate only in-flight keys with a category; never log keys or credentials.
-const uploading = new Map();
-const persist = implementation.persistWrite.bind(implementation);
-implementation.persistWrite = async write => {
-  const frame = write.object.value.moq;
-  const category = frame
-    ? (write.object.channels.includes(channel) ? frame.track : `other channel / ${frame.track}`)
-    : (write.object.value.liveStream ? "descriptor" : "signaling / other");
-  uploading.set(write.storageBucketKey, { category, expired: frame?.expires <= Date.now() });
-  try { return await persist(write); }
-  finally { uploading.delete(write.storageBucketKey); }
-};
-const upload = implementation.storageBuckets.put.bind(implementation.storageBuckets);
-implementation.storageBuckets.put = async (endpoint, key, bytes, token) => {
-  const { category, expired } = uploading.get(key) || { category: "other" };
-  const counts = storageDiagnostics.uploads[category] ??= { attempted: 0, succeeded: 0, failed: 0, bytes: 0, expired: 0 };
-  counts.attempted++;
-  counts.bytes += bytes.byteLength;
-  if (expired) counts.expired++;
-  if (counts.attempted === 1) log("Persistent upload started", { category, expired });
-  try {
-    await upload(endpoint, key, bytes, token);
-    counts.succeeded++;
-    if (counts.succeeded === 1) log("Persistent upload confirmed", { category });
-  } catch (error) {
-    counts.failed++;
-    operationFailed("bucket.put", error);
-    throw error;
-  }
-};
-const flush = storage.flush.bind(storage);
-storage.flush = async (...args) => {
-  const start = performance.now();
-  try { return await flush(...args); }
-  finally {
-    const ms = Math.round(performance.now() - start);
-    if (ms > 1000) log("Slow flush", { ms });
-  }
-};
-const graffiti = new GraffitiRealtime(storage);
+const graffiti = new GraffitiRealtime(outbox);
 // Count ordinary API traffic, without recording media or session credentials.
 const post = graffiti.post.bind(graffiti);
 graffiti.post = async (...args) => {
@@ -552,7 +496,7 @@ setInterval(async () => {
   $("traffic").textContent = `Graffiti API: ${traffic.postedFrames} MoQ frames posted (${Math.round(traffic.postedBytes / 1024)} KB including base64). ${traffic.pendingPosts} writes pending; slowest post ${traffic.maxPostMs} ms.`;
   $("outbox").textContent = `Outbox: ${storageDiagnostics.outboxRecords ?? "?"} queued records at last check. Completed writes are removed; discovery history is limited to 1,024 changes.`;
   const mediaUploads = ["audio", "video"].map(track => storageDiagnostics.uploads[track]);
-  $("persistence").textContent = `This channel's audio/video frames sent to persistent storage: ${mediaUploads.reduce((sum, counts) => sum + (counts?.attempted || 0), 0)} attempted, ${mediaUploads.reduce((sum, counts) => sum + (counts?.succeeded || 0), 0)} confirmed. ${storageDiagnostics.durableOutbox === false ? "Local storage unavailable: posts wait for the server." : "Signaling, catalogs and older channels are counted separately in the copied diagnostics."}`;
+  $("persistence").textContent = `This channel's audio/video frames sent to persistent storage: ${mediaUploads.reduce((sum, counts) => sum + (counts?.attempted || 0), 0)} attempted, ${mediaUploads.reduce((sum, counts) => sum + (counts?.succeeded || 0), 0)} confirmed. Signaling, catalogs and older channels are counted separately in the copied diagnostics.`;
   for (const [key, state] of players) {
     if (state.object.value.liveStream.expires <= Date.now()) {
       log("Stream expired", { id: state.id });

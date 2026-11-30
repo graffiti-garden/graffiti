@@ -6,6 +6,7 @@ import { resolve, sep } from "node:path";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const routes = {
   "/decentralized/": resolve(root, "implementations/decentralized/client/dist/browser"),
+  "/outbox/": resolve(root, "wrappers/outbox/dist/browser"),
   "/realtime/": resolve(root, "wrappers/realtime/dist/browser"),
   "/streaming/": resolve(root, "extras/streaming/dist/browser"),
   "/vue-plugin/": resolve(root, "plugins/vue/dist/browser"),

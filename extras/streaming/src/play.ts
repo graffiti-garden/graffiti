@@ -82,7 +82,6 @@ export async function playStream(
           if (frame.expires < Date.now() - retentionMs) continue;
           receivers.get(frame.track)?.receive(frame);
         }
-        await abortable(new Promise(resolve => setTimeout(resolve, 20)), signal);
       }
     } catch (error) {
       if (!signal.aborted || error !== signal.reason) throw error;

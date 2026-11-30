@@ -33,6 +33,7 @@ beforeAll(async () => {
   await environment.start({ mocks: false });
   const roots = {
     decentralized: "../../../../implementations/decentralized/client/dist/browser/",
+    outbox: "../../../../wrappers/outbox/dist/browser/",
     realtime: "../../../../wrappers/realtime/dist/browser/",
     streaming: "../../dist/browser/",
     "vue-plugin": "../../../../plugins/vue/dist/browser/",
@@ -45,7 +46,7 @@ beforeAll(async () => {
       if (prefix === "cursors") {
         const html = await readFile(new URL("../../../../wrappers/realtime/demo/index.html", import.meta.url), "utf8");
         response.setHeader("Content-Type", "text/html");
-        response.end(html.replace("createApp({", "globalThis.cursorDemo = realtime; globalThis.cursorVue = useGraffiti;\ncreateApp({"));
+        response.end(html.replace("createApp({", "globalThis.cursorDemo = realtime; globalThis.cursorStorage = storage; globalThis.cursorVue = useGraffiti;\ncreateApp({"));
         return;
       }
       if (prefix === "favicon.ico") { response.writeHead(204).end(); return; }
@@ -87,7 +88,7 @@ test("cursor demo shares usernames and positions, expires, and reconnects after 
   async function signIn(page, userIndex) {
     await page.waitForFunction(() => !!globalThis.cursorDemo);
     await page.evaluate(({ users, sharedInbox, userIndex }) => {
-      const app = globalThis.cursorDemo, raw = app.graffiti.graffiti, user = users[userIndex];
+      const app = globalThis.cursorDemo, raw = cursorStorage.graffiti, user = users[userIndex];
       const service = serviceEndpoint => ({ serviceEndpoint, authorizationEndpoint: "https://localhost:5173/auth", token: user.token });
       raw.defaultInboxEndpoints = [sharedInbox];
       raw.sessions.resolveSession = () => ({ actor: user.actor, tokens: [], servicesByAuthorization: [],
@@ -215,7 +216,6 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     await receiver.evaluate(options => lab.setup(options), { ...setup, userIndex: shared ? 0 : 1, peerOnly: true });
     await sender.evaluate(() => lab.list());
   }
-  if (process.env.PERF_MISSING_CLOCK === "1") await sender.evaluate(() => lab.hideClock());
   await Promise.all([sender.evaluate(() => lab.resetSamples()), receiver.evaluate(() => lab.resetSamples())]);
   const connectingAt = Date.now();
   try {

@@ -1,4 +1,5 @@
 import { GraffitiDecentralized } from "/decentralized/index.js";
+import { GraffitiOutbox } from "/outbox/index.js";
 import { GraffitiRealtime } from "/realtime/index.js";
 import { publishStream, playStream } from "/streaming/index.js";
 
@@ -78,6 +79,7 @@ function traceCache() {
 let storage, graffiti, session, publishing, playing, input, interval, audio, poll;
 let polling = true;
 const channel = "performance";
+const cacheName = "graffiti-performance-outbox-v1";
 const seen = new Set();
 
 function observe(iterator) {
@@ -103,8 +105,12 @@ globalThis.lab = {
     if (details) traceCache();
     const user = users[userIndex];
     session = { actor: user.actor };
-    storage = new GraffitiDecentralized({ writeGracePeriod: 5000, defaultInboxEndpoints: [sharedInbox] });
-    const raw = storage.graffiti;
+    const backend = new GraffitiDecentralized({ defaultInboxEndpoints: [sharedInbox] });
+    const raw = backend.graffiti;
+    storage = new GraffitiOutbox({
+      graffiti: backend, cacheName, gracePeriod: 5000,
+      preparePost: backend.preparePost, postPrepared: backend.postPrepared,
+    });
     const service = endpoint => ({ serviceEndpoint: endpoint, authorizationEndpoint: "https://localhost:5173/auth", token: user.token });
     raw.sessions.resolveSession = requested => {
       if (requested.actor !== user.actor) throw new Error("The test account is not signed in");
@@ -132,37 +138,13 @@ globalThis.lab = {
         return post(object, session);
       };
     }
-    for (const method of ["put", "delete", "read"]) {
-      const original = raw.outbox[method].bind(raw.outbox);
-      raw.outbox[method] = async (...args) => {
+    for (const method of ["post", "delete"]) {
+      const original = storage[method].bind(storage);
+      storage[method] = async (...args) => {
         const start = now();
         try { return await original(...args); }
         finally { samples.outbox.push({ at: now(), method, ms: now() - start }); }
       };
-    }
-    for (const [name, cache] of details ? [["records", await raw.outbox.store], ["journal", await raw.outbox.changes]] : []) {
-      const lock = cache.lock.bind(cache);
-      cache.lock = (work, mode = "exclusive") => {
-        const queued = now();
-        return lock(async () => {
-          const start = now();
-          samples.outbox.push({ at: start, method: `${name}.${mode}.wait`, ms: start - queued });
-          try { return await work(); }
-          finally { samples.outbox.push({ at: now(), method: `${name}.${mode}.held`, ms: now() - start }); }
-        }, mode);
-      };
-      for (const method of ["get", "set"]) {
-        const original = cache[method].bind(cache);
-        cache[method] = async (...args) => {
-          const start = now();
-          let result;
-          try { return result = await original(...args); }
-          finally { samples.outbox.push({ at: now(), method: `${name}.${method}`, ms: now() - start,
-            ...(method === "get" && name === "journal" ? { key: args[0], modified: result?.modified, due: result?.due } : {}),
-            ...(method === "get" && args[0] === "clock" ? { clock: result } : {}),
-          }); }
-        };
-      }
     }
     if (peerOnly) {
       // Shared storage would otherwise deliver the sender's frames before RTC.
@@ -194,7 +176,7 @@ globalThis.lab = {
       const original = graffiti[method].bind(graffiti);
       graffiti[method] = (...args) => observe(original(...args));
     }
-    return { timeOrigin: performance.timeOrigin, durable: (await raw.outbox.store).shared };
+    return { timeOrigin: performance.timeOrigin };
   },
   async history(count) {
     for (let frame = 0; frame < count; frame++) {
@@ -207,19 +189,12 @@ globalThis.lab = {
     }
   },
   async retained() {
-    const outbox = storage.graffiti.outbox;
     return {
-      outbox: (await (await outbox.store).keys()).filter(key => key !== "clock").length,
-      history: (await (await outbox.changes).keys()).length,
+      outbox: (await (await caches.open(`${cacheName}:posts`)).keys()).length,
+      history: (await (await caches.open(`${cacheName}:changes`)).keys())
+        .filter(key => new URL(key.url).searchParams.get("key") !== "clock").length,
       live: [...graffiti.accounts.values()].reduce((sum, account) => sum + account.entries.size, 0),
     };
-  },
-  async hideClock() {
-    // Fault injection for the phone's missing-key observation. Pending data
-    // remains readable, exactly as in that run; no production recovery hook.
-    const store = await storage.graffiti.outbox.store;
-    const get = store.get.bind(store);
-    store.get = key => key === "clock" ? Promise.resolve(undefined) : get(key);
   },
   async publish(fakeCamera = false) {
     audio = new AudioContext();
@@ -305,10 +280,6 @@ globalThis.lab = {
     await audio?.close();
     await poll;
     await graffiti.close();
-    // Test teardown also settles writes restored from an earlier fixture run.
-    const pending = await storage.graffiti.outbox.pending();
-    for (const write of pending) {
-      if (write.actor === session.actor) await storage.flush(write.url, session);
-    }
+
   },
 };

@@ -57,7 +57,20 @@ Frames travel immediately, with no MP4 segments to fill. Playback uses a 120 ms 
 
 Each frame is a JSON object containing its broadcast ID, track, group, frame index, timestamp, expiry, and base64 payload. Base64 adds about 33% to the encoded bytes, but avoids a separate media-fetch round trip per frame. Discovery filters by the announcement's actor. Publishers retain three seconds of frames and the latest codec catalog, then delete them. Announcements expire after 30 seconds and renew every 10 seconds after flushing; flush makes them visible without waiting for the underlying write grace period. This also lets viewers discard abandoned streams after a tab closes without cleanup. Expiry is interpreted by viewers; it does not delete stored objects on an absent publisher's behalf. This first version has no adaptive bitrate, recording archive, or separate MoQ relay.
 
-For peer delivery, pass `new GraffitiRealtime(new GraffitiDecentralized({ writeGracePeriod: 5000 }))`. Frames deleted on time can avoid persistent upload. With Local or another implementation, the helpers use its normal storage. The package has no dependency on the realtime wrapper.
+For peer delivery, compose the wrappers once, then pass `graffiti` to the same helpers:
+
+```js
+const storage = new GraffitiDecentralized();
+const outbox = new GraffitiOutbox({
+  graffiti: storage,
+  preparePost: storage.preparePost,
+  postPrepared: storage.postPrepared,
+  gracePeriod: 5000,
+});
+const graffiti = new GraffitiRealtime(outbox);
+```
+
+The five-second grace period exceeds the three-second frame lifetime, so timely deletion cancels frame uploads. Announcements are explicitly flushed; the latest codec catalog stays available until the stream ends. Streaming uses only the ordinary Graffiti API and has no dependency on either wrapper. With Local or another implementation, it uses that implementation's normal storage.
 
 Requires browser H.264 WebCodecs support and AudioWorklet. MoQ's Opus polyfill covers browsers without native audio WebCodecs. When serving the browser build, keep its adjacent `.mjs` worker and `.wasm` assets; when rebundling, copy those assets beside your output bundle. Cross-origin hosting must allow CORS. No cross-origin isolation is required.
 
