@@ -325,10 +325,12 @@ export function discoveryErrorTests() {
       const media = await graffiti.announcement("media", RECORD_KIND_MEDIA);
       const good = await graffiti.announcement("object");
       serveMessages(graffiti, [media.message, good.message]);
+      // Parallel validation can request these storage keys in either order.
       const read = vi.spyOn(graffiti.services.buckets, "get")
-        .mockRejectedValueOnce(new TypeError("Connection lost"))
-        .mockResolvedValueOnce(good.bytes)
-        .mockResolvedValue(media.bytes);
+        .mockImplementation(async (_endpoint, key) => {
+          if (key === "object") return good.bytes;
+          throw new TypeError("Connection lost");
+        });
 
       // A failed media read is still retryable; it must not stop ordinary objects.
       const initial = await collectDiscovery(graffiti.discover<{}>([channel], {}));
@@ -338,6 +340,7 @@ export function discoveryErrorTests() {
       ]);
       // Once validated, the media record stays outside ordinary discovery.
       now += 1000;
+      read.mockResolvedValue(media.bytes);
       const recovered = await collectDiscovery(graffiti.continueDiscover<{}>(initial.cursor));
       expect(recovered.entries).toEqual([]);
       expect(read).toHaveBeenCalledTimes(3);
@@ -373,8 +376,10 @@ export function discoveryErrorTests() {
         if (++reads === 1) return new Response(new ReadableStream({
           start(controller) { controller.error(failure); },
         }));
-        return new Response(new Uint8Array(dagCborEncode({ results: [first, second].map(({ bytes }) => ({
-          status: 200, value: bytes,
+        // The batch response follows requested keys, not announcement order.
+        const { keys } = dagCborDecode<{ keys: string[] }>(new Uint8Array(await new Response(init?.body).arrayBuffer()));
+        return new Response(new Uint8Array(dagCborEncode({ results: keys.map(key => ({
+          status: 200, value: key === "first" ? first.bytes : second.bytes,
         })) })));
       }));
 
