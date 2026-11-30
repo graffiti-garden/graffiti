@@ -6,6 +6,7 @@ import {
   type GraffitiObjectStream,
 } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
+import { channelLookupTag } from "../2-primitives/3-channel-attestations";
 import { GraffitiDecentralized } from "./5-graffiti";
 import { RECORD_KIND_KEY, RECORD_KIND_MEDIA, type RecordKind } from "./3-object-encoding";
 import type { InboxMessage } from "../1-services/4-inboxes";
@@ -154,6 +155,20 @@ export function discoveryErrorTests() {
       expect(read).toHaveBeenCalledTimes(4);
     });
 
+    test("a relabeled announcement cannot authenticate a different channel", async () => {
+      const graffiti = new ValidationGraffiti();
+      const { message, bytes } = await graffiti.announcement("relabeled");
+      message.m.o.channels = [];
+      message.m.t = [await channelLookupTag("another-channel")];
+      serveMessages(graffiti, [message]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
+      const reported = await collectDiscovery(graffiti.discover(["another-channel"], {}));
+      expect(reported.entries).toEqual([{ error: expect.any(Error), origin: inboxEndpoint }]);
+      const replay = await collectDiscovery(graffiti.discover(["another-channel"], {}, { refresh: false }));
+      expect(replay.entries).toEqual(reported.entries);
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+
     test("backs off actual failures, caps the delay, and still recovers", async () => {
       const graffiti = new ValidationGraffiti();
       const { message, bytes } = await graffiti.announcement("offline");
@@ -246,6 +261,7 @@ export function discoveryErrorTests() {
       expect(state).toEqual([{
         scope: null, inbox: inboxEndpoint, id: message.id,
         digest: expect.any(String), storageKey: message.id, status: "verified", verified: true,
+        channelMask: { salt: expect.any(Uint8Array), commitments: [expect.any(Uint8Array)] },
       }]);
       const cache = caches("graffiti-inbox-messages-v2");
       expect(cache.entries.size).toBe(1);

@@ -43,10 +43,24 @@ export class AllowedAttestations {
     actor: string,
     ticket: Uint8Array,
   ): Promise<boolean> {
+    return this.includes([attestation], actor, ticket);
+  }
+
+  async includes(
+    attestations: Uint8Array[],
+    actor: string,
+    ticket: Uint8Array,
+  ): Promise<boolean> {
+    const expected = await this.open(actor, ticket);
+    return attestations.some(a => a.length === expected.length && expected.every((b, i) => a[i] === b));
+  }
+
+  async open(actor: string, ticket: Uint8Array): Promise<Uint8Array> {
     const typePrefix = ticket[0];
     const hashPrefix = ticket[1];
     const lengthPrefix = ticket[2];
     if (
+      ticket.length !== 3 + MULTIHASH_LENGTH_SHA256 ||
       typePrefix !== ALLOWED_ATTESTATION_METHOD_PREFIX_HMAC ||
       hashPrefix !== MULTIHASH_CODE_SHA256 ||
       lengthPrefix !== MULTIHASH_LENGTH_SHA256
@@ -54,16 +68,10 @@ export class AllowedAttestations {
       throw new Error(`Unrecognized allowed ticket format`);
     }
 
-    const expected = await hmac(
+    return hmac(
       sha256,
       ticket.slice(3),
       new TextEncoder().encode(actor),
     );
-
-    // Make sure the bytes are exactly equal
-    if (attestation.length !== expected.length) {
-      return false;
-    }
-    return expected.every((b, i) => attestation[i] === b);
   }
 }

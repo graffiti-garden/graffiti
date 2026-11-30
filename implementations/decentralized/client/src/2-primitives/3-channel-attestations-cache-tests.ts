@@ -201,7 +201,7 @@ export function channelAttestationCacheTests() {
       ) => encoding.validate(object, result.tags, bytes, info);
       await validate();
       await validate();
-      expect(ed25519.verifyAsync).toHaveBeenCalledTimes(1);
+      expect(ed25519.verifyAsync).not.toHaveBeenCalled();
       await expect(
         validate({ ...result.object, value: { text: "changed" } }),
       ).rejects.toThrow("Object value does not match storage value");
@@ -212,7 +212,7 @@ export function channelAttestationCacheTests() {
       );
       await expect(
         validate({ ...result.object, channels: ["stale-or-renamed-channel"] }),
-      ).rejects.toThrow("Channel public id does not match expected");
+      ).rejects.toThrow("Object channels do not match stored commitments");
       await expect(
         validate(result.object, result.objectBytes, {
           ...privateInfo,
@@ -232,7 +232,7 @@ export function channelAttestationCacheTests() {
         actor,
       );
       await encoding.validate(next.object, next.tags, next.objectBytes);
-      expect(ed25519.verifyAsync).toHaveBeenCalledTimes(1);
+      expect(ed25519.verifyAsync).not.toHaveBeenCalled();
     });
   });
 

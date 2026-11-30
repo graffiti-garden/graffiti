@@ -1,3 +1,4 @@
+import type { ChannelMask } from "../../2-primitives/3-channel-attestations";
 import { createCache } from "./cache";
 
 export type MessageState = {
@@ -6,6 +7,8 @@ export type MessageState = {
   id: string;
   digest: string;
   storageKey: string;
+  // Verified against the content-addressed storage bytes; usable offline and after deletion.
+  channelMask?: ChannelMask;
   status: "pending" | "verified" | "invalid" | "deleted";
   // Retain proof of validation when the storage key is later deleted.
   verified?: true;
@@ -45,7 +48,10 @@ export class VerificationState {
         : previous && previous.status !== "pending" ? previous.status : entry.status;
       const next = previous ?? { ...entry, status };
       next.status = status;
-      if (entry.status === "verified") next.verified = true;
+      if (entry.status === "verified") {
+        next.verified = true;
+        if (entry.channelMask) next.channelMask = entry.channelMask;
+      }
       if (!previous) messages.push(next);
       return status;
     });

@@ -13,8 +13,8 @@ import {
   STRING_ENCODER_METHOD_BASE64URL,
   StringEncoder,
 } from "../2-primitives/1-string-encoding.js";
-import { ContentAddresses } from "../2-primitives/2-content-addresses.js";
-import { ChannelAttestations } from "../2-primitives/3-channel-attestations.js";
+import { ContentAddresses, CONTENT_ADDRESS_METHOD_SHA256 } from "../2-primitives/2-content-addresses.js";
+import { CHANNEL_ATTESTATION_METHOD_SHA256_ED25519, ChannelAttestations, channelLookupTag, matchChannels } from "../2-primitives/3-channel-attestations.js";
 import {
   ALLOWED_ATTESTATION_METHOD_HMAC_SHA256,
   AllowedAttestations,
@@ -108,6 +108,34 @@ export function objectEncodingTests() {
       );
     assert(Array.isArray(allowedTickets));
 
+    test("repeated memberships are salted, author-bound, and independent of inbox routing", async () => {
+      const other = await objectEncoding.encode<{}>({ value, channels, allowed }, actor);
+      const mask = await objectEncoding.validate(object, tags, objectBytes, { allowedTickets });
+      const otherMask = await objectEncoding.validate(other.object, other.tags, other.objectBytes, { allowedTickets: other.allowedTickets! });
+      assert(mask && otherMask);
+      expect(mask.salt).not.toEqual(otherMask.salt);
+      expect(mask.commitments[0]).not.toEqual(otherMask.commitments[0]);
+      expect(await matchChannels(mask, actor, [channels[1], "unrelated"])).toEqual([channels[1]]);
+      expect(await matchChannels(mask, "another-author", channels)).toEqual([]);
+      const personal = await channelLookupTag(channels[0], allowed[0]);
+      expect(personal).not.toEqual(await channelLookupTag(channels[0], allowed[1]));
+      expect(personal).not.toEqual(await channelLookupTag(channels[0]));
+    });
+
+    test("existing Ed25519 objects still require authentic channel signatures", async () => {
+      const channel = channels[0];
+      const primitive = new ChannelAttestations();
+      const { attestation, channelPublicId } = await primitive.attest(CHANNEL_ATTESTATION_METHOD_SHA256_ED25519, actor, channel);
+      const stored = dagCborEncode({ v: value, c: [attestation], n: randomBytes(32) });
+      const hash = await new ContentAddresses().register(CONTENT_ADDRESS_METHOD_SHA256, stored);
+      const url = encodeObjectUrl(actor, await new StringEncoder().encode(STRING_ENCODER_METHOD_BASE64URL, hash));
+      const legacyObject = { actor, url, value, channels: [channel] };
+      const urlTag = new TextEncoder().encode(url);
+      await expect(objectEncoding.validate(legacyObject, [urlTag, channelPublicId], stored)).resolves.toBeUndefined();
+      const wrongTag = await primitive.register(CHANNEL_ATTESTATION_METHOD_SHA256_ED25519, "elsewhere");
+      await expect(objectEncoding.validate(legacyObject, [urlTag, wrongTag], stored)).rejects.toThrow();
+    });
+
     test("validate private", async () => {
       await objectEncoding.validate(object, tags, objectBytes, {
         allowedTickets,
@@ -119,8 +147,10 @@ export function objectEncodingTests() {
         await objectEncoding.validate(masked, tags, objectBytes, {
           recipient: recipient,
           allowedTicket: allowedTickets[index],
-          allowedIndex: index,
         });
+        await expect(objectEncoding.validate(masked, tags, objectBytes, {
+          recipient, allowedTicket: allowedTickets[(index + 1) % allowedTickets.length],
+        })).rejects.toThrow();
       }
     });
 
@@ -130,7 +160,7 @@ export function objectEncodingTests() {
       expect(stored).toHaveProperty("r", 1);
       expect(stored).not.toHaveProperty("kind");
       await expect(objectEncoding.validate(encoded.object, encoded.tags, encoded.objectBytes, undefined, RECORD_KIND_MEDIA))
-        .resolves.toBeUndefined();
+        .resolves.toMatchObject({ commitments: [] });
       for (const kind of [undefined, RECORD_KIND_OBJECT] as const) {
         await expect(objectEncoding.validate(encoded.object, encoded.tags, encoded.objectBytes, undefined, kind))
           .rejects.toThrow("Record kind does not match storage value");

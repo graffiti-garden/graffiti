@@ -4,7 +4,9 @@ import {
   verifyAsync,
   hashes,
 } from "@noble/ed25519";
-import { sha256, sha512 } from "@noble/hashes/webcrypto.js";
+import { encode as dagCborEncode } from "@ipld/dag-cbor";
+import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
+import { hmac, sha256, sha512 } from "@noble/hashes/webcrypto.js";
 hashes.sha512Async = sha512;
 
 export const CHANNEL_ATTESTATION_METHOD_SHA256_ED25519 = "pk:sha2-256+ed25519";
@@ -12,6 +14,40 @@ const CHANNEL_ATTESTATION_METHOD_PREFIX_SHA256_ED25519 = 0;
 const VALIDATION_CACHE_LIMIT = 1024;
 const MAX_CACHED_ACTOR_LENGTH = 2048;
 
+/** A fresh public salt makes equal memberships unlinkable across stored objects. */
+export interface ChannelMask {
+  salt: Uint8Array;
+  commitments: Uint8Array[];
+}
+
+function commitment(salt: Uint8Array, actor: string, channel: string) {
+  return hmac(sha256, salt, dagCborEncode(["graffiti/channel-mask/v1", actor, channel]));
+}
+
+export async function maskChannels(actor: string, channels: string[]): Promise<ChannelMask> {
+  const salt = randomBytes(32);
+  return { salt, commitments: await Promise.all(channels.map(c => commitment(salt, actor, c))) };
+}
+
+export async function matchChannels(mask: ChannelMask, actor: string, candidates: string[]): Promise<string[]> {
+  // Compare full digests. A canonical string key avoids a scan per candidate.
+  const known = new Set(mask.commitments.map(bytes => bytesToHex(bytes)));
+  const matches = await Promise.all(candidates.map(async c => known.has(bytesToHex(await commitment(mask.salt, actor, c)))));
+  return candidates.filter((_, i) => matches[i]);
+}
+
+/** Lookup tags are distinct from object commitments and from channel encryption keys. */
+export async function channelLookupTag(channel: string, recipient?: string): Promise<Uint8Array> {
+  const key = await sha256(new TextEncoder().encode(channel));
+  const context = recipient === undefined
+    ? ["graffiti/shared-inbox-tag/v1"]
+    : ["graffiti/personal-inbox-tag/v1", recipient];
+  const digest = await hmac(sha256, key, dagCborEncode(context));
+  // 0 is the legacy Ed25519 tag; URL tags start with the ASCII “g”.
+  return new Uint8Array([recipient === undefined ? 1 : 2, ...digest]);
+}
+
+/** Legacy channel signatures are still needed to read and validate existing objects. */
 export class ChannelAttestations {
   private readonly validations = new Map<string, Promise<boolean>>();
 
