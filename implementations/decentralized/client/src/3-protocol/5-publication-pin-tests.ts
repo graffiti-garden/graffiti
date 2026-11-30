@@ -24,6 +24,8 @@ function setup() {
     sharedInboxes: [{ ...service, serviceEndpoint: shared }],
     storageBucket: { ...service, serviceEndpoint: bucket },
   });
+  // This mock transport accepts the fixture's symbolic personal URLs.
+  vi.spyOn(graffiti.services.inboxes, "personalEndpoint").mockImplementation(url => url);
   const send = vi.spyOn(graffiti.services.inboxes, "send").mockImplementation(async endpoint => endpoint);
   const pin = vi.spyOn(graffiti.services.inboxes, "pin").mockResolvedValue();
   const unpin = vi.spyOn(graffiti.services.inboxes, "unpin").mockResolvedValue();
@@ -104,8 +106,6 @@ export function publicationPinTests() {
       const { graffiti, send, pin } = setup();
       const recipient = "did:web:recipient.test";
       const inbox = "https://recipient.test/inbox";
-      // This fixture exercises delivery failures with a mock transport.
-      vi.spyOn(graffiti.services.inboxes, "personalEndpoint").mockImplementation(url => url);
       vi.spyOn(graffiti.services.dids, "resolve").mockResolvedValue({
         id: recipient, service: [{ id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: inbox }],
       });
