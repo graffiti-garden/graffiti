@@ -63,7 +63,7 @@
     "@graffiti-garden/implementation-local": "^1.5.0",
     "@types/node": "^26.4.0",
     "esbuild": "^0.28.2",
-    "playwright": "1.62.1",
+    "playwright": "1.65.1",
     "tsx": "^4.21.0",
     "typedoc": "^0.28.16",
     "typescript": "~6.0.0",
