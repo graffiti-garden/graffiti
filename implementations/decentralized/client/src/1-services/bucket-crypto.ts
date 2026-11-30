@@ -1,3 +1,5 @@
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { base64url, CompactEncrypt, compactDecrypt } from "jose";
 import { encode } from "@ipld/dag-cbor";
 import { ownerPublicKey } from "./owner-authorization";
@@ -15,26 +17,29 @@ export function bucketEndpoint(endpoint: string) {
   return url.href.replace(/\/+$/, "");
 }
 
-export async function bucketItem(endpoint: string, key: string) {
+export function bucketItem(endpoint: string, key: string) {
   if (!key || key.length > 255 || !key.isWellFormed()) throw new Error("Invalid bucket key");
-  const secret = await crypto.subtle.importKey("raw", encoder.encode(key), "HKDF", false, ["deriveBits"]);
-  const context = encode(["graffiti-bucket-v1", bucketEndpoint(endpoint)]).slice();
-  const bytes = new Uint8Array(await crypto.subtle.deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(), info: context }, secret, 512,
-  ));
+  // Derive the locator synchronously so concurrent reads enter the existing
+  // zero-delay batch queue in the same turn, before any WebCrypto operation.
+  const context = encode(["graffiti-bucket-v1", bucketEndpoint(endpoint)]);
+  const bytes = hkdf(sha256, encoder.encode(key), undefined, context, 64);
   const locator = "b1." + base64url.encode(bytes.subarray(0, 32));
-  try {
-    const contentKey = await crypto.subtle.importKey("raw", bytes.subarray(32), "AES-GCM", false, ["encrypt", "decrypt"]);
-    return { locator, contentKey };
-  } finally { bytes.fill(0); }
+  let aesKey: Promise<CryptoKey> | undefined;
+  return {
+    locator,
+    contentKey() {
+      return aesKey ??= crypto.subtle.importKey("raw", bytes.slice(32), "AES-GCM", false, ["encrypt", "decrypt"])
+        .finally(() => bytes.fill(0));
+    },
+  };
 }
 
-type Item = Awaited<ReturnType<typeof bucketItem>>;
+type Item = ReturnType<typeof bucketItem>;
 
 export async function sealBucketValue(item: Item, value: Uint8Array) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: encoder.encode(item.locator) }, item.contentKey, value.slice(),
+    { name: "AES-GCM", iv, additionalData: encoder.encode(item.locator) }, await item.contentKey(), value.slice(),
   );
   const wire = new Uint8Array(13 + encrypted.byteLength);
   wire[0] = 1;
@@ -47,7 +52,7 @@ export async function openBucketValue(item: Item, wire: Uint8Array) {
   if (wire[0] !== 1 || wire.length < BUCKET_OVERHEAD) throw new Error("Invalid encrypted bucket value");
   return new Uint8Array(await crypto.subtle.decrypt({
     name: "AES-GCM", iv: wire.slice(1, 13), additionalData: encoder.encode(item.locator),
-  }, item.contentKey, wire.slice(13)));
+  }, await item.contentKey(), wire.slice(13)));
 }
 
 export async function wrapItemKey(key: string, locator: string, publicBytes: Uint8Array<ArrayBuffer>) {
@@ -61,7 +66,7 @@ export async function unwrapItemKey(endpoint: string, locator: string, wrapped: 
     keyManagementAlgorithms: ["ECDH-ES"], contentEncryptionAlgorithms: ["A256GCM"],
   });
   const key = decoder.decode(plaintext);
-  if (protectedHeader.typ !== wrapType || protectedHeader.kid !== locator || (await bucketItem(endpoint, key)).locator !== locator) {
+  if (protectedHeader.typ !== wrapType || protectedHeader.kid !== locator || bucketItem(endpoint, key).locator !== locator) {
     throw new Error("Exported key does not match its bucket locator");
   }
   return key;

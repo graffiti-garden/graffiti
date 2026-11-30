@@ -76,6 +76,13 @@ export function bucketEncryptionTests(environment: DecentralizedTestEnvironment)
       }
     });
 
+    test("reads the v1 locator and ciphertext produced by WebCrypto HKDF", async () => {
+      const item = bucketItem("https://bucket.example/vectors", "portable-bucket-format-test");
+      expect(item.locator).toBe("b1.l-btdDJFqOEQe9vEx_8qomOMHlet42kbDILZdr941WY");
+      const wire = Buffer.from("AQcHBwcHBwcHBwcHB2GW9dr3QIeZcEmArdHvOhuwaDvp9FVYpAg", "base64url");
+      expect(new TextDecoder().decode(await openBucketValue(item, wire))).toBe("bucket v1");
+    });
+
     test("an unupgraded server never receives a clear write or fallback lookup", async () => {
       const endpoint = "https://legacy.example/bucket";
       const key = crypto.randomUUID();
@@ -158,6 +165,48 @@ export function bucketEncryptionTests(environment: DecentralizedTestEnvironment)
       } finally {
         ask.mockRestore();
         vi.unstubAllGlobals();
+      }
+    });
+
+    test.each(["open", "match", "put", "locks"] as const)("recovers for one page when browser storage blocks %s", async (operation) => {
+      const owner = await freshBucket();
+      const code = await createRecoveryCode();
+      const key = crypto.randomUUID();
+      const denied = new DOMException("Storage blocked", "SecurityError");
+      const cache = { match: vi.fn(), put: vi.fn() };
+      const open = vi.fn(async () => cache);
+      if (operation === "open" || operation === "locks") open.mockRejectedValue(denied);
+      else cache[operation].mockRejectedValue(denied);
+      vi.stubGlobal("window", {});
+      vi.stubGlobal("caches", { open });
+      if (operation === "locks") vi.stubGlobal("navigator", { locks: { request: vi.fn().mockRejectedValue(denied) } });
+
+      // A new module instance represents reloading the guard document.
+      async function page() {
+        vi.resetModules();
+        const { ownerCredentials } = await import("../src/1-services/owner-authorization");
+        const dialog = await import("../src/1-services/owner-recovery-dialog");
+        const { StorageBuckets } = await import("../src/1-services/3-storage-buckets");
+        return { ownerCredentials, buckets: new StorageBuckets(), ask: vi.spyOn(dialog, "askRecoveryCode").mockResolvedValue(code) };
+      }
+
+      try {
+        const first = await page();
+        const auth = await first.ownerCredentials.grant(owner.token, "blocked-partition");
+        await first.buckets.put(owner.endpoint, key, new Uint8Array([1]), auth);
+        expect(await Array.fromAsync(first.buckets.export(owner.endpoint, auth))).toEqual([{ key }]);
+        expect(await first.ownerCredentials.grant(owner.token, "blocked-partition")).toBe(auth);
+        expect(first.ask).toHaveBeenCalledExactlyOnceWith(true);
+
+        const next = await page();
+        next.ask.mockResolvedValueOnce(await createRecoveryCode());
+        await expect(Array.fromAsync(next.buckets.export(owner.endpoint, auth))).rejects.toThrow("does not match");
+        expect(await Array.fromAsync(next.buckets.export(owner.endpoint, auth))).toEqual([{ key }]);
+        expect(await Array.fromAsync(next.buckets.export(owner.endpoint, auth))).toEqual([{ key }]);
+        expect(next.ask.mock.calls).toEqual([[false], [false]]);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.resetModules();
       }
     });
 

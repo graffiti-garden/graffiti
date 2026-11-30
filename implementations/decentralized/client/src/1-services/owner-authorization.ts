@@ -4,23 +4,32 @@ import { encode } from "@ipld/dag-cbor";
 
 const curve = { name: "ECDH", namedCurve: "P-256" };
 const memory = new Map<string, string>();
+let cacheUnavailable = false;
 const utf8 = new TextEncoder();
 const cacheName = "graffiti-owner-authorization-v1";
 const codePrefix = "gr1.";
 
 async function record(id: string, value?: string): Promise<string | undefined> {
-  // Non-browser clients can supply their saved recovery code explicitly.
-  if (typeof window === "undefined" && typeof caches === "undefined") {
-    if (typeof process === "undefined") throw new Error("Account recovery requires the Cache API");
-    if (value !== undefined) memory.set(id, value);
-    return memory.get(id);
+  if (!cacheUnavailable && (typeof window !== "undefined" || typeof caches !== "undefined")) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(id)));
+    const key = "https://graffiti.invalid/owner/" + base64url.encode(digest);
+    try {
+      const cache = await globalThis.caches.open(cacheName);
+      if (value === undefined) {
+        const stored = await cache.match(key);
+        value = stored && await stored.text();
+        if (value === undefined) memory.delete(id);
+      } else {
+        await cache.put(key, new Response(value));
+      }
+    } catch {
+      // A browser may deny any cache operation in an embedded document.
+      // Its already-unlocked credentials stay usable until this page unloads.
+      cacheUnavailable = true;
+    }
   }
-  const cache = await caches.open(cacheName);
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(id)));
-  const key = "https://graffiti.invalid/owner/" + base64url.encode(digest);
-  if (value === undefined) return (await cache.match(key))?.text();
-  await cache.put(key, new Response(value));
-  return value;
+  if (value !== undefined) memory.set(id, value);
+  return memory.get(id);
 }
 
 export async function createRecoveryCode(): Promise<string> {
@@ -71,7 +80,19 @@ export const ownerCredentials = {
       if (retry) await record("retry:" + publicId, "");
       return auth;
     };
-    return globalThis.navigator?.locks ? navigator.locks.request("graffiti-owner:" + account, open) : open();
+    let entered = false;
+    try {
+      const locks = globalThis.navigator?.locks;
+      if (!locks) return open();
+      return await locks.request("graffiti-owner:" + account, () => {
+        entered = true;
+        return open();
+      });
+    } catch (error) {
+      // A storage-blocked iframe may also deny access to Web Locks.
+      if (entered || !(error instanceof DOMException && error.name === "SecurityError")) throw error;
+      return open();
+    }
   },
 
   async requestRecoveryOnNextLogin(auth: string) {

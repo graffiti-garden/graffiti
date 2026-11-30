@@ -49,7 +49,7 @@ export class StorageBuckets {
     authorizationToken: string,
   ): Promise<void> {
     storageBucketEndpoint = bucketEndpoint(storageBucketEndpoint);
-    const item = await bucketItem(storageBucketEndpoint, key);
+    const item = bucketItem(storageBucketEndpoint, key);
     const { publicBytes } = ownerAuthorization(authorizationToken);
     const wrapped = await wrapItemKey(key, item.locator, publicBytes);
     const owner = base64url.encode(new Uint8Array(await crypto.subtle.digest(
@@ -81,7 +81,7 @@ export class StorageBuckets {
     authorizationToken: string,
   ): Promise<void> {
     storageBucketEndpoint = bucketEndpoint(storageBucketEndpoint);
-    const { locator } = await bucketItem(storageBucketEndpoint, key);
+    const { locator } = bucketItem(storageBucketEndpoint, key);
     const url = `${storageBucketEndpoint}/v1/value/${locator}`;
 
     await fetchWithErrorHandling(url, {
@@ -96,7 +96,7 @@ export class StorageBuckets {
     storageBucketEndpoint: string, key: string, options: StorageReadOptions = {},
   ): Promise<Uint8Array> {
     storageBucketEndpoint = bucketEndpoint(storageBucketEndpoint);
-    const item = await bucketItem(storageBucketEndpoint, key);
+    const item = bucketItem(storageBucketEndpoint, key);
     const wire = await this.getWire(storageBucketEndpoint, item.locator, {
       ...options, maxBytes: options.maxBytes === undefined ? undefined : options.maxBytes + BUCKET_OVERHEAD,
     });
