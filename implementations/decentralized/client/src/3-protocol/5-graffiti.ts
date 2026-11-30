@@ -57,6 +57,7 @@ import {
 } from "../2-primitives/3-channel-attestations";
 import { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 
+import { discoveryCandidateSchema, projectChannels } from "./discovery-projection";
 import type { LoginAttempt } from "./1-sessions/login-attempt";
 import { Handles } from "./2-handles";
 import {
@@ -716,11 +717,17 @@ export class GraffitiDecentralized implements Graffiti {
     if (!Array.isArray(object.allowed)) {
       // Learn shared originals through validation while the bytes still exist,
       // before removing any pins.
+      const sharedTags = inboxRoutes(object).map(inboxRouteTag);
       for (const inbox of resolvedSession.sharedInboxes) {
         try {
-          for await (const item of this.querySingleEndpoint<{}>(inbox.serviceEndpoint,
-            { tags: inboxRoutes(object).map(inboxRouteTag), objectSchema: { properties: { url: { const: objectUrl } } } }, inbox.token, session.actor)) {
-            if ("error" in item) throw item.error;
+          for (let i = 0; i < sharedTags.length; i += 64) {
+            const query = {
+              tags: sharedTags.slice(i, i + 64),
+              objectSchema: { properties: { url: { const: objectUrl } } },
+            };
+            for await (const item of this.querySingleEndpoint(inbox.serviceEndpoint, query, inbox.token, session.actor)) {
+              if ("error" in item) throw item.error;
+            }
           }
         } catch (error) { console.warn("Could not locate shared announcements for cleanup:", error); }
       }
@@ -928,6 +935,8 @@ export class GraffitiDecentralized implements Graffiti {
       throw new GraffitiErrorCursorExpired("Discovery reader changed");
     }
 
+    const matches = await compileGraffitiObjectSchema<Schema>(schema);
+    const candidateSchema = discoveryCandidateSchema(schema);
     channels = [...new Set(channels)];
     // Turn the channels into tags
     const tags = await Promise.all(
@@ -939,10 +948,6 @@ export class GraffitiDecentralized implements Graffiti {
       ),
     );
 
-    // Channel names are projected for the reader below. Apply the complete schema
-    // there, and give the inbox only conditions that still hold on a masked copy.
-    const matches = await compileGraffitiObjectSchema(schema);
-    const candidateSchema = discoveryCandidateSchema(schema);
     const iterators: SingleEndpointQueryIterator<JSONSchema>[] = allInboxes.map(
       (i) => {
         const cursor = cursors[i.serviceEndpoint];
@@ -964,7 +969,7 @@ export class GraffitiDecentralized implements Graffiti {
       },
     );
 
-    const render = (item: SingleEndpointQueryResult<JSONSchema>, origin: string): GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined => {
+    const render = async (item: SingleEndpointQueryResult<JSONSchema>, origin: string): Promise<GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined> => {
       if (item.kind === RECORD_KIND_MEDIA) return;
       const { object, tombstone, tags: receivedTags } = item;
       // Inbox announcements can omit channel names, so recover the queried
@@ -982,11 +987,7 @@ export class GraffitiDecentralized implements Graffiti {
           origin,
         };
       }
-      const maskedObject = object.actor === session?.actor && object.channels.length ? object : maskGraffitiObject(
-        { ...object, channels: matchedChannels },
-        matchedChannels,
-        session?.actor,
-      );
+      const maskedObject = projectChannels(object, matchedChannels, session?.actor);
       if (!matches(maskedObject)) return;
       // The same inbox item can arrive through multiple inboxes.
       const deleted = tombstone === true;
@@ -1038,14 +1039,14 @@ export class GraffitiDecentralized implements Graffiti {
             yield { error: item.error, origin: allInboxes[next.index].serviceEndpoint };
             continue;
           }
-          const visible = render(item, allInboxes[next.index].serviceEndpoint);
+          const visible = await render(item, allInboxes[next.index].serviceEndpoint);
           if (visible) yield visible;
         }
       }
       for await (const { item, origin } of this.checkDeletionHints<Schema>(scan, schema)) {
         if ("error" in item) yield { error: item.error, origin };
         else {
-          const visible = render(item, origin);
+          const visible = await render(item, origin);
           if (visible) yield visible;
         }
       }
@@ -1853,26 +1854,6 @@ interface DiscoveryScan {
   hints: Map<string, string>;
   pendingHints: Map<string, PendingHint>;
 }
-function needsVisibleProjection(schema: unknown): boolean {
-  if (!schema || typeof schema !== "object") return false;
-  return Object.entries(schema).some(([keyword, value]) => {
-    if (keyword === "properties") return !!value && typeof value === "object" && ("channels" in value || "allowed" in value);
-    if (["allOf", "anyOf", "oneOf"].includes(keyword)) return Array.isArray(value) && value.some(needsVisibleProjection);
-    if (["not", "if", "then", "else"].includes(keyword)) return needsVisibleProjection(value);
-    return !["type", "required", "minProperties", "maxProperties", "$schema", "$comment", "title", "description", "default", "examples"].includes(keyword);
-  });
-}
-
-function discoveryCandidateSchema(schema: JSONSchema): JSONSchema {
-  if (typeof schema === "boolean" || !needsVisibleProjection(schema)) return schema;
-  // A reference may depend on its location in the original schema document.
-  if (/"\$(?:ref|dynamicRef|recursiveRef)"/.test(JSON.stringify(schema))) return true;
-  if (!schema.properties) return true;
-  const properties = Object.fromEntries(Object.entries(schema.properties)
-    .filter(([key]) => key === "value" || key === "actor" || key === "url"));
-  return { properties };
-}
-
 function newScan(recipient?: string | null, pending: PendingHint[] = []): DiscoveryScan {
   return { recipient: recipient ?? null,
     hints: new Map(pending.map(hint => [hint.url, hint.origin])),

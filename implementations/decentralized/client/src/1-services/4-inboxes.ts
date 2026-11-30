@@ -1,8 +1,8 @@
+import { isSharedCursor, sharedQuery } from "./shared-inbox/pages";
+import { sharedIdPrefix, sendSharedProjection, setSharedPins } from "./shared-inbox/transport";
 import { GraffitiErrorCursorExpired, GraffitiErrorForbidden, type JSONSchema, type GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { emptyInboxRoutes, readInboxRoute, type InboxRoute } from "./inbox-routes";
-import { isSharedCursor, sharedQuery } from "./shared-inbox/pages";
-import { sharedIdPrefix, sendSharedProjection, setSharedPins } from "./shared-inbox/transport";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
 import {
   type infer as infer_,
