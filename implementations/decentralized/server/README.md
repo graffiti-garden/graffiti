@@ -120,11 +120,12 @@ npm run migrate:personal -- migrate snapshot.sqlite https://your-host.example pe
 npx wrangler d1 execute graffiti-db --remote --file personal.sql
 ```
 
-The last two commands belong to the operator. The generator reads each account's
+The operator runs the remaining four commands. The generator reads each account's
 published PLC document and requires every personal inbox to have an enrolled owner
 at this host. It emits sealed rows, removes their tag indexes, and switches the
-service IDs. It preserves message IDs, arrival order, and pins. Apply the complete delta to the frozen source database. Deploy the updated clients
-and restart the worker before admitting writes.
+service IDs. It preserves message IDs, arrival order, and pins. Apply the complete
+delta to the frozen source database. Deploy the updated clients and restart the worker
+before admitting writes. Existing users sign in again to pick up the new inbox URL.
 The delta is repeatable on that snapshot. Historical plaintext backups need separate
 retirement. This format provides mailbox confidentiality with a long-lived recipient
 key. The host can still observe the inbox, delivery times, ciphertext sizes and pins.
