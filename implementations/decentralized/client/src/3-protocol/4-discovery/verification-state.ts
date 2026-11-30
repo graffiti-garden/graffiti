@@ -17,7 +17,7 @@ export type MessageState = {
 // Only Graffiti assigns verification/deletion state. Payloads live in the
 // shared message store; these reader-scoped records contain references only.
 export class VerificationState {
-  private store = createCache<MessageState[]>("graffiti-verification-state-v3");
+  private store = createCache<MessageState[]>("graffiti-verification-state-v5");
 
   async read(url: string): Promise<MessageState[]> {
     return (await (await this.store).get(url)) ?? [];

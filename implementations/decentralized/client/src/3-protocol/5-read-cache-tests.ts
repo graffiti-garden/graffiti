@@ -101,7 +101,7 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         await writer.getMedia(url, {}, { session: owner });
         // Dropping query history must leave shared payloads available to
         // verified getters, even in another instance.
-        caches("graffiti-inbox-queries-v2").entries.clear();
+        caches("graffiti-inbox-queries-v3").entries.clear();
         const calls: { url: string; cache?: RequestCache }[] = [];
         globalThis.fetch = (input, init) => {
           calls.push({ url: String(input), cache: init?.cache });

@@ -12,6 +12,22 @@ export function deletionHintTests() {
   describe("Verified deletion hints", () => {
     afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+    test.each([
+      { field: "announcement locations", metadata: { n: [] } },
+      { field: "deleted message ID", metadata: { t: "earlier-message" } },
+    ])("rejects obsolete $field metadata", async ({ metadata }) => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      // The migration removed these fields. An old announcement must no longer
+      // be accepted as either an ordinary object or a deletion hint.
+      original.message.m.m = dagCborEncode({ k: "original", ...metadata });
+      serveMessages(graffiti, [original.message]);
+      const read = vi.spyOn(graffiti.services.buckets, "get");
+      expect((await collectDiscovery(graffiti.discover([channel], {}))).entries)
+        .toEqual([{ error: expect.objectContaining({ message: "Invalid inbox message metadata" }), origin: inboxEndpoint }]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
     test("ignores hints for objects which were never verified", async () => {
       const graffiti = new ValidationGraffiti();
       const original = await graffiti.announcement("original");
@@ -127,6 +143,51 @@ export function deletionHintTests() {
       vi.spyOn(graffiti.services.verification, "read").mockResolvedValue([]);
       await expect(collectDiscovery(graffiti.continueDiscover(failed.cursor)))
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+    });
+
+    test("uses a matching original when an earlier verified copy omits channels", async () => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      const masked = { ...original.message, id: "masked", m: {
+        ...original.message.m, o: { ...original.message.m.o, channels: [] },
+      } };
+      // Learn a masked copy first, as a shared inbox would provide.
+      serveMessages(graffiti, [masked]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
+      await collectDiscovery(graffiti.discover([channel], {}));
+
+      // A later query matches the full author copy, but not the masked copy.
+      const schema = { properties: { channels: { contains: { const: channel } } } } as const;
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([original.message]));
+      const first = await collectDiscovery(graffiti.discover([channel], schema));
+      expect(first.entries).toEqual([{ object: original.message.m.o }]);
+
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message)]));
+      read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
+      const deleted = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+      // The earlier masked copy must not suppress this query's tombstone.
+      expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+    });
+
+    test("matches live and deleted masked copies on verified visible channels", async () => {
+      const graffiti = new ValidationGraffiti();
+      const { message, bytes } = await graffiti.announcement("salted");
+      const masked = { ...message, m: { ...message.m, o: { ...message.m.o, channels: [] } } };
+      serveMessages(graffiti, [masked]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
+      const visible = { properties: { channels: { contains: { const: channel } } } } as const;
+      const hidden = { properties: { channels: { maxItems: 0 } } } as const;
+      const matches = await collectDiscovery(graffiti.discover([channel], visible));
+      const misses = await collectDiscovery(graffiti.discover([channel], hidden));
+      expect(matches.entries).toEqual([{ object: message.m.o }]);
+      expect(misses.entries).toEqual([]);
+
+      read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(masked)]));
+      expect((await collectDiscovery(graffiti.continueDiscover(matches.cursor))).entries)
+        .toEqual([{ tombstone: true, object: message.m.o }]);
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(masked)]));
+      expect((await collectDiscovery(graffiti.continueDiscover(misses.cursor))).entries).toEqual([]);
     });
 
     test("bounds deferred deletion checks without replaying healthy announcements", async () => {
