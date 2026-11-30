@@ -77,10 +77,6 @@ For first time deployments:
 
 In the future, simply run `npm run deploy` to update the application.
 
-For inbox label removal, deploy the updated client first: it accepts both old
-and new envelopes. Then deploy the server and apply migration 0010 to remove
-the unused label table. Older clients must upgrade before the server rollout.
-
 ### Response compression
 
 In Cloudflare, create a

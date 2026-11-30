@@ -10,6 +10,7 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 export function inboxTests(inboxEndpoint: string, inboxToken: string) {
   describe("InboxHistory", async () => {
     const inboxes = new InboxHistory();
+    const http = new Inboxes();
 
     test("send and query", async () => {
       const tags = [randomBytes(), randomBytes()];
@@ -31,7 +32,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
         o: object,
         t: tags,
       };
-      const messageId = await inboxes.send(inboxEndpoint, sending);
+      const messageId = await http.send(inboxEndpoint, sending);
 
       const iterator = inboxes.query<{}>(inboxEndpoint, tags, {}, inboxToken);
 
@@ -57,7 +58,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
 
       const metadata = randomBytes();
 
-      const messageId = await inboxes.send(inboxEndpoint, {
+      const messageId = await http.send(inboxEndpoint, {
         o: {
           url: "url:example",
           actor: "did:example",
@@ -169,7 +170,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
       const numSends = 211;
       const sentIds = new Set<string>();
       for (let i = 0; i < numSends; i++) {
-        sentIds.add(await inboxes.send(inboxEndpoint, {
+        sentIds.add(await http.send(inboxEndpoint, {
           t: tags,
           m: randomBytes(),
           o: {
@@ -326,8 +327,7 @@ export function inboxUnitTests() {
       const first = { ...message, [PINNED_BY_ME_KEY]: true };
       const second = { ...message, id: "message-2", [PINNED_BY_ME_KEY]: false };
       const fetch = vi.fn<typeof globalThis.fetch>()
-        // Old servers still include labels; the client strips them on receipt.
-        .mockResolvedValueOnce(queryPage([{ ...first, l: 2 }], "first", true))
+        .mockResolvedValueOnce(queryPage([first], "first", true))
         .mockResolvedValueOnce(queryPage([second], "second"))
         .mockResolvedValueOnce(queryPage([], "third"));
       vi.stubGlobal("fetch", fetch);
