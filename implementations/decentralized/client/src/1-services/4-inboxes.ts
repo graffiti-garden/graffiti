@@ -1,3 +1,5 @@
+import { PersonalInbox } from "./personal-inbox";
+import { personalEndpoint } from "./personal-inbox-format";
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
@@ -20,10 +22,14 @@ import {
 const INBOX_REQUEST_TIMEOUT_MS = 30_000;
 
 export class Inboxes {
+  constructor(private readonly personal = new PersonalInbox()) {}
+
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
   async send(inboxUrl: string, message: Message<{}>): Promise<string> {
     verifyHTTPSEndpoint(inboxUrl);
+    const endpoint = personalEndpoint(inboxUrl);
+    if (endpoint) message = await this.personal.seal(endpoint, message);
     const url = `${inboxUrl}/send`;
 
     const response = await fetchWithErrorHandling(url, {
@@ -67,6 +73,8 @@ export class Inboxes {
     inboxToken?: string | null,
     signal?: AbortSignal,
   ) {
+    const personal = personalEndpoint(inboxUrl);
+    if (personal) return this.personal.read(personal, "query", query, inboxToken, this.exportPage, signal);
     return this.fetchPage(inboxUrl, "query", query, inboxToken, signal);
   }
 
@@ -76,8 +84,13 @@ export class Inboxes {
     cursor?: string,
     signal?: AbortSignal,
   ) {
-    return this.fetchPage(inboxUrl, "export", cursor === undefined ? {} : { cursor }, inboxToken, signal);
+    const personal = personalEndpoint(inboxUrl);
+    if (personal) return this.personal.read(personal, "export", { cursor }, inboxToken, this.exportPage, signal);
+    return this.exportPage(inboxUrl, inboxToken, cursor, signal);
   }
+
+  private exportPage = (endpoint: string, token: string, cursor?: string, signal?: AbortSignal) =>
+    this.fetchPage(endpoint, "export", cursor === undefined ? {} : { cursor }, token, signal);
 
   private async fetchPage(
     inboxUrl: string,

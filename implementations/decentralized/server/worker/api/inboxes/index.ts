@@ -18,6 +18,7 @@ import {
   decode as dagCborDecode,
 } from "@ipld/dag-cbor";
 import { bodyLimit } from "hono/body-limit";
+import { encryptedMessageShape, personalInboxKey } from "../../../../client/src/1-services/personal-inbox-format";
 import { TagsSchema } from "./db";
 import { encodeBase64, decodeBase64 } from "../../app/auth/utils";
 
@@ -132,7 +133,7 @@ const sendRoute = createRoute({
 inbox.use(
   "/send",
   bodyLimit({
-    maxSize: MAX_MESSAGE_SIZE_BYTES,
+    maxSize: 48 * 1024, // A sealed 32 KiB message includes base64url and JOSE headers.
     onError: (c) => {
       throw new HTTPException(413, { message: "Body is too large." });
     },
@@ -142,12 +143,19 @@ inbox.openapi(sendRoute, async (c) => {
   const inboxId = getInboxId(c);
   const messageBlob = await c.req.blob();
   const messageBytes = await messageBlob.arrayBuffer();
+  const personal = personalInboxKey(inboxId);
+  if (!personal && messageBytes.byteLength > MAX_MESSAGE_SIZE_BYTES) {
+    throw new HTTPException(413, { message: "Body is too large" });
+  }
   let message: z.infer<typeof PutMessageSchema>;
   try {
     const messageDecoded = dagCborDecode(messageBytes);
     message = PutMessageSchema.parse(messageDecoded);
   } catch (e) {
     throw new HTTPException(400, { message: "Invalid message format" });
+  }
+  if (personal && !encryptedMessageShape(message.m)) {
+    throw new HTTPException(400, { message: "Personal inboxes accept only sealed deliveries" });
   }
   // TODO: allow users to assign message IDs in their own inbox for portability.
   const { messageId, created } = await sendMessage(c, inboxId, message.m);

@@ -21,7 +21,9 @@
     "build:web": "vite build --config web/vite.config.mts",
     "build:worker": "wrangler deploy --dry-run --config wrangler.toml",
     "build": "npm run build:web && npm run build:worker",
-    "deploy": "npm run build:web && wrangler deploy --config wrangler.toml"
+    "deploy": "npm run build:web && wrangler deploy --config wrangler.toml",
+    "migrate:personal": "esbuild scripts/migrate-personal-inboxes.mts --bundle --platform=node --format=esm --packages=external --outfile=dist/scripts/migrate-personal-inboxes.mjs && node dist/scripts/migrate-personal-inboxes.mjs",
+    "test:personal-migration": "esbuild scripts/migrate-personal-inboxes.test.mts --bundle --platform=node --format=esm --packages=external --outfile=dist/scripts/migrate-personal-inboxes.test.mjs && node --test dist/scripts/migrate-personal-inboxes.test.mjs"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",
@@ -46,6 +48,7 @@
     "@vitejs/plugin-vue": "6.0.11",
     "@vue/typescript-plugin": "3.3.14",
     "concurrently": "^10.0.5",
+    "esbuild": "^0.28.1",
     "http-proxy": "^1.18.1",
     "typescript": "7.0.2",
     "vite": "8.4.0",

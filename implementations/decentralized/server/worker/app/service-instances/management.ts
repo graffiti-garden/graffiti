@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { Bindings } from "../../env";
 import { verifySessionCookie } from "../auth/session";
+import { personalInboxKey } from "../../../../client/src/1-services/personal-inbox-format";
 import { randomBase64 } from "../auth/utils";
 import { HTTPException } from "hono/http-exception";
 
@@ -20,7 +21,21 @@ serviceInstances.post("/:type/create", async (c) => {
   const table = tableFromType(type);
   const idName = idNameFromType(type);
 
-  const serviceId = randomBase64();
+  let serviceId: string;
+  if (type === "inbox") {
+    try {
+      const body = await c.req.json();
+      const key = typeof body.serviceId === "string" && personalInboxKey(body.serviceId);
+      if (!key) throw Error();
+      // Web Crypto rejects invalid or off-curve P-256 coordinates.
+      await crypto.subtle.importKey("jwk", key, { name: "ECDH", namedCurve: "P-256" }, false, []);
+      serviceId = body.serviceId;
+    } catch {
+      throw new HTTPException(400, { message: "A valid public personal inbox identifier is required" });
+    }
+  } else {
+    serviceId = randomBase64();
+  }
   const createdAt = Date.now();
 
   try {

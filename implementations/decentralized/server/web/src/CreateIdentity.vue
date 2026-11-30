@@ -99,6 +99,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { createPersonalInbox } from "./storage/create-personal-inbox";
 import RegisterHandle from "./handles/RegisterHandle.vue";
 import { fetchFromSelf, refreshAccounts, selectAccount } from "./globals";
 import { startRegistration } from "@simplewebauthn/browser";
@@ -249,9 +250,7 @@ async function createBucket() {
 async function createInbox() {
     errorString.value = null;
 
-    inboxId.value = await fetchFromSelf(`/app/service-instances/inbox/create`, {
-        method: "POST",
-    })
+    inboxId.value = await createPersonalInbox()
         .then(({ serviceId }) => serviceId as string)
         .catch((error) => {
             errorString.value = error.message;
