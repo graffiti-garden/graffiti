@@ -8,8 +8,8 @@ import type { JSONSchema, FromSchema } from "json-schema-to-ts";
  * Object content and metadata are static but an object may be deleted by
  * its creating {@link actor | `actor`}.
  *
- * An object's content is stored in its {@link value | `value`} property, which can be any JSON
- * object. However, it is recommended to use properties from the
+ * An object's content is stored in its {@link value | `value`} property. It can contain
+ * JSON values and byte strings. It is recommended to use properties from the
  * [Activity Vocabulary](https://www.w3.org/TR/activitystreams-vocabulary/)
  * or properties that emerge in the Graffiti [folksonomy](https://en.wikipedia.org/wiki/Folksonomy)
  * to promote interoperability.
@@ -21,7 +21,8 @@ import type { JSONSchema, FromSchema } from "json-schema-to-ts";
  */
 export interface GraffitiObjectBase {
   /**
-   * The object's content as freeform JSON. We recommend using properties from the
+   * A record of arbitrary properties and values. Values may be JSON values
+   * or `Uint8Array` byte strings. We recommend using properties from the
    * [Activity Vocabulary](https://www.w3.org/TR/activitystreams-vocabulary/)
    * or properties that emerge in the Graffiti [folksonomy](https://en.wikipedia.org/wiki/Folksonomy)
    * to promote interoperability.
@@ -98,12 +99,12 @@ export interface GraffitiObjectBase {
  * This type constrains the {@link GraffitiObjectBase} type to adhere to a
  * particular [JSON schema](https://json-schema.org/).
  * This allows for static type-checking of an object's {@link GraffitiObjectBase.value | `value`}
- * which is otherwise a freeform JSON object.
+ * which is otherwise contains arbitrary properties and values.
  *
  * Schema-aware objects are returned by {@link Graffiti.get} and {@link Graffiti.discover}.
  */
 export type GraffitiObject<Schema extends JSONSchema> = GraffitiObjectBase &
-  FromSchema<Schema & typeof GraffitiPostObjectJSONSchema>;
+  GraffitiPostObject<Schema>;
 
 /**
  * A JSON Schema equivalent to the {@link GraffitiObjectBase} type.
@@ -122,6 +123,24 @@ export const GraffitiObjectJSONSchema = {
   additionalProperties: false,
   required: ["value", "channels", "actor", "url"],
 } as const satisfies JSONSchema;
+
+/**
+ * A JSON Schema for a byte string within a Graffiti object's
+ * {@link GraffitiObjectBase.value | `value`} property.
+ * Matching fields are inferred as `Uint8Array`.
+ *
+ * @example
+ * ```ts
+ * const ImageSchema = { properties: { value: {
+ *   properties: {
+ *     title: { type: "string" },
+ *     alt: { type: "string" },
+ *     image: GraffitiBytesJSONSchema
+ *   },
+ *   required: ["alt", "image"]
+ * } } } as const satisfies JSONSchema;
+ */
+export const GraffitiBytesJSONSchema = { $ref: "graffiti:bytes" } as const;
 
 /**
  * This is an object containing only the {@link GraffitiObjectBase.url | `url`}
@@ -146,7 +165,13 @@ export type GraffitiPostObject<Schema extends JSONSchema> = Pick<
   GraffitiObjectBase,
   "value" | "channels" | "allowed"
 > &
-  FromSchema<Schema & typeof GraffitiPostObjectJSONSchema>;
+  FromSchema<
+    Schema & typeof GraffitiPostObjectJSONSchema,
+    {
+      references: [{ $id: typeof GraffitiBytesJSONSchema.$ref }];
+      deserialize: [{ pattern: typeof GraffitiBytesJSONSchema; output: Uint8Array }];
+    }
+  >;
 
 /**
  * A JSON Schema equivalent to the {@link GraffitiPostObject} type.

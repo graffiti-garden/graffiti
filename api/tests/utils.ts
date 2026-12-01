@@ -26,6 +26,7 @@ export function randomUrl(): string {
 export function randomValue() {
   return {
     [randomString()]: randomString(),
+    [randomString()]: crypto.getRandomValues(new Uint8Array(16)),
   };
 }
 

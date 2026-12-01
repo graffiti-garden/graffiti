@@ -5,6 +5,7 @@ import type {
   GraffitiSession,
   GraffitiReadOptions,
 } from "./2-types.js";
+import { GraffitiBytesJSONSchema } from "./2-types.js";
 import { GraffitiErrorInvalidSchema } from "./3-errors.js";
 import type { JSONSchema } from "json-schema-to-ts";
 import type Ajv from "ajv";
@@ -90,6 +91,12 @@ type SchemaCompiler = (schema: JSONSchema) => ReturnType<Ajv["compile"]>;
 let compilerInitialization: Promise<SchemaCompiler> | undefined;
 const compiledSchemas = new Map<string, ReturnType<Ajv["compile"]>>();
 
+// The typed-array brand getter also recognizes views created in other realms.
+const typedArrayName = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+)!.get!;
+
 function useSchemaCompiler(): Promise<SchemaCompiler> {
   if (!compilerInitialization) {
     compilerInitialization = import("ajv")
@@ -98,13 +105,22 @@ function useSchemaCompiler(): Promise<SchemaCompiler> {
         // schemas in it. Each cache miss gets an isolated compiler so neither
         // identifiers nor AJV's generated-code references leak across queries.
         const metaValidator = new Ajv({ strict: false });
+        const byteStringSchema = { graffitiByteString: true };
         return (schema: JSONSchema) => {
           metaValidator.validateSchema(schema, true);
           // The shared validator just checked the schema; do not repeat that
           // compilation in the short-lived query compiler.
-          return new Ajv({ strict: false, validateSchema: false }).compile(
-            schema,
-          );
+          const ajv = new Ajv({ strict: false, validateSchema: false });
+          ajv.addKeyword({
+            keyword: "graffitiByteString",
+            // Only the registered schema gives this keyword meaning.
+            compile: (_, parentSchema) =>
+              parentSchema === byteStringSchema
+                ? (data: unknown) => typedArrayName.call(data) === "Uint8Array"
+                : () => true,
+          });
+          ajv.addSchema(byteStringSchema, GraffitiBytesJSONSchema.$ref);
+          return ajv.compile(schema);
         };
       })
       .catch((error) => {
@@ -115,13 +131,21 @@ function useSchemaCompiler(): Promise<SchemaCompiler> {
   return compilerInitialization;
 }
 
-/** Compile a self-contained schema; identifiers are local to this query. */
+/**
+ * Compile a self-contained {@link GraffitiObject} JSON schema into a type guard function.
+ */
 export async function compileGraffitiObjectSchema<Schema extends JSONSchema>(
   schema: Schema,
 ) {
   const compile = await useSchemaCompiler();
   try {
-    const key = JSON.stringify(schema);
+    const key = JSON.stringify(schema, function (key, value) {
+      // A byte-string literal would otherwise become a record with numeric keys.
+      if (ArrayBuffer.isView(this[key])) {
+        throw new TypeError("A query schema must contain only JSON values");
+      }
+      return value;
+    });
     let cached = compiledSchemas.get(key);
     if (cached) {
       // Refresh insertion order for bounded least-recently-used eviction.
