@@ -56,7 +56,7 @@ export function publicationPinTests() {
       expect(remove).not.toHaveBeenCalled();
     });
 
-    test.each(["object", "media"])("settles all pins before rolling back failed %s publication", async kind => {
+    test.each(["object", "media"])("rolls back failed %s publication without waiting for other pins", async kind => {
       const { graffiti, pin, unpin, put, remove } = setup();
       const failure = new Error("Pin response lost");
       let finishShared!: () => void;
@@ -74,12 +74,11 @@ export function publicationPinTests() {
         : graffiti.postMedia({ data: new Blob(["media"]) }, { actor });
       const rejected = expect(pending).rejects.toBe(failure);
       try {
-        await vi.waitFor(() => expect(pin).toHaveBeenCalledTimes(2));
-        // A late successful pin must finish before any compensating unpin.
-        expect(unpin).not.toHaveBeenCalled();
-        expect(remove).not.toHaveBeenCalled();
+        // Cleanup must not wait for the delayed pin. If it arrives afterward,
+        // its index entry cannot make the rolled-back object valid.
+        await rejected;
+        expect(pin).toHaveBeenCalledTimes(2);
       } finally { finishShared?.(); }
-      await rejected;
       // Also unpin the failed request: its response may have been lost after
       // the server created the pin. Media has both raw bytes and a descriptor.
       expect(unpin).toHaveBeenCalledWith(shared, [shared], "token");
