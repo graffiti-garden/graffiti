@@ -210,6 +210,25 @@ export function deletionHintTests() {
         .toEqual([{ object: original.message.m.o }]);
     });
 
+    test.each([false, true])("refresh keeps a live rotated key when the old key is gone (reverse order: %s)", async (reverse) => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      const rotated = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
+      serveMessages(graffiti, reverse ? [rotated, original.message] : [original.message, rotated]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
+      await graffiti.get<{}>(original.message.m.o.url, {});
+
+      // Both announcements were verified. Only the old key disappears, with
+      // no deletion hint. Its 404 must not hide the still-available copy.
+      read.mockImplementation(async (_endpoint, key) => {
+        if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
+        return original.bytes;
+      });
+      expect(await graffiti.get<{}>(original.message.m.o.url, {}, { refresh: true }))
+        .toEqual(original.message.m.o);
+      expect(await graffiti.get<{}>(original.message.m.o.url, {})).toEqual(original.message.m.o);
+    });
+
     test("an unverified 404 is final without manufacturing a tombstone", async () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
       const graffiti = new ValidationGraffiti();

@@ -634,7 +634,7 @@ export class GraffitiDecentralized implements Graffiti {
         },
         service.token,
         session?.actor,
-        { refresh: true, pin: service.serviceEndpoint === personalInbox, session },
+        { refresh: true, refreshObjects: refresh, pin: service.serviceEndpoint === personalInbox, session },
       );
 
       for await (const result of iterator) {
@@ -1254,9 +1254,9 @@ export class GraffitiDecentralized implements Graffiti {
         },
     inboxToken?: string | null,
     recipient?: string | null,
-    options?: InboxReadOptions & { pin?: boolean; scan?: DiscoveryScan; session?: GraffitiSession | null },
+    options?: InboxReadOptions & { refreshObjects?: boolean; pin?: boolean; scan?: DiscoveryScan; session?: GraffitiSession | null },
   ): SingleEndpointQueryIterator<Schema> {
-    const { pin, session, scan = newScan(recipient), ...readOptions } = options ?? {};
+    const { refreshObjects, pin, session, scan = newScan(recipient), ...readOptions } = options ?? {};
     if (session) scan.session = session;
     // The caller identifies its personal inbox from the session. A token alone
     // is insufficient: shared inboxes can use the same credentials.
@@ -1401,6 +1401,7 @@ export class GraffitiDecentralized implements Graffiti {
             recipient,
             scan,
             pinnedByMe ? inboxToken : undefined,
+            refreshObjects,
           ).then(
             (result) => ({
               id: itResult.value.id, url: itResult.value.m.o.url,
@@ -1495,6 +1496,7 @@ export class GraffitiDecentralized implements Graffiti {
     recipient?: string | null,
     scan: DiscoveryScan = newScan(recipient),
     unpinToken?: string | null,
+    refresh = false,
   ): Promise<SingleEndpointQueryItem<Schema> | void> {
     const messageId = message.id;
     const { o: object, m: metadataBytes, t: receivedTags } = message.m;
@@ -1541,7 +1543,9 @@ export class GraffitiDecentralized implements Graffiti {
         if (cached.verified) addHint(scan, object.url, inboxEndpoint);
         return;
       }
-      if (cached.status === "verified") return resultBase;
+      // Discovery refreshes the index, reusing immutable verification. An
+      // explicit get/getMedia refresh must also check that storage still exists.
+      if (cached.status === "verified" && !refresh) return resultBase;
     }
     const remember = (status: MessageState["status"]) => this.verification.remember(object.url, {
       scope, inbox: inboxEndpoint, id: messageId, digest, storageKey: storageBucketKey, status,
@@ -1550,7 +1554,7 @@ export class GraffitiDecentralized implements Graffiti {
       // InboxHistory has persisted the payload. Save this reader's state
       // before advancing; each consumer still owns its pending deliveries.
       const status = await remember("pending");
-      if (status === "verified") return resultBase;
+      if (status === "verified" && !refresh) return resultBase;
       if (status === "deleted") { addHint(scan, object.url, inboxEndpoint); return; }
       if (status === "invalid") return;
       return { error, retryable: true };
@@ -1571,10 +1575,11 @@ export class GraffitiDecentralized implements Graffiti {
       if (!(error instanceof GraffitiErrorNotFound)) {
         return retry(new Error("Could not read object from storage bucket", { cause: error }));
       }
-      // A 404 retires this unverified announcement without deleting other
-      // announcements of the URL. Release our pin if the response identified it.
-      await remember("invalid");
-      if (unpinToken) await this.unpinBestEffort(inboxEndpoint, [messageId], unpinToken);
+      // Only a previously verified announcement can establish deletion of its
+      // storage key. An unverified 404 retires just that announcement.
+      await remember(cached?.verified ? "deleted" : "invalid");
+      if (cached?.verified) addHint(scan, object.url, inboxEndpoint);
+      if (unpinToken && !cached?.verified) await this.unpinBestEffort(inboxEndpoint, [messageId], unpinToken);
       return;
     }
 
