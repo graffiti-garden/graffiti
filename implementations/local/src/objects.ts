@@ -20,12 +20,27 @@ import {
   cloneGraffitiData,
   GraffitiErrorCursorExpired,
 } from "@graffiti-garden/api";
+import { valueWithBlobs, valueWithByteArrays } from "@graffiti-garden/byte-strings";
 import {
   randomBase64,
   decodeObjectUrl,
   encodeObjectUrl,
   stripGraffitiUrlAddendums,
 } from "./utilities.js";
+import { base64 } from "multiformats/bases/base64";
+
+const DATABASE_VERSION = 2;
+const DISCOVER_CURSOR_PREFIX = `discover:v${DATABASE_VERSION}:`;
+
+function versionedDatabaseName(name: string) {
+  const versionedPath = (path: string) => `${path.replace(/\/+$/, "")}-v${DATABASE_VERSION}`;
+  if (/^https?:\/\//i.test(name)) {
+    const url = new URL(name);
+    url.pathname = versionedPath(url.pathname);
+    return url.href;
+  }
+  return versionedPath(name);
+}
 
 /**
  * Constructor options for the GraffitiPoubchDB class.
@@ -33,7 +48,8 @@ import {
 export interface GraffitiLocalOptions {
   /**
    * Options to pass to the PouchDB constructor.
-   * Defaults to `{ name: "graffitiDb" }`.
+   * The base name defaults to `graffitiDb`. The storage version is appended
+   * to the database name (for example, `graffitiDb-v2`).
    *
    * See the [PouchDB documentation](https://pouchdb.com/api.html#create_database)
    * for available options.
@@ -50,7 +66,8 @@ type GraffitiObjectData = {
   // Internal storage metadata, never taken from the caller's object value.
   kind: "object" | "media";
   tombstone: boolean;
-  value: {};
+  // Base64-encoded DAG-CBOR.
+  value: string;
   channels: string[];
   allowed?: string[] | null;
   lastModified: number;
@@ -60,6 +77,21 @@ type ContinueDiscoverParams = {
   lastDiscovered: number;
   ifModifiedSince: number;
 };
+
+async function encodeValue(value: GraffitiObjectBase["value"]) {
+  const { encode } = await import("@ipld/dag-cbor");
+  return base64.baseEncode(encode(await valueWithByteArrays(value)));
+}
+
+async function readObject(
+  doc: GraffitiObjectData & PouchDB.Core.IdMeta,
+): Promise<GraffitiObjectBase> {
+  const { _id: url, channels, allowed } = doc;
+  const { actor } = decodeObjectUrl(url);
+  const { decode } = await import("@ipld/dag-cbor");
+  const value = valueWithBlobs(decode(base64.baseDecode(doc.value)));
+  return { url, actor, channels, allowed, value };
+}
 
 /**
  * An implementation of only the database operations of the
@@ -73,12 +105,9 @@ export class GraffitiLocalObjects {
     if (!this.db_) {
       this.db_ = (async () => {
         const { default: PouchDB } = await import("pouchdb");
-        const pouchDbOptions = {
-          name: "graffitiDb",
-          ...this.options.pouchDBOptions,
-        };
+        const { name = "graffitiDb", ...pouchDbOptions } = this.options.pouchDBOptions ?? {};
         const db = new PouchDB<GraffitiObjectData>(
-          pouchDbOptions.name,
+          versionedDatabaseName(name),
           pouchDbOptions,
         );
         await db
@@ -222,10 +251,10 @@ export class GraffitiLocalObjects {
     const id = randomBase64();
     const url = encodeObjectUrl(actor, id);
 
-    const { value, channels, allowed } = objectPartial;
+    const { value, channels, allowed } = cloneGraffitiData(objectPartial);
     const object: GraffitiObjectData = {
       kind,
-      value,
+      value: await encodeValue(value),
       channels,
       allowed,
       lastModified: await this.getOperationClock(),
@@ -240,13 +269,9 @@ export class GraffitiLocalObjects {
     });
 
     return {
-      channels: objectPartial.channels,
-      value: objectPartial.value,
-      ...(objectPartial.allowed
-        ? {
-            allowed: objectPartial.allowed,
-          }
-        : {}),
+      channels,
+      value,
+      ...(allowed ? { allowed } : {}),
       actor,
       url,
     } as GraffitiObject<Schema>;

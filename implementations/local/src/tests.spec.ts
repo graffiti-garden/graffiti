@@ -4,8 +4,10 @@ import {
   graffitiMediaTests,
 } from "@graffiti-garden/api/tests";
 import { expect, test } from "vitest";
+import { encode } from "@ipld/dag-cbor";
+import { base64 } from "multiformats/bases/base64";
 import { GraffitiLocal } from "./index";
-import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";
+import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";
 import { GraffitiLocalObjects } from "./objects";
 import { stripGraffitiUrlAddendums } from "./utilities";
 
@@ -86,19 +88,27 @@ test("keeps new media records separate from ordinary objects", async () => {
   await graffiti.deleteMedia(url, session);
 });
 
-test("reads and deletes legacy objects and media without a stored kind", async () => {
-  const graffiti = useGraffiti();
-  const session = useSession1();
-  const object = await graffiti.post({ value: { text: "old note" }, channels: [] }, session);
-  const url = await graffiti.postMedia({ data: new Blob(["old image"]), allowed: [] }, session);
-  const db = await new GraffitiLocalObjects().db;
-  for (const id of [object.url, url]) {
-    const record = await db.get(id);
-    delete record.kind;
-    await db.put(record);
+test("stores values with and without byte strings as base64-encoded CBOR", async () => {
+  const objects = new GraffitiLocalObjects();
+  const db = await objects.db;
+  for (const data of [[0, 255], Uint8Array.of(0, 255)]) {
+    const value = { data: Array.isArray(data) ? data : new Blob([data]) };
+    const { url } = await objects.post({ value, channels: [] }, useSession1());
+    expect((await db.get(url)).value).toBe(base64.baseEncode(encode({ data })));
   }
-  expect(await graffiti.get(object.url, {}, { session })).toEqual(object);
-  expect(await (await graffiti.getMedia(url, {}, { session })).data.text()).toBe("old image");
-  await graffiti.delete(object.url, session);
-  await graffiti.deleteMedia(url, session);
+});
+
+test("opens a versioned database for custom names and expires old cursors", async () => {
+  const name = `graffitiDb-${crypto.randomUUID()}`;
+  const objects = new GraffitiLocalObjects({ pouchDBOptions: { name } });
+  const db = await objects.db;
+  try {
+    expect(db.name).toBe(`${name}-v2`);
+    const oldCursor = "discover:" + JSON.stringify({
+      channels: [], schema: {}, continueParams: { lastDiscovered: 0, ifModifiedSince: 0 },
+    });
+    await expect(objects.continueDiscover(oldCursor).next()).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+  } finally {
+    await db.destroy();
+  }
 });
