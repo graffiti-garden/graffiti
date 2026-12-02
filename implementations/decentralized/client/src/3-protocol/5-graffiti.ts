@@ -74,6 +74,7 @@ import {
   RECORD_KIND_OBJECT,
   RECORD_KIND_MEDIA,
   RecordKindSchema,
+  type EncodedObject,
   type RecordKind,
 } from "./3-object-encoding";
 
@@ -121,6 +122,10 @@ const MessageMetadataSchema = union([
 ]);
 type MessageMetadataBase = infer_<typeof MessageMetadataBaseSchema>;
 type MessageMetadata = infer_<typeof MessageMetadataSchema>;
+
+/** The serializable encoding result, without publication or storage state. */
+export type GraffitiDecentralizedPreparedPost<Schema extends JSONSchema = {}> =
+  EncodedObject<Schema>;
 
 export interface GraffitiDecentralizedOptions {
   identityCreatorEndpoint?: string;
@@ -231,6 +236,8 @@ export class GraffitiDecentralized implements Graffiti {
     // log out the used session
     for (const method of [
       "post",
+      "preparePost",
+      "postPrepared",
       "get",
       "delete",
       "postMedia",
@@ -521,16 +528,47 @@ export class GraffitiDecentralized implements Graffiti {
   post = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
     this.postRecord<Schema>(RECORD_KIND_OBJECT, ...args);
 
+  /** Encode the object and compute its final URL without publishing. */
+  preparePost = async <Schema extends JSONSchema>(
+    ...[object, session]: Parameters<typeof Graffiti.prototype.post<Schema>>
+  ) => {
+    this.sessions.resolveSession(session);
+    return this.objectEncoding.encode<Schema>(object, session.actor, RECORD_KIND_OBJECT);
+  };
+
+  /** Publish the encoded object, cleaning up failed attempts before retrying. */
+  postPrepared = async (
+    prepared: GraffitiDecentralizedPreparedPost,
+    session: GraffitiSession,
+  ) => {
+    this.sessions.resolveSession(session);
+    if (
+      prepared.object.actor !== session.actor ||
+      decodeObjectUrl(prepared.object.url).actor !== session.actor
+    ) {
+      throw new GraffitiErrorForbidden("Cannot publish another actor's object");
+    }
+    await this.publishPrepared(prepared, session, RECORD_KIND_OBJECT);
+  };
+
   protected async postRecord<Schema extends JSONSchema>(
     kind: RecordKind | undefined,
     ...args: Parameters<typeof Graffiti.prototype.post<Schema>>
   ) {
-    const [partialObject, session] = args;
-    const resolvedSession = this.sessions.resolveSession(session);
+    const [object, session] = args;
+    this.sessions.resolveSession(session);
+    const prepared = await this.objectEncoding.encode<Schema>(object, session.actor, kind);
+    await this.publishPrepared(prepared, session, kind);
+    return prepared.object;
+  }
 
-    // Encode the object
-    const { object, tags, objectBytes, allowedTickets } =
-      await this.objectEncoding.encode<Schema>(partialObject, session.actor, kind);
+  private async publishPrepared(
+    prepared: GraffitiDecentralizedPreparedPost,
+    session: GraffitiSession,
+    kind: RecordKind | undefined,
+  ) {
+    const resolvedSession = this.sessions.resolveSession(session);
+    const { object, tags, objectBytes, allowedTickets } = prepared;
 
     // Generate a random key under which to store the object
     // If the object is private, this means no one will be able to
@@ -538,23 +576,20 @@ export class GraffitiDecentralized implements Graffiti {
     // If the object is public but in some secret channel, the storage
     // location means the object can be moved around or "rotated"
     // without changing its URL.
-    const storageBucketKeyBytes = randomBytes();
     const storageBucketKey = await this.stringEncoder.encode(
       STRING_ENCODER_METHOD_BASE64URL,
-      storageBucketKeyBytes,
+      randomBytes(),
     );
 
-    // Store the object at the random key
-    await this.storageBuckets.put(
-      resolvedSession.storageBucket.serviceEndpoint,
-      storageBucketKey,
-      objectBytes,
-      resolvedSession.storageBucket.token,
-    );
-
-    // Announce the object, its key,
-    // and other metadata to appropriate inboxes
     try {
+      // Include upload failures in cleanup: a lost response may have followed
+      // a successful PUT.
+      await this.storageBuckets.put(
+        resolvedSession.storageBucket.serviceEndpoint,
+        storageBucketKey,
+        objectBytes,
+        resolvedSession.storageBucket.token,
+      );
       await this.announceObject(
         object,
         tags,
@@ -564,14 +599,18 @@ export class GraffitiDecentralized implements Graffiti {
         kind,
       );
     } catch (error) {
-      await this.storageBuckets.delete(
-        resolvedSession.storageBucket.serviceEndpoint,
-        storageBucketKey,
-        resolvedSession.storageBucket.token,
-      ).catch((rollbackError) => console.error("Could not roll back stored object:", rollbackError));
+      try {
+        await this.storageBuckets.delete(
+          resolvedSession.storageBucket.serviceEndpoint,
+          storageBucketKey,
+          resolvedSession.storageBucket.token,
+        );
+        await this.verification.deleted(object.url, storageBucketKey);
+      } catch (rollbackError) {
+        console.error("Could not roll back stored object:", rollbackError);
+      }
       throw error;
     }
-    return object;
   }
 
   get = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) =>
