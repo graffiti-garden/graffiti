@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, useTemplateRef } from "vue";
+import { isGraffitiByteString } from "@graffiti-garden/api";
 import StructuredValue from "../values/StructuredValue.vue";
 
 const props = withDefaults(
@@ -20,7 +21,7 @@ function entries(value: any) {
 }
 
 function container(value: any) {
-  return value !== null && typeof value === "object";
+  return value !== null && typeof value === "object" && !isGraffitiByteString(value);
 }
 
 function hasChildren(value: any) {

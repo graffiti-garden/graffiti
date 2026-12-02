@@ -17,6 +17,7 @@ import {
   maskGraffitiObject,
   isActorAllowedGraffitiObject,
   compileGraffitiObjectSchema,
+  cloneGraffitiData,
   GraffitiErrorCursorExpired,
 } from "@graffiti-garden/api";
 import {
@@ -47,8 +48,7 @@ export interface GraffitiLocalOptions {
 
 type GraffitiObjectData = {
   // Internal storage metadata, never taken from the caller's object value.
-  // Unmarked records retain the legacy behavior for both APIs.
-  kind?: "object" | "media";
+  kind: "object" | "media";
   tombstone: boolean;
   value: {};
   channels: string[];
@@ -140,7 +140,7 @@ export class GraffitiLocalObjects {
     const { session } = normalizeGraffitiReadOptions(options);
     const url = stripGraffitiUrlAddendums(unpackObjectUrl(urlObject));
 
-    let doc: GraffitiObjectData;
+    let doc: GraffitiObjectData & PouchDB.Core.IdMeta;
     try {
       doc = await (await this.db).get(url);
     } catch (error) {
@@ -149,22 +149,13 @@ export class GraffitiLocalObjects {
       );
     }
 
-    if (doc.tombstone || (doc.kind !== undefined && doc.kind !== kind)) {
+    if (doc.tombstone || doc.kind !== kind) {
       throw new GraffitiErrorNotFound(
         "The object you are trying to get either does not exist or you are not allowed to see it",
       );
     }
 
-    const { actor } = decodeObjectUrl(url);
-    const { value, channels, allowed } = doc;
-    const object: GraffitiObjectBase = {
-      value,
-      channels,
-      allowed,
-      url,
-      actor,
-    };
-
+    const object = await readObject(doc);
     if (!isActorAllowedGraffitiObject(object, session)) {
       throw new GraffitiErrorNotFound(
         "The object you are trying to get either does not exist or you are not allowed to see it",
@@ -202,7 +193,7 @@ export class GraffitiLocalObjects {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
-    if (doc.tombstone || (doc.kind !== undefined && doc.kind !== kind)) {
+    if (doc.tombstone || doc.kind !== kind) {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
@@ -215,16 +206,7 @@ export class GraffitiLocalObjects {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
-    // Return the output
-    const { value, channels, allowed } = doc;
-    const object: GraffitiObjectBase = {
-      value,
-      channels,
-      allowed,
-      url,
-      actor,
-    };
-    return object;
+    return readObject(doc);
   }
 
   post = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
@@ -322,7 +304,7 @@ export class GraffitiLocalObjects {
 
       for (const row of result.rows) {
         const doc = row.doc;
-        if (!doc || (doc.kind !== undefined && doc.kind !== "object")) continue;
+        if (!doc || doc.kind !== "object") continue;
 
         const url = doc._id;
 
@@ -332,17 +314,7 @@ export class GraffitiLocalObjects {
         // If this is not a continuation, skip tombstones
         if (!continueParams && doc.tombstone) continue;
 
-        const { tombstone, value, channels, allowed } = doc;
-        const { actor } = decodeObjectUrl(url);
-
-        const object: GraffitiObjectBase = {
-          url,
-          value,
-          allowed,
-          channels,
-          actor,
-        };
-
+        const object = await readObject(doc);
         if (!isActorAllowedGraffitiObject(object, session)) continue;
 
         const masked = maskGraffitiObject(
@@ -353,7 +325,7 @@ export class GraffitiLocalObjects {
 
         if (!validate(masked)) continue;
 
-        yield tombstone
+        yield doc.tombstone
           ? {
               tombstone: true,
               object: masked,
@@ -378,7 +350,7 @@ export class GraffitiLocalObjects {
     const [channels, schema, options] = args;
     const { session } = normalizeGraffitiReadOptions(options);
     return (
-      "discover:" +
+      DISCOVER_CURSOR_PREFIX +
       JSON.stringify({
         channels,
         schema,
@@ -443,10 +415,10 @@ export class GraffitiLocalObjects {
   continueDiscover: Graffiti["continueDiscover"] = (...args) => {
     const [cursor, options] = args;
     const { session } = normalizeGraffitiReadOptions(options);
-    if (cursor.startsWith("discover:")) {
+    if (cursor.startsWith(DISCOVER_CURSOR_PREFIX)) {
       // TODO: use AJV here
       const { channels, schema, actor, continueParams } = JSON.parse(
-        cursor.slice("discover:".length),
+        cursor.slice(DISCOVER_CURSOR_PREFIX.length),
       );
       if (actor && actor !== session?.actor) {
         return (async function* () {

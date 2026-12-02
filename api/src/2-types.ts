@@ -21,8 +21,12 @@ import type { JSONSchema, FromSchema } from "json-schema-to-ts";
  */
 export interface GraffitiObjectBase {
   /**
-   * A record of arbitrary properties and values. Values may be JSON values
-   * or `Uint8Array` byte strings. We recommend using properties from the
+   * A record of arbitrary properties and values. The values may include
+   * typical JSON values (strings, numbers, booleans, arrays, objects, null)
+   * or immutable `Blob` byte strings. A byte string stores only its bytes.
+   * Store a media type or filename in a separate field if needed.
+   *
+   * We recommend using properties from the
    * [Activity Vocabulary](https://www.w3.org/TR/activitystreams-vocabulary/)
    * or properties that emerge in the Graffiti [folksonomy](https://en.wikipedia.org/wiki/Folksonomy)
    * to promote interoperability.
@@ -127,7 +131,9 @@ export const GraffitiObjectJSONSchema = {
 /**
  * A JSON Schema for a byte string within a Graffiti object's
  * {@link GraffitiObjectBase.value | `value`} property.
- * Matching fields are inferred as `Uint8Array`.
+ * Matching fields are inferred as `Blob`.
+ *
+ * Byte string contents are opaque to `const`, `enum`, and `uniqueItems`.
  *
  * @example
  * ```ts
@@ -139,6 +145,7 @@ export const GraffitiObjectJSONSchema = {
  *   },
  *   required: ["alt", "image"]
  * } } } as const satisfies JSONSchema;
+ * ```
  */
 export const GraffitiBytesJSONSchema = { $ref: "graffiti:bytes" } as const;
 
@@ -169,7 +176,7 @@ export type GraffitiPostObject<Schema extends JSONSchema> = Pick<
     Schema & typeof GraffitiPostObjectJSONSchema,
     {
       references: [{ $id: typeof GraffitiBytesJSONSchema.$ref }];
-      deserialize: [{ pattern: typeof GraffitiBytesJSONSchema; output: Uint8Array }];
+      deserialize: [{ pattern: typeof GraffitiBytesJSONSchema; output: Blob }];
     }
   >;
 
@@ -191,12 +198,8 @@ export const GraffitiPostObjectJSONSchema = {
  *
  * At a minimum the `session` object must contain the
  * {@link GraffitiSession.actor | `actor`} URI to authenticate with.
- * However it is likely that the `session` object must contain other
- * implementation-specific properties.
- * For example, a Solid implementation might include a
- * [`fetch`](https://docs.inrupt.com/developer-tools/api/javascript/solid-client-authn-browser/functions.html#fetch)
- * function. A distributed implementation may include
- * a cryptographic signature.
+ * Sessions must be serializable. They may include implementation-specific
+ * data, such as internal account identifiers and tokens.
  *
  * As to why the `session` object is passed as an argument to every method
  * rather than being an internal property of the {@link Graffiti} instance,

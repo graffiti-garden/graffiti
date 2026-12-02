@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { isGraffitiByteString } from "@graffiti-garden/api";
+import { formatBytes } from "../media.js";
 import BooleanValue from "./BooleanValue.vue";
 import GraffitiLinkValue from "./GraffitiLinkValue.vue";
 import IdentityValue from "./IdentityValue.vue";
@@ -15,7 +17,8 @@ const display = computed(() => String(props.value));
 </script>
 
 <template>
-  <TimestampValue v-if="time" :value="time" />
+  <span v-if="isGraffitiByteString(value)">{{ formatBytes(value.size) }}</span>
+  <TimestampValue v-else-if="time" :value="time" />
   <IdentityValue v-else-if="did(value)" :actor="value" />
   <UuidValue v-else-if="uuid(value)" :value="value" />
   <GraffitiLinkValue v-else-if="graffitiUrl(value)" :url="value" />

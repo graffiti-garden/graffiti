@@ -1,10 +1,10 @@
-import { GraffitiErrorForbidden } from "@graffiti-garden/api";
+import { cloneGraffitiData, GraffitiErrorForbidden, isGraffitiByteString } from "@graffiti-garden/api";
 import type { Source } from "./source.js";
 
 type RecordValue = Record<string, unknown>;
 
 function isRecord(value: unknown): value is RecordValue {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !ArrayBuffer.isView(value) && !isGraffitiByteString(value);
 }
 
 /** Browser-verified origin followed by the IDs assigned by each parent to its child. */
@@ -70,9 +70,8 @@ export function preparePost(object: unknown, source: Source) {
   if (!isRecord(object) || !isRecord(object.value)) {
     throw new TypeError("A Graffiti post needs an object value.");
   }
-  // Graffiti values are JSON. Snapshot the exact payload so the app cannot
-  // change it while the person is reviewing a permission dialog.
-  const snapshot = JSON.parse(JSON.stringify(object)) as RecordValue;
+  // Snapshot the payload before the person reviews it.
+  const snapshot = cloneGraffitiData(object);
   if (!isRecord(snapshot.value)) {
     throw new TypeError("A Graffiti post needs an object value.");
   }

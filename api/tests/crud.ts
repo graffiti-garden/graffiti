@@ -146,17 +146,11 @@ export const graffitiCRUDTests = (
         expect(gotten.value.deeper.deepProp).toEqual(goodValue.deeper.deepProp);
       });
 
-      it("post, get, and delete byte strings, including empty and sliced views", async () => {
-        // Create a value with various byte arrays
-        const value = {
-          parts: [
-            new Uint8Array([4, 5, 6]),
-            new Uint8Array(),
-            new Uint8Array([1, 0, 255, 2]).subarray(1, 3)
-          ],
-        };
-
-        // Post and expect bytes and types to be preserved
+      it("posts, gets, and deletes nested byte strings", async () => {
+        const parts = [
+          new Blob(),
+          new Blob([Uint8Array.of(1, 0, 255, 2)]).slice(1, 3, "application/octet-stream"),
+        ];
         const schema = {
           properties: {
             value: {
@@ -165,31 +159,17 @@ export const graffitiCRUDTests = (
             },
           },
         } as const satisfies JSONSchema;
-        const posted = await graffiti.post<typeof schema>(
-          { value, channels: [] },
-          session,
-        );
-        expect(posted.value.parts).toStrictEqual(value.parts);
-        expectTypeOf(posted.value.parts[0]).toEqualTypeOf<Uint8Array>();
-
-        // Get the arrays back and make sure they are sliced correctly
+        const posted = await graffiti.post<typeof schema>({ value: { parts }, channels: [] }, session);
         const gotten = await graffiti.get(posted, schema);
-        expectTypeOf(gotten.value.parts[0]).toEqualTypeOf<Uint8Array>();
-        expect(gotten.value.parts).toStrictEqual([
-          new Uint8Array([4, 5, 6]),
-          new Uint8Array(),
-          // Make sure the resulting subarray is sliced correctly
-          new Uint8Array([0, 255]),
-        ]);
-
-        // Delete it
+        expectTypeOf(posted.value.parts[0]).toEqualTypeOf<Blob>();
+        expectTypeOf(gotten.value.parts[0]).toEqualTypeOf<Blob>();
         const deleted = await graffiti.delete(gotten, session);
-        expect(deleted.value).toStrictEqual(value);
-
-        // Get is not found
-        await expect(graffiti.get(gotten, {})).rejects.toBeInstanceOf(
-          GraffitiErrorNotFound,
-        );
+        for (const value of [posted.value, gotten.value, deleted.value as typeof gotten.value]) {
+          expect(value.parts.map(part => part.type)).toEqual(["", ""]);
+          const bytes = await Promise.all(value.parts.map(part => part.arrayBuffer()));
+          expect(bytes.map(buffer => new Uint8Array(buffer))).toEqual([new Uint8Array(), Uint8Array.of(0, 255)]);
+        }
+        await expect(graffiti.get(gotten, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
       });
 
       it("post and get with invalid schema", async () => {

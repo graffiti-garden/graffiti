@@ -86,17 +86,46 @@ export function isMediaAcceptable(
   });
 }
 
+/**
+ * Recognize byte strings within Graffiti objects
+ */
+export function isGraffitiByteString(value: unknown): value is Blob {
+  if (!value || typeof value !== "object" || !("arrayBuffer" in value)) return false;
+  try {
+    // The native getter checks the Blob's internal state across realms.
+    Object.getOwnPropertyDescriptor(Blob.prototype, "size")!.get!.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Snapshot Graffiti data.
+ *
+ * Non-serialable data is dropped:
+ * - Undefined, function, and symbol values are omitted from records and become null in arrays.
+ * - Blob MIME types, file metadata, and caller-defined properties are dropped.
+ */
+export function cloneGraffitiData<T>(data: T): T;
+export function cloneGraffitiData(data: unknown): unknown {
+  if (typeof data === "function" || typeof data === "symbol") return undefined;
+  if (data === null || typeof data !== "object") return data;
+  if (isGraffitiByteString(data)) return new Blob([data]);
+  if (Array.isArray(data)) {
+    return Array.from(data, (item) => cloneGraffitiData(item) ?? null);
+  }
+  return Object.fromEntries(
+    Object.entries(data)
+      .map(([key, value]) => [key, cloneGraffitiData(value)])
+      .filter(([, value]) => value !== undefined),
+  );
+}
+
 const COMPILED_SCHEMA_CACHE_LIMIT = 128;
 type SchemaCompiler = (schema: JSONSchema) => ReturnType<Ajv["compile"]>;
 let compilerInitialization: Promise<SchemaCompiler> | undefined;
 const compiledSchemas = new Map<string, ReturnType<Ajv["compile"]>>();
-
-// The typed-array brand getter also recognizes views created in other realms.
-const typedArrayName = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  Symbol.toStringTag,
-)!.get!;
-
 function useSchemaCompiler(): Promise<SchemaCompiler> {
   if (!compilerInitialization) {
     compilerInitialization = import("ajv")
@@ -116,7 +145,7 @@ function useSchemaCompiler(): Promise<SchemaCompiler> {
             // Only the registered schema gives this keyword meaning.
             compile: (_, parentSchema) =>
               parentSchema === byteStringSchema
-                ? (data: unknown) => typedArrayName.call(data) === "Uint8Array"
+                ? isGraffitiByteString
                 : () => true,
           });
           ajv.addSchema(byteStringSchema, GraffitiBytesJSONSchema.$ref);
@@ -139,13 +168,7 @@ export async function compileGraffitiObjectSchema<Schema extends JSONSchema>(
 ) {
   const compile = await useSchemaCompiler();
   try {
-    const key = JSON.stringify(schema, function (key, value) {
-      // A byte-string literal would otherwise become a record with numeric keys.
-      if (ArrayBuffer.isView(this[key])) {
-        throw new TypeError("A query schema must contain only JSON values");
-      }
-      return value;
-    });
+    const key = JSON.stringify(schema);
     let cached = compiledSchemas.get(key);
     if (cached) {
       // Refresh insertion order for bounded least-recently-used eviction.

@@ -236,7 +236,7 @@ describe("GraffitiRealtime", () => {
     const remote = raw.connect();
     await prove(remote);
     const stream = { id: "camera" } as MediaStream;
-    for (const invalid of [null, "text", 1, [], new Uint8Array(2)]) {
+    for (const invalid of [null, "text", 1, [], new Blob()]) {
       await expect(
         room.send(invalid as unknown as RealtimeValue),
       ).rejects.toBeInstanceOf(TypeError);
@@ -475,10 +475,9 @@ describe("GraffitiRealtime", () => {
     databases.push(database);
     const { graffiti } = database;
     const pending = Promise.withResolvers<GraffitiObjectBase>();
-    const post = graffiti.post.bind(graffiti);
-    const delayed = vi
-      .spyOn(graffiti, "post")
-      .mockImplementation(() => pending.promise);
+    const post = (graffiti.post<{}>).bind(graffiti);
+    const delayed = vi.fn(post).mockReturnValue(pending.promise);
+    Object.assign(graffiti, { post: delayed });
     const session = { actor: "did:example:alice" };
     const room = new GraffitiRealtime(graffiti, "channel", session);
     rooms.push(room);

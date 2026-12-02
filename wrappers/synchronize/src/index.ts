@@ -12,6 +12,7 @@ import type {
 import {
   normalizeGraffitiReadOptions,
   compileGraffitiObjectSchema,
+  cloneGraffitiData,
   isActorAllowedGraffitiObject,
   maskGraffitiObject,
   unpackObjectUrl,
@@ -143,18 +144,10 @@ export class GraffitiSynchronize implements Graffiti {
   ): AsyncGenerator<GraffitiObjectStreamSuccess<Schema>> {
     const repeater = new Repeater<GraffitiObjectStreamSuccess<Schema>>(
       async (push, stop) => {
-        let validate: Awaited<ReturnType<typeof compileGraffitiObjectSchema<Schema>>> | undefined;
-        const pending: GraffitiObjectStreamSuccess<{}>[] = [];
-        const emit = (update: GraffitiObjectStreamSuccess<{}>) => {
-          if (!validate) {
-            pending.push(update);
-            return;
-          }
-          if (!validate(update.object)) return;
-          push(update.tombstone
-            ? { tombstone: true, object: update.object }
-            : { object: update.object });
-        };
+        type Update = GraffitiObjectStreamSuccess<{}>;
+        type Match = GraffitiObjectStreamSuccess<Schema>;
+        const pending: Update[] = [];
+        let matches: ((update: Update) => update is Match) | undefined;
         const callback: GraffitiSynchronizeCallback = (objectUpdate) => {
           if (
             !matchObject(objectUpdate.object) ||
@@ -163,30 +156,29 @@ export class GraffitiSynchronize implements Graffiti {
           )
             return;
 
-          // Deep clone the object to prevent mutation by a listener.
-          let object = JSON.parse(
-            JSON.stringify(objectUpdate.object),
-          ) as GraffitiObjectBase;
-          if (!this.options.omniscient) {
-            object = maskGraffitiObject(object, channels, session?.actor);
-          }
-          emit(
-            objectUpdate.tombstone
-              ? { tombstone: true, object }
-              : { object },
-          );
+          const object = this.options.omniscient
+            ? objectUpdate.object
+            : maskGraffitiObject(objectUpdate.object, channels, session?.actor);
+          const update: Update = objectUpdate.tombstone
+            ? { tombstone: true, object }
+            : { object };
+          if (!matches) pending.push(cloneGraffitiData(update));
+          else if (matches(update)) push(cloneGraffitiData(update));
         };
 
         // Subscribe before awaiting compilation (which can load AJV). Fast
         // getters/discovery must not lose updates during that startup window.
         this.callbacks.add(callback);
         try {
-          validate = await Promise.race([
+          const validate = await Promise.race([
             compileGraffitiObjectSchema(schema),
             stop.then(() => undefined),
           ]);
           if (!validate) return;
-          for (const update of pending) emit(update);
+          matches = (update): update is Match => validate(update.object);
+          for (const update of pending) {
+            if (matches(update)) push(update);
+          }
           pending.length = 0;
           await stop;
         } finally {
