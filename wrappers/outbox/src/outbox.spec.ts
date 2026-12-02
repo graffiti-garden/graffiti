@@ -155,7 +155,7 @@ describe("Outbox", () => {
     expect(warns()).toBe(false);
   });
 
-  test("warns while deleting an already published object", async () => {
+  test("a queued deletion warns after grace and during an explicit flush", async () => {
     const { graffiti, local } = setup();
     const warns = await observeUnload(local);
     const object = await local.post({ value: {}, channels: [] }, session);
@@ -167,11 +167,16 @@ describe("Outbox", () => {
         await deletion.promise;
         return deleteObject(...args);
       });
-    const deleting = graffiti.delete(object, session);
+    await graffiti.delete(object, session);
+    expect(remove).not.toHaveBeenCalled();
+    expect(warns()).toBe(false);
+    vi.setSystemTime(Date.now() + 1000);
+    expect(warns()).toBe(true);
+    const flushing = graffiti.flush(object.url, session);
     await vi.waitFor(() => expect(remove).toHaveBeenCalled());
     expect(warns()).toBe(true);
     deletion.resolve();
-    await deleting;
+    await flushing;
     expect(warns()).toBe(false);
   });
 
@@ -243,6 +248,131 @@ describe("Outbox", () => {
       GraffitiErrorNotFound,
     );
   });
+
+  test.each([false, true])(
+    "queued deletions hide objects locally and flush once across instances (private: %s)",
+    async (privateObject) => {
+      const { graffiti, local, create, cacheName } = setup();
+      const other = { actor: "did:local:reader" };
+      const object = await local.post({
+        value: { text: "delete me" },
+        channels: ["notes"],
+        ...(privateObject ? { allowed: [other.actor] } : {}),
+      }, session);
+      const initial = await page(graffiti.discover(["notes"], {}, session));
+      expect(initial.entries).toEqual([{ object }]);
+      const remove = vi.spyOn(local, "delete");
+      await expect(graffiti.delete(object, other)).rejects.toBeInstanceOf(GraffitiErrorForbidden);
+      expect(await graffiti.delete(object.url, session)).toEqual(object);
+      expect(remove).not.toHaveBeenCalled();
+      expect(await local.get(object, {}, session)).toEqual(object);
+      await expect(graffiti.get(object, {}, other)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      await expect(graffiti.delete(object, session)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+
+      const updates = await page(graffiti.continueDiscover(initial.cursor, session));
+      expect(updates.entries).toEqual([{ object, tombstone: true }]);
+      const next = await page(graffiti.continueDiscover(updates.cursor, session));
+      expect(next.entries).toEqual([]);
+      const reopened = create();
+      const fresh = await page(reopened.discover(["notes"], {}, session));
+      expect(fresh.entries).toEqual([]); // No live object or initial tombstone.
+      expect((await page(reopened.continueDiscover(fresh.cursor, session))).entries).toEqual([]);
+
+      await Promise.all([
+        graffiti.flush(object.url, session),
+        reopened.flush(object.url, session),
+      ]);
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(await new OutboxStore(cacheName).all()).toEqual([]);
+      await expect(local.get(object, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      expect((await page(graffiti.continueDiscover(next.cursor, session))).entries).toEqual([]);
+    },
+  );
+
+  test("a failed background deletion retries after reopening without exposing the object", async () => {
+    const { graffiti, local, create, cacheName } = setup();
+    const object = await local.post({ value: {}, channels: ["notes"] }, session);
+    const failure = new Error("Offline");
+    const remove = vi.spyOn(local, "delete").mockRejectedValueOnce(failure);
+    const report = vi.spyOn(console, "error").mockImplementation(() => {});
+    await graffiti.delete(object, session);
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(report).toHaveBeenCalledWith(
+      "Graffiti background publication failed", failure,
+    ));
+    expect(await local.get(object, {}, session)).toEqual(object);
+
+    const retryAt = (await new OutboxStore(cacheName).get(object.url))!.retryAt!;
+    vi.clearAllTimers(); // Close the page, preserving its cached write.
+    const reopened = create();
+    await expect(reopened.get(object, {}, session)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    expect((await page(reopened.discover(["notes"], {}, session))).entries).toEqual([]);
+    await vi.advanceTimersByTimeAsync(retryAt - Date.now() - 1);
+    expect(remove).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+    await reopened.flush(object.url, session);
+    await expect(local.get(object, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    expect(await new OutboxStore(cacheName).all()).toEqual([]);
+  });
+
+  test.each([false, true])("replaying a completed deletion clears the write (separate API bundle: %s)", async (separateBundle) => {
+    const { graffiti, local, create, cacheName } = setup();
+    const object = await local.post({ value: {}, channels: ["notes"] }, session);
+    await graffiti.delete(object, session);
+    // The server finished deleting, but the page closed before local cleanup.
+    await local.delete(object, session);
+    if (separateBundle) {
+      // Independently bundled backends have their own error constructors.
+      vi.spyOn(local, "delete").mockRejectedValueOnce(
+        Object.assign(new Error("Already deleted"), { name: "GraffitiErrorNotFound" }),
+      );
+    }
+    vi.clearAllTimers();
+    const reopened = create();
+    await reopened.flush(object.url, session);
+    expect(await new OutboxStore(cacheName).all()).toEqual([]);
+    await expect(reopened.get(object, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    expect((await page(reopened.discover(["notes"], {}, session))).entries).toEqual([]);
+  });
+
+  test.each(["deletion", "confirmation"] as const)(
+    "an explicit %s failure restores the object and requires a new delete",
+    async (stage) => {
+      const { graffiti, local, create, cacheName } = setup();
+      const object = await local.post({ value: {}, channels: ["notes"] }, session);
+      const initial = await page(graffiti.discover(["notes"], {}, session));
+      const remove = vi.spyOn(local, "delete");
+      await graffiti.delete(object, session);
+      const deleted = await page(graffiti.continueDiscover(initial.cursor, session));
+      expect(deleted.entries).toEqual([{ object, tombstone: true }]);
+
+      const failure = new Error("Offline");
+      if (stage === "deletion") remove.mockRejectedValueOnce(failure);
+      else {
+        // A backend may accept a delete before its own flush reaches storage.
+        remove.mockResolvedValueOnce(object);
+        vi.spyOn(local, "flush").mockRejectedValueOnce(failure);
+      }
+      await expect(graffiti.flush(object.url, session)).rejects.toBe(failure);
+      expect(await new OutboxStore(cacheName).all()).toEqual([]);
+      expect(await graffiti.get(object, {}, session)).toEqual(object);
+      const restored = await page(graffiti.continueDiscover(deleted.cursor, session));
+      expect(restored.entries).toEqual([{ object }]);
+      expect((await page(graffiti.continueDiscover(restored.cursor, session))).entries).toEqual([]);
+
+      vi.clearAllTimers();
+      const reopened = create();
+      expect(await reopened.get(object, {}, session)).toEqual(object);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await reopened.flush(object.url, session);
+      expect(remove).toHaveBeenCalledTimes(1);
+      await reopened.delete(object, session);
+      await reopened.flush(object.url, session);
+      expect(remove).toHaveBeenCalledTimes(2);
+      await expect(local.get(object, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    },
+  );
 
   test("publication acknowledges a discovered post without duplicating it", async () => {
     const { graffiti, create } = setup();
@@ -360,7 +490,7 @@ describe("Outbox", () => {
       await vi.advanceTimersByTimeAsync(1000);
       await vi.waitFor(async () => {
         expect((await navigator.locks.query()).pending).toContainEqual(
-          expect.objectContaining({ name: `${cacheName}:post:${object.url}` }),
+          expect.objectContaining({ name: `${cacheName}:write:${object.url}` }),
         );
       });
       await vi.advanceTimersByTimeAsync(30_000);
@@ -459,7 +589,7 @@ describe("Outbox", () => {
       await vi.waitFor(async () => {
         const { pending } = await navigator.locks.query();
         expect(pending?.map((lock) => lock.name)).toContain(
-          `${cacheName}:post:${object.url}`,
+          `${cacheName}:write:${object.url}`,
         );
       });
     } finally {
@@ -523,6 +653,11 @@ describe("Outbox", () => {
     const deleting = create().delete(object, session);
     upload.resolve();
     await Promise.all([flushing, deleting]);
+    await expect(graffiti.get(object, {})).rejects.toBeInstanceOf(
+      GraffitiErrorNotFound,
+    );
+    expect(await local.get(object, {}, session)).toEqual(object);
+    await graffiti.flush(object.url, session);
     await expect(local.get(object, {})).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
     );

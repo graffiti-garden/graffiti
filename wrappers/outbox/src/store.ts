@@ -5,8 +5,10 @@ import {
 import { cacheBatch, OutboxCache, withLock } from "./cache.js";
 import type { PreparedPost } from "./index.js";
 
-type Pending<Prepared> = {
-  post: Prepared;
+type Write<Prepared> =
+  | { data: Prepared; tombstone?: false }
+  | { data: PreparedPost; tombstone: true };
+type Pending<Prepared> = Write<Prepared> & {
   // Keep the grace deadline when retrying, including across refreshes.
   due: number;
   retryAt?: number;
@@ -15,29 +17,31 @@ type Pending<Prepared> = {
 type Change = {
   object: GraffitiObjectBase;
   tombstone?: true;
+  // Queued writes await backend acknowledgement; cancellations are local-only.
+  pending?: true;
   sequence: number;
 };
-// Canceled posts need tombstones for existing discovery cursors. Keep only a
-// bounded window of changes; readers outside it can restart discovery.
+// Discovery must replay optimistic writes and rollbacks. Keep only a bounded
+// window of changes; readers outside it can restart discovery.
 const HISTORY = 1024;
 
-/** Pending posts and a bounded change log; published objects belong to graffiti. */
+/** Pending writes and a bounded change log; published objects belong to graffiti. */
 export class OutboxStore<Prepared extends PreparedPost> {
-  private readonly posts;
+  private readonly writes;
   private readonly changes;
 
   constructor(readonly name: string) {
-    this.posts = new OutboxCache<Pending<Prepared>>(`${name}:posts`);
+    this.writes = new OutboxCache<Pending<Prepared>>(`${name}:writes`);
     this.changes = new OutboxCache<Change | number>(`${name}:changes`);
   }
 
   get(url: string) {
-    return this.posts.get(url);
+    return this.writes.get(url);
   }
 
   async all() {
-    const values = await cacheBatch(await this.posts.keys(), (key) =>
-      this.posts.get(key),
+    const values = await cacheBatch(await this.writes.keys(), (key) =>
+      this.writes.get(key),
     );
     return values.filter(
       (value): value is Pending<Prepared> => value !== undefined,
@@ -46,9 +50,8 @@ export class OutboxStore<Prepared extends PreparedPost> {
 
   // This lock protects only short local changes, never network requests.
   private async change<T>(
-    object: GraffitiObjectBase,
+    entry: Omit<Change, "sequence">,
     work: (sequence: number) => Promise<T>,
-    tombstone?: true,
   ) {
     const changes = this.changes;
     return withLock(changes.name, async () => {
@@ -57,36 +60,45 @@ export class OutboxStore<Prepared extends PreparedPost> {
       await changes.set("clock", sequence);
       const result = await work(sequence);
       try {
-        // Implementations may return an explicit undefined allowed list;
-        // CBOR represents this by omitting the optional property.
-        const { allowed, ...publicObject } = object;
         await changes.set(`change:${sequence % HISTORY}`, {
-          object: allowed === undefined ? publicObject : object,
+          ...entry,
           sequence,
-          ...(tombstone ? { tombstone } : {}),
         });
       } catch {
-        // Publication data is already saved. A missing journal entry expires
-        // discovery's cursor; a fresh query reads the pending posts again.
+        // Pending data is already saved or removed. A missing journal entry expires
+        // discovery's cursor; a fresh query reads the pending writes again.
       }
       return result;
     });
   }
 
-  async put(post: Prepared, gracePeriod: number) {
-    return this.change(post.object, async (sequence) => {
-      const record = {
-        post,
-        sequence,
-        due: Date.now() + gracePeriod,
-      };
-      await this.posts.set(post.object.url, record);
-      return record;
-    });
+  async put(write: Write<Prepared>, gracePeriod: number) {
+    return this.change(
+      {
+        object: write.data.object,
+        pending: true,
+        ...(write.tombstone ? { tombstone: true } : {}),
+      },
+      async (sequence) => {
+        const record = {
+          ...write,
+          sequence,
+          due: Date.now() + gracePeriod,
+        };
+        await this.writes.set(write.data.object.url, record);
+        return record;
+      },
+    );
   }
 
-  async cancel(object: GraffitiObjectBase) {
-    await this.change(object, () => this.posts.delete(object.url), true);
+  // Discarding a write reverses its optimistic view: remove a post, or restore
+  // an object whose deletion failed. No backend operation is needed here.
+  async cancel(write: Write<Prepared>) {
+    const { object } = write.data;
+    await this.change(
+      { object, ...(write.tombstone ? {} : { tombstone: true }) },
+      () => this.writes.delete(object.url),
+    );
   }
 
   async read(since?: number) {
@@ -99,12 +111,16 @@ export class OutboxStore<Prepared extends PreparedPost> {
     // Release the write lock before reading bodies. A slow reader must not
     // delay new posts or use up their grace period.
     if (since === undefined) {
-      const posts = (await this.all()).filter(
-        (post) => post.sequence <= sequence,
+      const writes = (await this.all()).filter(
+        (write) => write.sequence <= sequence,
       );
       return {
         sequence,
-        entries: posts.map(({ post }) => ({ object: post.object })),
+        entries: writes.map(({ data, tombstone }) => ({
+          object: data.object,
+          pending: true,
+          ...(tombstone ? { tombstone: true } : {}),
+        })),
       };
     }
     if (since > sequence || sequence - since > HISTORY)
@@ -128,15 +144,15 @@ export class OutboxStore<Prepared extends PreparedPost> {
 
   // Scheduling metadata does not change the object or discovery's history.
   async update(pending: Pending<Prepared>) {
-    await this.posts.set(pending.post.object.url, pending);
+    await this.writes.set(pending.data.object.url, pending);
   }
 
   async remove(url: string) {
-    await this.posts.delete(url);
+    await this.writes.delete(url);
   }
 
   /** Serialize publication and cancellation of one URL, including across tabs. */
   lock<T>(url: string, work: () => Promise<T>): Promise<T> {
-    return withLock(`${this.name}:post:${url}`, work);
+    return withLock(`${this.name}:write:${url}`, work);
   }
 }

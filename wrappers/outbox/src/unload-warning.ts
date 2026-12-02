@@ -1,4 +1,4 @@
-/** Ask before leaving for overdue posts and explicit writes in progress. */
+/** Ask before leaving for overdue writes and explicit flushes in progress. */
 export class UnloadWarning {
   // URLs carry their grace deadline; temporary tokens warn immediately.
   private readonly pending = new Map<string | symbol, number>();

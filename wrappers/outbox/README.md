@@ -1,7 +1,7 @@
 # Graffiti Outbox
 
-The Graffiti outbox enables local-first object posts. `post` resolves once the prepared object is saved in
-Cache Storage, and publication happens in the background. Pending posts survive page refreshes.
+The Graffiti outbox enables local-first modifications to objects. `post` and `delete` operations resolve immediately
+and are published in the background via the outbox. Pending modifications survive page refreshes.
 
 The outbox works over any existing Graffiti implementation that exposes these intermediate post methods:
 
@@ -10,11 +10,11 @@ The outbox works over any existing Graffiti implementation that exposes these in
 
 These non-API methods are necessary for the outbox to determine an object's final URL before the object is fully published. Both the [decentralized](../../implementations/decentralized) and [local](../../implementations/local) implementations expose these methods.
 
-The outbox has a configurable grace period for posts, defaulting to one second. During this period, `delete` cancels a post locally.
+The outbox also allows for a configurable grace period for posts, which allows users to cancel a post before it is published.
 This enables other layers (e.g. the peer-to-peer wrapper) to intercept short-lived posts and avoid the cost of
-publishing them to the persistent backend. Deleting an already published object waits for the underlying implementation.
+publishing them to the persistent backend.
 
-[`flush`ing](https://api.graffiti.garden/classes/Graffiti.html#flush) a post publishes it immediately, bypassing the grace period. Flushing also gives feedback on the success or failure of the operation, which is useful for
+[`flush`ing](https://api.graffiti.garden/classes/Graffiti.html#flush) a post or deletion will publish it immediately, bypassing the grace period. Flushing also gives feedback on the success or failure of the operation, which is useful for
 critical posts.
 
 ```js

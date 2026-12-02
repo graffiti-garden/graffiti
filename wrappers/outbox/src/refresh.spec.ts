@@ -6,7 +6,7 @@ import { polyfillNode } from "esbuild-plugin-polyfill-node";
 import { chromium } from "playwright";
 import { expect, test } from "vitest";
 
-test("flush warns before leaving, and Cache Storage recovers posts quietly during grace", async () => {
+test("flush warns before leaving, and Cache Storage recovers posts and deletes during grace", async () => {
   const script = await build({
     stdin: {
       resolveDir: fileURLToPath(new URL("..", import.meta.url)),
@@ -104,9 +104,25 @@ test("flush warns before leaving, and Cache Storage recovers posts quietly durin
       await page.evaluate(`local.get(${JSON.stringify(object)}, {}, session)`),
     ).toEqual(object);
     expect(await page.evaluate("window.preparedBytes")).toEqual([1, 2, 3]);
+    await page.evaluate(`graffiti.delete(${JSON.stringify(object.url)}, session)`);
+    expect(await warns()).toBe(false);
+    await page.reload();
+    await page.waitForFunction("window.graffiti");
+    expect(
+      await page.evaluate(`local.get(${JSON.stringify(object)}, {}, session)`),
+    ).toEqual(object);
+    expect(await page.evaluate(`
+      graffiti.get(${JSON.stringify(object)}, {}, session)
+        .then(() => false, error => error.name === "GraffitiErrorNotFound")
+    `)).toBe(true);
+    await page.evaluate(`graffiti.flush(${JSON.stringify(object.url)}, session)`);
+    expect(await page.evaluate(`
+      local.get(${JSON.stringify(object)}, {})
+        .then(() => false, error => error.name === "GraffitiErrorNotFound")
+    `)).toBe(true);
     expect(
       await page.evaluate(
-        "caches.open('graffiti-outbox-v1:posts').then(c => c.keys()).then(keys => keys.length)",
+        "caches.open('graffiti-outbox-v1:writes').then(c => c.keys()).then(keys => keys.length)",
       ),
     ).toBe(0);
     await page.getByRole("button").click();

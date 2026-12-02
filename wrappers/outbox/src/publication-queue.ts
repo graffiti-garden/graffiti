@@ -1,6 +1,6 @@
 /**
- * One schedule for pending URLs, with at most four active uploads. Canceling a
- * URL removes its work entirely, even when every upload slot is occupied.
+ * One schedule for pending URLs, with at most four active writes. Canceling a
+ * URL removes its work entirely, even when every slot is occupied.
  */
 export class PublicationQueue {
   private pending = new Map<string, { actor: string; due: number }>();
