@@ -237,7 +237,7 @@ export function storageBucketTests(
         try {
           const buckets = new StorageBuckets();
           await buckets.get(storageBucketEndpoint, "large", { maxBytes: 1024 * 1024 });
-          await buckets.get(storageBucketEndpoint, "media", { maxBytes: 32 * 1024, cache: "default" });
+          await buckets.getBlob(storageBucketEndpoint, "media", { maxBytes: 32 * 1024, cache: "default" }, "video/mp4");
           expect(timeout).not.toHaveBeenCalled();
         } finally { timeout.mockRestore(); }
       });
@@ -271,6 +271,21 @@ export function storageBucketTests(
         expect(await storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: size }))
           .toEqual(bytes);
         expect(body.locked).toBe(false);
+      });
+
+      test("preserves media chunks when the stream reuses its buffer", async () => {
+        const chunk = new Uint8Array(1);
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (chunk[0] === 3) return controller.close();
+            chunk[0]++;
+            controller.enqueue(chunk);
+          },
+        }, { highWaterMark: 0 });
+        vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
+        const blob = await storageBuckets.getBlob(storageBucketEndpoint, "media", { maxBytes: 3 }, "video/mp4");
+        expect(blob.type).toBe("video/mp4");
+        expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(1, 2, 3));
       });
 
       test.each(["pending", "rejecting"] as const)("cancels oversized bodies despite %s cleanup", async (cleanup) => {

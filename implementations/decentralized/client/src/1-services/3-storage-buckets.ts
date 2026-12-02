@@ -41,7 +41,7 @@ export class StorageBuckets {
   async put(
     storageBucketEndpoint: string,
     key: string,
-    value: Uint8Array,
+    value: Uint8Array | Blob,
     authorizationToken: string,
   ): Promise<void> {
     verifyHTTPSEndpoint(storageBucketEndpoint);
@@ -53,7 +53,7 @@ export class StorageBuckets {
         "Content-Type": "application/octet-stream",
         Authorization: `Bearer ${authorizationToken}`,
       },
-      body: value.slice(),
+      body: ArrayBuffer.isView(value) ? value.slice() : value,
     });
   }
 
@@ -191,8 +191,21 @@ export class StorageBuckets {
     key: string,
     { maxBytes, cache }: StorageReadOptions = {},
   ): Promise<Uint8Array> {
+    const response = await this.fetchValue(storageBucketEndpoint, key, { maxBytes, cache });
+    return this.readBytes(response, maxBytes);
+  }
+
+  async getBlob(endpoint: string, key: string, options: StorageReadOptions, type: string): Promise<Blob> {
+    verifyHTTPSEndpoint(endpoint);
+    const response = await this.fetchValue(endpoint, key, options);
+    const parts: Blob[] = [];
+    await this.readChunks(response, options.maxBytes, chunk => parts.push(new Blob([chunk])));
+    return new Blob(parts, { type });
+  }
+
+  private fetchValue(storageBucketEndpoint: string, key: string, { maxBytes, cache }: StorageReadOptions) {
     const url = `${storageBucketEndpoint}/value/${encodeURIComponent(key)}`;
-    const response = await fetchWithErrorHandling(url, {
+    return fetchWithErrorHandling(url, {
       cache: cache ?? "no-cache",
       // Small protocol validation reads have a deadline covering headers and
       // body. Explicit media/cache reads and large downloads retain their policy.
@@ -200,22 +213,35 @@ export class StorageBuckets {
         Number.isSafeInteger(maxBytes) && maxBytes > 0 && batchWidth(maxBytes) >= 2
         ? AbortSignal.timeout(VALIDATION_READ_TIMEOUT_MS) : undefined,
     });
-    return this.readBytes(response, maxBytes);
   }
 
   private async readBytes(response: Response, maxBytes?: number): Promise<Uint8Array> {
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    const total = await this.readChunks(response, maxBytes, chunk => {
+      // Copy because some implementations reuse the underlying buffer.
+      chunks.push(chunk.slice());
+    });
+    if (chunks.length === 1) return chunks[0];
+    // Concatenate chunks into one Uint8Array.
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return out;
+  }
+
+  private async readChunks(response: Response, maxBytes: number | undefined, accept: (chunk: Uint8Array<ArrayBuffer>) => void) {
     // Stream the body so that we can enforce maxBytes and halt the stream
     // if a malicious server gives us more than we are asking for.
-    // The stream is only internal: callers just get one byte array
-    // once the full read completes.
+    // Content-Length can be missing or describe the compressed body.
+    // Callers receive a complete byte array or Blob once the read finishes.
     const reader = response.body?.getReader();
     if (!reader) {
       throw new Error("Failed to read value from storage bucket");
     }
 
-    // Allocate an array to store the chunks and count the
-    // total number of bytes
-    const chunks: Uint8Array[] = [];
     let total = 0;
 
     try {
@@ -233,21 +259,13 @@ export class StorageBuckets {
           throw error;
         }
 
-        // Copy because some implementations reuse the underlying buffer
-        chunks.push(value.slice());
+        accept(value);
       }
     } finally {
       reader.releaseLock();
     }
 
-    // Concatenate chunks into one Uint8Array
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      out.set(c, offset);
-      offset += c.length;
-    }
-    return out;
+    return total;
   }
 
   async *export(
