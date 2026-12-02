@@ -116,9 +116,9 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     this.sessions.set(session.actor, session);
     if (known && !rescan) return;
     try {
-      for (const { post, due } of await this.store.all()) {
+      for (const { post, due, retryAt } of await this.store.all()) {
         if (post.object.actor === session.actor)
-          this.schedule(post.object, due);
+          this.schedule(post.object, due, retryAt);
       }
     } catch (error) {
       this.sessions.delete(session.actor);
@@ -126,25 +126,24 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     }
   }
 
-  private schedule({ url, actor }: GraffitiObjectBase, due: number) {
-    this.unloadWarning.add(url);
-    this.uploads.add(url, actor, due);
+  private schedule({ url, actor }: GraffitiObjectBase, due: number, retryAt = due) {
+    this.unloadWarning.add(url, due);
+    this.uploads.add(url, actor, retryAt);
   }
 
   post = async <Schema extends JSONSchema>(
     object: GraffitiPostObject<Schema>,
     session: GraffitiSession,
-  ): Promise<GraffitiObject<Schema>> =>
-    this.unloadWarning.during(async () => {
-      await this.resume(session);
-      const prepared = await this.options.preparePost(
-        structuredClone(object),
-        session,
-      );
-      const { due } = await this.store.put(prepared, this.gracePeriod);
-      this.schedule(prepared.object, due);
-      return structuredClone(prepared.object) as GraffitiObject<Schema>;
-    });
+  ): Promise<GraffitiObject<Schema>> => {
+    await this.resume(session);
+    const prepared = await this.options.preparePost(
+      structuredClone(object),
+      session,
+    );
+    const { due } = await this.store.put(prepared, this.gracePeriod);
+    this.schedule(prepared.object, due);
+    return structuredClone(prepared.object) as GraffitiObject<Schema>;
+  };
 
   // Called with the URL lock held, so publication and cancellation cannot race.
   private async publish(
@@ -162,8 +161,8 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
       return;
     }
     // Another tab may have postponed the retry while this job was waiting.
-    if (background && pending.due > Date.now()) {
-      this.schedule(pending.post.object, pending.due);
+    if (background && (pending.retryAt ?? pending.due) > Date.now()) {
+      this.schedule(pending.post.object, pending.due, pending.retryAt);
       return;
     }
     try {
@@ -174,9 +173,9 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     } catch (error) {
       if (background) {
         // Keep the background retry deadline across refreshes too.
-        pending.due = Date.now() + 5000;
+        pending.retryAt = Date.now() + 5000;
         await this.store.update(pending).catch(console.error);
-        this.schedule(pending.post.object, pending.due);
+        this.schedule(pending.post.object, pending.due, pending.retryAt);
       } else {
         // An explicit failure ends this write, including its optimistic view.
         // Retrying requires a new post, not another flush of this URL.
@@ -194,25 +193,26 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
       await this.store.lock(url, () => this.publish(url, session));
     });
 
-  delete: Graffiti["delete"] = async (urlObject, session) =>
-    this.unloadWarning.during(async () => {
-      const url = unpackObjectUrl(urlObject);
-      await this.resume(session);
-      return this.store.lock(url, async () => {
-        const pending = await this.store.get(url);
-        if (pending && pending.post.object.actor !== session.actor)
-          throw new GraffitiErrorForbidden();
-        const object = pending
-          ? pending.post.object
-          : await this.options.graffiti.delete(url, session);
-        // A reader may have seen the optimistic post without ever seeing its
-        // publication. It still needs a tombstone after a successful deletion.
-        await this.store.cancel(object);
-        this.uploads.remove(url);
-        this.unloadWarning.remove(url);
-        return object;
-      });
+  delete: Graffiti["delete"] = async (urlObject, session) => {
+    const url = unpackObjectUrl(urlObject);
+    await this.resume(session);
+    return this.store.lock(url, async () => {
+      const pending = await this.store.get(url);
+      if (pending && pending.post.object.actor !== session.actor)
+        throw new GraffitiErrorForbidden();
+      const object = pending
+        ? pending.post.object
+        : await this.unloadWarning.during(() =>
+            this.options.graffiti.delete(url, session),
+          );
+      // A reader may have seen the optimistic post without ever seeing its
+      // publication. It still needs a tombstone after a successful deletion.
+      await this.store.cancel(object);
+      this.uploads.remove(url);
+      this.unloadWarning.remove(url);
+      return object;
     });
+  };
 
   get = async <Schema extends JSONSchema>(
     ...args: Parameters<typeof Graffiti.prototype.get<Schema>>
@@ -294,8 +294,17 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     const validate = await compileGraffitiObjectSchema<Schema>(
       query.schema as Schema,
     );
-    const pending = new Set(query.pending);
-    const seen = new Set<string>();
+    type State = "pending" | "published" | "deleted";
+    const states = new Map<string, State>(
+      query.pending.map((url) => [url, "pending"]),
+    );
+    function accept(url: string, state: State) {
+      const previous = states.get(url);
+      // Avoid replaying an older live result after a deletion in this page.
+      if (previous === "deleted") return false;
+      if (state !== "pending" || !previous) states.set(url, state);
+      return !previous || state === "deleted";
+    }
     const store = this.store;
     async function* localChanges(since?: number) {
       let local;
@@ -304,7 +313,10 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
       } catch (error) {
         // Only objects still awaiting a backend acknowledgement depend on the
         // local change log. Other readers can keep their persistent cursor.
-        if (!(error instanceof GraffitiErrorCursorExpired) || pending.size)
+        if (
+          !(error instanceof GraffitiErrorCursorExpired) ||
+          [...states.values()].includes("pending")
+        )
           throw error;
         local = await store.read();
       }
@@ -324,16 +336,8 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
         );
         if (!validate(object)) continue;
         const deleted = "tombstone" in entry;
-        const key = `${deleted ? "delete" : "post"}:${object.url}`;
-        if (seen.has(key) || (!deleted && seen.has(`delete:${object.url}`)))
-          continue;
-        seen.add(key);
-        if (deleted) pending.delete(object.url);
-        else {
-          if (pending.has(object.url)) continue;
-          pending.add(object.url);
-        }
-        yield deleted ? { object, tombstone: true as const } : { object };
+        if (accept(object.url, deleted ? "deleted" : "pending"))
+          yield deleted ? { object, tombstone: true as const } : { object };
       }
     }
     try {
@@ -350,15 +354,8 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
           yield entry;
           continue;
         }
-        // Publishing a queued object is an acknowledgement, not a second post.
-        const acknowledged = pending.delete(entry.object.url);
-        const key = `${entry.tombstone ? "delete" : "post"}:${entry.object.url}`;
-        const duplicate =
-          seen.has(key) ||
-          (!entry.tombstone &&
-            (acknowledged || seen.has(`delete:${entry.object.url}`)));
-        seen.add(key);
-        if (!duplicate) yield entry;
+        if (accept(entry.object.url, entry.tombstone ? "deleted" : "published"))
+          yield entry;
       }
       // Include changes accepted while the backend query was running, so its
       // results cannot race ahead of the cursor's local position.
@@ -367,7 +364,9 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
         cursor: JSON.stringify({
           ...query,
           backend: cursor,
-          pending: [...pending],
+          pending: [...states]
+            .filter(([, state]) => state === "pending")
+            .map(([url]) => url),
         }),
       };
     } finally {

@@ -1,17 +1,18 @@
-/** Ask before leaving while this page has writes awaiting completion. */
+/** Ask before leaving for overdue posts and explicit writes in progress. */
 export class UnloadWarning {
-  // URLs cover cached posts; temporary tokens cover calls still in progress,
-  // including preparation before a post has a URL or has reached the cache.
-  private readonly pending = new Set<string | symbol>();
+  // URLs carry their grace deadline; temporary tokens warn immediately.
+  private readonly pending = new Map<string | symbol, number>();
   private readonly warn = (event: BeforeUnloadEvent) => {
+    // Check at departure so throttled timers cannot postpone the warning.
+    if (![...this.pending.values()].some((due) => due <= Date.now())) return;
     event.preventDefault();
     // Older browsers also need returnValue. The browser supplies the wording.
     event.returnValue = "Pending Graffiti writes";
   };
 
-  add(key: string | symbol) {
+  add(key: string | symbol, due = 0) {
     const empty = this.pending.size === 0;
-    this.pending.add(key);
+    this.pending.set(key, due);
     if (empty && typeof window !== "undefined") {
       window.addEventListener("beforeunload", this.warn);
     }

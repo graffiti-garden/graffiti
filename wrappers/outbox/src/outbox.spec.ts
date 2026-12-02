@@ -59,13 +59,14 @@ describe("Outbox", () => {
     };
   }
 
-  async function observeUnload(local: GraffitiLocal) {
+  async function observeUnload(local?: GraffitiLocal) {
     // Let Local initialize in Node before supplying just the browser events.
-    await new Promise((resolve) =>
-      local.sessionEvents.addEventListener("initialized", resolve, {
-        once: true,
-      }),
-    );
+    if (local)
+      await new Promise((resolve) =>
+        local.sessionEvents.addEventListener("initialized", resolve, {
+          once: true,
+        }),
+      );
     const target = new EventTarget();
     vi.stubGlobal("window", target);
     return () => {
@@ -79,8 +80,8 @@ describe("Outbox", () => {
     };
   }
 
-  test("warns during preparation and until every queued post is published or canceled", async () => {
-    const { graffiti, local, preparePost } = setup();
+  test("short-lived posts do not warn during preparation, grace, or cancellation", async () => {
+    const { graffiti, local, preparePost, postPrepared } = setup();
     const warns = await observeUnload(local);
     expect(warns()).toBe(false);
     const preparation = Promise.withResolvers<void>();
@@ -90,14 +91,52 @@ describe("Outbox", () => {
     });
     const posting = graffiti.post({ value: {}, channels: [] }, session);
     await vi.waitFor(() => expect(preparePost).toHaveBeenCalled());
-    expect(warns()).toBe(true);
+    expect(warns()).toBe(false);
     preparation.resolve();
-    const first = await posting;
+    const object = await posting;
+    expect(warns()).toBe(false);
+    const deleting = graffiti.delete(object, session);
+    expect(warns()).toBe(false);
+    await deleting;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(postPrepared).not.toHaveBeenCalled();
+    expect(warns()).toBe(false);
+  });
+
+  test("warns after grace even if the publication timer has not run", async () => {
+    const { graffiti, local, postPrepared } = setup();
+    const warns = await observeUnload(local);
+    const first = await graffiti.post({ value: {}, channels: [] }, session);
     const second = await graffiti.post({ value: {}, channels: [] }, session);
-    await graffiti.flush(first.url, session);
+    vi.setSystemTime(Date.now() + 999);
+    expect(warns()).toBe(false);
+    vi.setSystemTime(Date.now() + 1);
+    expect(warns()).toBe(true);
+    expect(postPrepared).not.toHaveBeenCalled();
+    await graffiti.delete(first, session);
     expect(warns()).toBe(true);
     await graffiti.delete(second, session);
     expect(warns()).toBe(false);
+  });
+
+  test("flush warns immediately without making other posts in grace warn", async () => {
+    const { graffiti, local, postPrepared } = setup();
+    const warns = await observeUnload(local);
+    const first = await graffiti.post({ value: {}, channels: [] }, session);
+    const second = await graffiti.post({ value: {}, channels: [] }, session);
+    const upload = Promise.withResolvers<void>();
+    postPrepared.mockImplementationOnce(async (...args) => {
+      await upload.promise;
+      await local.postPrepared(...args);
+    });
+    const flushing = graffiti.flush(first.url, session);
+    expect(warns()).toBe(true);
+    await vi.waitFor(() => expect(postPrepared).toHaveBeenCalled());
+    expect(warns()).toBe(true);
+    upload.resolve();
+    await flushing;
+    expect(warns()).toBe(false);
+    await graffiti.delete(second, session);
   });
 
   test("failed preparation and failed explicit publication clear their warnings", async () => {
@@ -161,14 +200,17 @@ describe("Outbox", () => {
 
   test("a new wrapper reads cached objects and resumes their original deadlines on login", async () => {
     const { graffiti, local, postPrepared, create, cacheName } = setup(1000);
+    let warns = await observeUnload(local);
     const object = await graffiti.post(
       { value: { x: 3 }, channels: ["game"] },
       session,
     );
     vi.clearAllTimers(); // The previous page has closed.
     await vi.advanceTimersByTimeAsync(800);
+    warns = await observeUnload(); // A new page has no old warning listeners.
     const restored = create();
     expect(await restored.get(object, {}, session)).toEqual(object);
+    expect(warns()).toBe(false);
     local.sessionEvents.dispatchEvent(
       new CustomEvent("login", { detail: { session } }),
     );
@@ -217,6 +259,22 @@ describe("Outbox", () => {
     ).toEqual([{ object, tombstone: true }]);
   });
 
+  test("posts published during discovery are not repeated by local replay or continuation", async () => {
+    const { graffiti } = setup();
+    const first = await graffiti.post({ value: { n: 1 }, channels: ["game"] }, session);
+    const initial = graffiti.discover(["game"], {}, session);
+    expect(await initial.next()).toMatchObject({ value: { object: first } });
+    await graffiti.flush(first.url, session);
+    const second = await graffiti.post({ value: { n: 2 }, channels: ["game"] }, session);
+    await graffiti.flush(second.url, session);
+
+    const remaining = await page(initial);
+    expect(remaining.entries).toEqual([{ object: second }]);
+    expect(
+      (await page(graffiti.continueDiscover(remaining.cursor, session))).entries,
+    ).toEqual([]);
+  });
+
   test("two instances cannot publish the same queued object in parallel", async () => {
     const { graffiti, create, postPrepared } = setup();
     const object = await graffiti.post({ value: {}, channels: [] }, session);
@@ -255,7 +313,9 @@ describe("Outbox", () => {
 
   test("a background failure retries automatically at its saved deadline after reopening", async () => {
     const { graffiti, local, create, postPrepared, cacheName } = setup();
+    let warns = await observeUnload(local);
     const object = await graffiti.post({ value: {}, channels: [] }, session);
+    expect(warns()).toBe(false);
     const failure = new Error("Offline");
     const report = vi.spyOn(console, "error").mockImplementation(() => {});
     postPrepared.mockRejectedValueOnce(failure);
@@ -266,18 +326,56 @@ describe("Outbox", () => {
         failure,
       ),
     );
-    const due = (await new OutboxStore(cacheName).get(object.url))!.due;
+    expect(warns()).toBe(true);
+    const retryAt = (await new OutboxStore(cacheName).get(object.url))!.retryAt!;
     vi.clearAllTimers(); // Close the original page before the retry.
-    vi.setSystemTime(due - 3000); // Reopen with three seconds left to wait.
+    vi.setSystemTime(retryAt - 3000); // Reopen with three seconds left to wait.
+    warns = await observeUnload();
+    expect(warns()).toBe(false);
     const restored = create();
     await restored.get(object, {}, session);
+    expect(warns()).toBe(true); // Retrying does not restart the grace period.
     await vi.advanceTimersByTimeAsync(2999);
     expect(postPrepared).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     await vi.waitFor(() => expect(postPrepared).toHaveBeenCalledTimes(2));
     await restored.flush(object.url, session);
+    expect(warns()).toBe(false);
     expect(await local.get(object, {}, session)).toEqual(object);
     expect(postPrepared.mock.calls[1]).toEqual(postPrepared.mock.calls[0]);
+  });
+
+  test("background publication retries after timing out on another tab's lock", async () => {
+    const { graffiti, local, postPrepared, cacheName } = setup();
+    const object = await graffiti.post({ value: {}, channels: [] }, session);
+    const acquired = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holder = new OutboxStore(cacheName).lock(object.url, async () => {
+      acquired.resolve();
+      await release.promise;
+    });
+    await acquired.promise;
+    const report = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(async () => {
+        expect((await navigator.locks.query()).pending).toContainEqual(
+          expect.objectContaining({ name: `${cacheName}:post:${object.url}` }),
+        );
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(report).toHaveBeenCalledWith(
+        "Graffiti background publication failed",
+        expect.objectContaining({ name: "TimeoutError" }),
+      ));
+    } finally {
+      release.resolve();
+      await holder;
+    }
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.waitFor(() => expect(postPrepared).toHaveBeenCalledTimes(1));
+    await graffiti.flush(object.url, session);
+    expect(await local.get(object, {}, session)).toEqual(object);
   });
 
   test.each(["publication", "confirmation"] as const)(

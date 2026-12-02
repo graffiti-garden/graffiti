@@ -7,7 +7,9 @@ import type { PreparedPost } from "./index.js";
 
 type Pending<Prepared> = {
   post: Prepared;
+  // Keep the grace deadline when retrying, including across refreshes.
   due: number;
+  retryAt?: number;
   sequence: number;
 };
 type Change = {

@@ -23,12 +23,19 @@ export class PublicationQueue {
   }
 
   private wake(due = Date.now()) {
-    if (this.active === 4 || !this.pending.size || (this.timer && this.timer.due <= due)) return;
+    if (
+      this.active === 4 ||
+      !this.pending.size ||
+      (this.timer && this.timer.due <= due)
+    ) return;
     clearTimeout(this.timer?.handle);
-    this.timer = { due, handle: setTimeout(() => {
-      this.timer = undefined;
-      this.run();
-    }, Math.max(0, due - Date.now())) };
+    this.timer = {
+      due,
+      handle: setTimeout(() => {
+        this.timer = undefined;
+        this.run();
+      }, Math.max(0, due - Date.now())),
+    };
   }
 
   private run() {
@@ -43,6 +50,9 @@ export class PublicationQueue {
       this.active++;
       void this.publish(url, actor)
         .catch((error) => {
+          // Publication normally saves its retry deadline. Also retry failures
+          // before it starts, such as timing out while acquiring a URL lock.
+          if (!this.pending.has(url)) this.add(url, actor, Date.now() + 5000);
           console.error("Graffiti background publication failed", error);
         })
         .finally(() => {

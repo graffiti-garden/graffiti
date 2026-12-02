@@ -23,7 +23,6 @@ import {
 } from "../../1-services/4-inboxes";
 import type {
   InboxMessage,
-  Message,
 } from "../../1-services/4-inboxes";
 import {
   createMessageStore,
@@ -71,10 +70,6 @@ export class InboxHistory {
       this.store_ = this.openStore();
     }
     return this.store_;
-  }
-
-  send(inboxUrl: string, message: Message<{}>): Promise<string> {
-    return this.http.send(inboxUrl, message);
   }
 
   protected async withQueryLock<T>(
@@ -160,7 +155,7 @@ export class InboxHistory {
 
     type Page = {
       query: CacheQueryValue;
-      // Per-message pinnedByMe stay out of the shared cache because
+      // Per-message pin hints stay out of the shared cache because
       // they are account-specific. Reattach them on replay to skip
       // redundant pins. Absent when this page is reused from cache.
       pinnedByMe?: Map<string, boolean>;
@@ -186,7 +181,7 @@ export class InboxHistory {
               if (!firstPage) throw new GraffitiErrorCursorExpired("Cursor is stale");
               numSeen = 0;
             }
-            if (query?.generation && query.generation !== seenGeneration) {
+            if (query && query.generation !== seenGeneration) {
               return { query };
             }
 

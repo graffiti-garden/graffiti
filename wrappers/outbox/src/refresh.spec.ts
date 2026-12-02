@@ -6,7 +6,7 @@ import { polyfillNode } from "esbuild-plugin-polyfill-node";
 import { chromium } from "playwright";
 import { expect, test } from "vitest";
 
-test("leaving warns about pending posts, and Cache Storage recovers them after reload", async () => {
+test("flush warns before leaving, and Cache Storage recovers posts quietly during grace", async () => {
   const script = await build({
     stdin: {
       resolveDir: fileURLToPath(new URL("..", import.meta.url)),
@@ -14,11 +14,13 @@ test("leaving warns about pending posts, and Cache Storage recovers them after r
       import { GraffitiLocal } from "@graffiti-garden/implementation-local";
       import { GraffitiOutbox } from "./src/index";
       window.session = { actor: "did:local:reload-test" };
+      window.uploadBlocked = Promise.resolve();
       window.local = new GraffitiLocal({ continueBuffer: 0 });
       window.graffiti = new GraffitiOutbox({
         graffiti: local, gracePeriod: 60000,
         preparePost: async (...args) => ({ ...await local.preparePost(...args), bytes: new Uint8Array([1, 2, 3]) }),
         postPrepared: async (prepared, session) => {
+          await window.uploadBlocked;
           window.preparedBytes = Array.from(prepared.bytes);
           await local.postPrepared(prepared, session);
         },
@@ -49,6 +51,11 @@ test("leaving warns about pending posts, and Cache Storage recovers them after r
     browser = await chromium.launch();
     const context = await browser.newContext();
     const page = await context.newPage();
+    const warns = () => page.evaluate(() => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
     const address = server.address();
     if (!address || typeof address === "string")
       throw new Error("Missing test server address");
@@ -63,6 +70,11 @@ test("leaving warns about pending posts, and Cache Storage recovers them after r
         `local.get(${JSON.stringify(object)}, {}).then(() => false, () => true)`,
       ),
     ).toBe(true);
+    expect(await warns()).toBe(false);
+    await page.evaluate(`
+      window.uploadBlocked = new Promise(() => {});
+      void graffiti.flush(${JSON.stringify(object.url)}, session);
+    `);
     const [dialog] = await Promise.all([
       page.waitForEvent("dialog"),
       page.close({ runBeforeUnload: true }),
@@ -84,13 +96,7 @@ test("leaving warns about pending posts, and Cache Storage recovers them after r
         `graffiti.get(${JSON.stringify(object)}, {}, session)`,
       ),
     ).toEqual(object);
-    expect(
-      await page.evaluate(() => {
-        const event = new Event("beforeunload", { cancelable: true });
-        window.dispatchEvent(event);
-        return event.defaultPrevented;
-      }),
-    ).toBe(true);
+    expect(await warns()).toBe(false);
     await page.evaluate(
       `graffiti.flush(${JSON.stringify(object.url)}, session)`,
     );

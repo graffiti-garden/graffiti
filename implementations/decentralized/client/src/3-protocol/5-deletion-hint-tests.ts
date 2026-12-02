@@ -12,6 +12,22 @@ export function deletionHintTests() {
   describe("Verified deletion hints", () => {
     afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+    test.each([
+      { field: "announcement locations", metadata: { n: [] } },
+      { field: "deleted message ID", metadata: { t: "earlier-message" } },
+    ])("rejects obsolete $field metadata", async ({ metadata }) => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      // The migration removed these fields. An old announcement must no longer
+      // be accepted as either an ordinary object or a deletion hint.
+      original.message.m.m = dagCborEncode({ k: "original", ...metadata });
+      serveMessages(graffiti, [original.message]);
+      const read = vi.spyOn(graffiti.services.buckets, "get");
+      expect((await collectDiscovery(graffiti.discover([channel], {}))).entries)
+        .toEqual([{ error: expect.objectContaining({ message: "Invalid inbox message metadata" }), origin: inboxEndpoint }]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
     test("ignores hints for objects which were never verified", async () => {
       const graffiti = new ValidationGraffiti();
       const original = await graffiti.announcement("original");
@@ -129,6 +145,30 @@ export function deletionHintTests() {
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
     });
 
+    test("uses a matching original when an earlier verified copy omits channels", async () => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      const masked = { ...original.message, id: "masked", m: {
+        ...original.message.m, o: { ...original.message.m.o, channels: [] },
+      } };
+      // Learn a masked copy first, as a shared inbox would provide.
+      serveMessages(graffiti, [masked]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
+      await collectDiscovery(graffiti.discover([channel], {}));
+
+      // A later query matches the full author copy, but not the masked copy.
+      const schema = { properties: { channels: { contains: { const: channel } } } } as const;
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([original.message]));
+      const first = await collectDiscovery(graffiti.discover([channel], schema));
+      expect(first.entries).toEqual([{ object: original.message.m.o }]);
+
+      vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message)]));
+      read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
+      const deleted = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+      // The earlier masked copy must not suppress this query's tombstone.
+      expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+    });
+
     test("bounds deferred deletion checks without replaying healthy announcements", async () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
       const graffiti = new ValidationGraffiti();
@@ -168,6 +208,25 @@ export function deletionHintTests() {
       expect(moved.entries).toEqual([{ object: original.message.m.o }]);
       expect((await collectDiscovery(graffiti.discover([channel], {}, { refresh: false }))).entries)
         .toEqual([{ object: original.message.m.o }]);
+    });
+
+    test.each([false, true])("refresh keeps a live rotated key when the old key is gone (reverse order: %s)", async (reverse) => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      const rotated = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
+      serveMessages(graffiti, reverse ? [rotated, original.message] : [original.message, rotated]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
+      await graffiti.get<{}>(original.message.m.o.url, {});
+
+      // Both announcements were verified. Only the old key disappears, with
+      // no deletion hint. Its 404 must not hide the still-available copy.
+      read.mockImplementation(async (_endpoint, key) => {
+        if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
+        return original.bytes;
+      });
+      expect(await graffiti.get<{}>(original.message.m.o.url, {}, { refresh: true }))
+        .toEqual(original.message.m.o);
+      expect(await graffiti.get<{}>(original.message.m.o.url, {})).toEqual(original.message.m.o);
     });
 
     test("an unverified 404 is final without manufacturing a tombstone", async () => {
