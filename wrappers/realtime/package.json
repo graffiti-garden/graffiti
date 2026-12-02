@@ -64,6 +64,6 @@
     "typescript": "^7.0.2",
     "vitest": "^4.0.17",
     "@vitest/browser-playwright": "^4.0.17",
-    "playwright": "1.62.1"
+    "playwright": "1.65.1"
   }
 }

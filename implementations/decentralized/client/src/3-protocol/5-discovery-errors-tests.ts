@@ -229,7 +229,7 @@ export function discoveryErrorTests() {
 
       // Either half being lost must expire the cursor, rather than silently
       // dropping a retry or applying verification to unknown content.
-      caches(missing === "payload" ? "graffiti-inbox-messages-v2" : "graffiti-verification-state-v3").entries.clear();
+      caches(missing === "payload" ? "graffiti-inbox-messages-v3" : "graffiti-verification-state-v4").entries.clear();
       await expect(finishDiscovery(new ValidationGraffiti().continueDiscover<{}>(cursor)))
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
     });
@@ -247,7 +247,7 @@ export function discoveryErrorTests() {
         scope: null, inbox: inboxEndpoint, id: message.id,
         digest: expect.any(String), storageKey: message.id, status: "verified", verified: true,
       }]);
-      const cache = caches("graffiti-inbox-messages-v2");
+      const cache = caches("graffiti-inbox-messages-v3");
       expect(cache.entries.size).toBe(1);
       // Only the payload is lost. The surviving verification must remain
       // bound to its original body, even if a server later reuses the ID.
@@ -270,7 +270,7 @@ export function discoveryErrorTests() {
       const { message, bytes } = await graffiti.announcement("failed-write");
       serveMessages(graffiti, [message]);
       const read = vi.spyOn(graffiti.services.buckets, "get").mockRejectedValueOnce(new TypeError("Offline")).mockResolvedValue(bytes);
-      const write = caches("graffiti-verification-state-v3").put;
+      const write = caches("graffiti-verification-state-v4").put;
       write.mockRejectedValueOnce(new DOMException("Write failed", "QuotaExceededError"));
       const failed = await collectDiscovery(graffiti.discover<{}>([channel], {}));
       expect(write).toHaveBeenCalled();

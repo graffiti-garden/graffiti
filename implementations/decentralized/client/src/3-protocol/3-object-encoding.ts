@@ -40,6 +40,13 @@ import {
 // signal's group chat limit of 1000
 export const MAX_OBJECT_SIZE_BYTES = 32 * 1024;
 
+export interface EncodedObject<Schema extends JSONSchema = {}> {
+  object: GraffitiObject<Schema>;
+  tags: Uint8Array[];
+  objectBytes: Uint8Array;
+  allowedTickets?: Uint8Array[];
+}
+
 export class ObjectEncoding {
   constructor(
     protected readonly primitives: {
@@ -54,12 +61,7 @@ export class ObjectEncoding {
     partialObject: GraffitiPostObject<Schema>,
     actor: string,
     kind?: RecordKind,
-  ): Promise<{
-    object: GraffitiObject<Schema>;
-    tags: Uint8Array[];
-    objectBytes: Uint8Array;
-    allowedTickets: Uint8Array[] | undefined;
-  }> {
+  ): Promise<EncodedObject<Schema>> {
     // Clean out any undefineds
     partialObject = cleanUndefined(partialObject);
 
@@ -157,7 +159,7 @@ export class ObjectEncoding {
       object,
       tags,
       objectBytes,
-      allowedTickets,
+      ...(allowedTickets ? { allowedTickets } : {}),
     };
   }
 

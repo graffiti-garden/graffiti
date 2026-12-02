@@ -143,11 +143,10 @@ type MessageBase = infer_<typeof MessageBaseSchema>;
 export const INBOX_MESSAGE_ID_KEY = "id";
 export const INBOX_MESSAGE_MESSAGE_KEY = "m";
 export const PINNED_BY_ME_KEY = "p";
-// Strip legacy envelope fields so this client can precede the server upgrade.
 export const InboxMessageBaseSchema = object({
   [INBOX_MESSAGE_ID_KEY]: string(),
   [INBOX_MESSAGE_MESSAGE_KEY]: MessageBaseSchema,
-  // Absent on older servers and cached announcements.
+  // A response hint for the current account; omitted from cached announcements.
   [PINNED_BY_ME_KEY]: optional(boolean()),
 });
 export type InboxMessageBase = infer_<typeof InboxMessageBaseSchema>;
