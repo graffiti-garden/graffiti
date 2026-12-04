@@ -795,7 +795,7 @@ export class GraffitiDecentralized implements Graffiti {
     await this.storageBuckets.put(
       resolvedSession.storageBucket.serviceEndpoint,
       key,
-      new Uint8Array(await media.data.arrayBuffer()),
+      media.data,
       resolvedSession.storageBucket.token,
     );
 
@@ -877,16 +877,15 @@ export class GraffitiDecentralized implements Graffiti {
     }
     const storageBucketEndpoint = storageBucketService.serviceEndpoint;
 
-    const data = await this.storageBuckets.get(
+    const data = await this.storageBuckets.getBlob(
       storageBucketEndpoint,
       key,
       { maxBytes: size, cache: refresh ? "no-cache" : "default" },
+      type,
     );
 
-    const blob = new Blob([data.slice()], { type });
-
     return {
-      data: blob,
+      data,
       actor: object.actor,
       allowed: object.allowed,
     };
