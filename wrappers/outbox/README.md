@@ -17,6 +17,8 @@ publishing them to the persistent backend.
 [`flush`ing](https://api.graffiti.garden/classes/Graffiti.html#flush) a post or deletion will publish it immediately, bypassing the grace period. Flushing also gives feedback on the success or failure of the operation, which is useful for
 critical posts.
 
+Due to potential issues with timers when browser are not in view, the outbox also pauses automatic publication when the window is hidden. This prevents intended cancellations (e.g. in the [Realtime](../realtime) layer) from accidentally being published while the user is away. Returning to the window resumes the remaining delay.
+
 ```js
 import { GraffitiDecentralized } from "@graffiti-garden/implementation-decentralized";
 import { GraffitiOutbox } from "@graffiti-garden/wrapper-outbox";

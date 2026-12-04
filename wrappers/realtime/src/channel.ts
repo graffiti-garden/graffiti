@@ -1,6 +1,5 @@
 import {
   GraffitiObjectJSONSchema,
-  GraffitiErrorSchemaMismatch,
   compileGraffitiObjectSchema,
   isActorAllowedGraffitiObject,
   maskGraffitiObject,
@@ -8,139 +7,237 @@ import {
   type GraffitiObjectBase,
   type GraffitiSession,
 } from "@graffiti-garden/api";
-import { GraffitiRelay, joinTransport } from "./signaling.js";
+import { joinRoom, scale } from "@trystero-p2p/nostr";
+import { deleteAbandonedProofs, deleteProof, retainProof } from "./proofs.js";
 
 export type Change = { object: GraffitiObjectBase; tombstone?: true };
-type Peer = { actor?: string; ready: boolean; sending?: Promise<void> };
-const protocol = "graffiti-wrapper-realtime/v1";
+type Message = Change & { recipient: string | null };
+export interface GraffitiRealtimeOptions {
+  /** Nostr signaling relays. Omit to use Trystero's public relays. */
+  relayUrls?: string[];
+  /** STUN/TURN servers. Omit to use Trystero's default STUN servers. */
+  iceServers?: RTCIceServer[];
+}
 
-/**
- * One channel's direct Trystero connections. Graffiti authenticates each endpoint
- * once; the author then sends only the requesting actor's permitted object view.
- * Signaling goes through the underlying implementation, never through realtime.
- */
+type Proof = { object: GraffitiObjectBase; remove: () => Promise<void> };
+type Peer = {
+  userId: string;
+  proofs: Map<string, string>; // Proof URL -> verified actor.
+  syncing: boolean;
+  needsSync: boolean;
+  sending: boolean;
+};
+const protocol = "graffiti-wrapper-realtime/v2";
+
+/** One channel's transport and actor proofs, owned by one realtime wrapper. */
 export class Channel {
-  private relay: GraffitiRelay;
-  private room;
+  private transport;
+  private identities;
   private changes;
+  private bindings = new Map<string, Promise<Proof>>();
   private peers = new Map<string, Peer>();
   private closed = false;
 
   constructor(
-    graffiti: Graffiti,
-    readonly channel: string,
-    readonly session: GraffitiSession,
-    receive: (change: Change) => void,
-    private report: (error: unknown) => void,
-    current: () => Iterable<Change>,
+    private graffiti: Graffiti,
+    private channel: string,
+    private onChange: (change: Change, recipient: string | null) => void,
+    private onError: (error: unknown) => void,
+    options: GraffitiRealtimeOptions = {},
   ) {
-    this.relay = new GraffitiRelay(graffiti, session, report);
-    this.room = joinTransport({ appId: protocol, identity: "none", password: channel, relay: this.relay }, channel);
-    const identity = this.room.makeAction<null, string>("identity", { kind: "request" });
-    const ready = this.room.makeAction<null>("ready");
-    this.changes = this.room.makeAction<string>("objects");
+    this.transport = joinRoom({
+      appId: protocol,
+      identity: "none",
+      password: channel,
+      use: [scale()],
+      relayConfig: options.relayUrls ? { urls: options.relayUrls } : undefined,
+      rtcConfig: options.iceServers ? { iceServers: options.iceServers } : undefined,
+    }, `channel:${channel}`);
+    // Acknowledgements let us retry failed proof lookups, without queuing data.
+    this.identities = this.transport.makeAction<string[], null>("identities", { kind: "request" });
+    this.changes = this.transport.makeAction<Message>("objects");
     const validate = compileGraffitiObjectSchema(GraffitiObjectJSONSchema);
-    void validate.catch(report);
-    let binding: Promise<GraffitiObjectBase> | undefined;
-    identity.onRequest(async () => {
-      binding ??= this.room.getSelf().then(({ peerId, userId }) =>
-        this.relay.post({ protocol, peerId, userId }, []));
-      try { return (await binding).url; }
-      catch (error) { binding = undefined; throw error; }
-    });
-    this.room.onError(error => report(new Error(error.message, { cause: error })));
-
-    // Each endpoint acknowledges actor verification before either sends data.
-    // Otherwise the faster endpoint could lose its one-time catalog at the
-    // slower endpoint's receive gate. No frame queue is needed during setup.
-    const replay = async (peerId: string, peer: Peer) => {
-      const until = Date.now() + 1000;
-      for (const change of current()) {
-        if (this.closed || this.peers.get(peerId) !== peer || Date.now() >= until) break;
-        if (change.object.actor !== session.actor || !change.object.channels.includes(channel)) continue;
-        if (peer.sending) break; // Current live delivery takes priority over replay.
-        await this.deliver(change, peerId, peer);
-      }
-    };
-    ready.onMessage((_value, { peerId }) => {
+    void validate.catch(error => this.report(error));
+    this.transport.onError(error => this.report(new Error(error.message, { cause: error })));
+    this.identities.onRequest(async (urls, { peerId }) => {
       const peer = this.peers.get(peerId);
-      if (!peer || peer.ready || this.closed) return;
-      peer.ready = true;
-      if (peer.actor) void replay(peerId, peer).catch(report);
-    });
-
-    this.room.onPeerJoin(async ({ peerId, userId }) => {
-      const peer: Peer = { ready: false };
-      this.peers.set(peerId, peer);
-      // A connected transport is not yet an authenticated actor. Retry transient
-      // storage failures, but never accumulate live objects behind this lookup.
-      while (!this.closed && this.peers.get(peerId) === peer && !peer.actor) {
-        try {
-          const url = await identity.request(null, { target: peerId, timeoutMs: 5000 });
-          const object = await graffiti.get(url, {
-            properties: { value: {
-              properties: { protocol: { const: protocol }, peerId: { const: peerId }, userId: { const: userId } },
-              required: ["protocol", "peerId", "userId"],
-            } },
-          }, session);
-          if (this.closed || this.peers.get(peerId) !== peer) return;
-          peer.actor = object.actor;
-          void ready.send(null, { target: peerId }).catch(report);
-          // Replay only the short live window, never persistent history.
-          if (peer.ready) void replay(peerId, peer).catch(report);
-        } catch (error) {
-          if (this.closed || this.peers.get(peerId) !== peer) return;
-          report(error);
-          if (error instanceof GraffitiErrorSchemaMismatch) return;
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
+      if (!peer || !Array.isArray(urls) || !urls.every(url => typeof url === "string")) return null;
+      const proofs = new Map<string, string>();
+      for (const url of new Set(urls)) {
+        const actor = peer.proofs.get(url) ?? await this.verify(url, peerId, peer.userId);
+        proofs.set(url, actor);
       }
+      if (this.peers.get(peerId) !== peer) return null;
+      peer.proofs = proofs;
+      return null;
     });
-    this.room.onPeerLeave(({ peerId }) => this.peers.delete(peerId));
-    this.changes.onReceive(({ peerId }) => !!this.peers.get(peerId)?.actor && !this.closed);
-    this.changes.onMessage(async (text, { peerId }) => {
+    this.transport.onPeerJoin(({ peerId, userId }) => {
+      const peer: Peer = { userId, proofs: new Map(), syncing: false, needsSync: false, sending: false };
+      this.peers.set(peerId, peer);
+      void this.syncIdentities(peerId, peer);
+    });
+    this.transport.onPeerLeave(({ peerId }) => this.peers.delete(peerId));
+    this.changes.onMessage(async (message, { peerId }) => {
       try {
-        const actor = this.peers.get(peerId)?.actor;
-        if (!actor || this.closed) return;
-        const change = JSON.parse(text) as Change;
-        if (!(await validate)(change.object) || change.object.actor !== actor ||
+        const peer = this.peers.get(peerId);
+        if (!peer || this.closed) return;
+        const { recipient, ...change } = message;
+        if (recipient !== null && typeof recipient !== "string") return;
+        // Never trust a message's actor, recipient, or channel list merely
+        // because it arrived over an encrypted connection.
+        if (!(await validate)(change.object) ||
+            ![...peer.proofs.values()].includes(change.object.actor) ||
+            (recipient !== null && !this.bindings.has(recipient)) ||
             !change.object.channels.includes(channel) ||
             (change.tombstone !== undefined && change.tombstone !== true) ||
-            !isActorAllowedGraffitiObject(change.object, session)) return;
-        receive({ object: maskGraffitiObject(change.object, [channel], session.actor),
-          ...(change.tombstone ? { tombstone: true } : {}) });
-      } catch (error) { report(error); }
+            !isActorAllowedGraffitiObject(change.object, recipient ? { actor: recipient } : null)) return;
+        if (this.peers.get(peerId) === peer && !this.closed) this.receive(change, recipient);
+      } catch (error) {
+        this.report(error);
+      }
     });
   }
 
-  private async sendTo(change: Change, peerId: string, actor: string) {
-    if (this.closed || !isActorAllowedGraffitiObject(change.object, { actor })) return;
-    return this.changes.send(JSON.stringify({
-      object: maskGraffitiObject(change.object, [this.channel], actor),
-      ...(change.tombstone ? { tombstone: true } : {}),
-    }), { target: peerId });
+  private recipients(change: Change, actors: Iterable<string>) {
+    const restricted = Array.isArray(change.object.allowed);
+    const recipients: (string | null)[] = restricted ? [] : [null];
+    for (const actor of new Set(actors)) {
+      // Public readers share one masked view. The author also gets its full view.
+      if ((restricted || actor === change.object.actor) &&
+          isActorAllowedGraffitiObject(change.object, { actor })) recipients.push(actor);
+    }
+    return recipients;
   }
 
-  private deliver(change: Change, peerId: string, peer: Peer) {
-    const sending = this.sendTo(change, peerId, peer.actor!).catch(error => {
-      if (!this.closed) this.report(error);
-    }).finally(() => { if (peer.sending === sending) peer.sending = undefined; });
-    return peer.sending = sending;
+  private report(error: unknown) {
+    if (!this.closed) this.onError(error);
   }
 
-  /** Delivery runs independently of the durable local write acknowledgment. */
-  send(change: Change) {
-    for (const [peerId, peer] of this.peers) {
-      // No queue behind verification or a slow connection. New live changes
-      // resume as soon as this peer drains; durable delivery belongs to storage.
-      if (peer.actor && peer.ready && !peer.sending) void this.deliver(change, peerId, peer);
+  // Graffiti verifies ownership; the proof binds that actor to this connection.
+  private async verify(url: string, peerId: string, userId: string) {
+    const object = await this.graffiti.get(url, {
+      properties: {
+        value: {
+          properties: {
+            protocol: { const: protocol },
+            channel: { const: this.channel },
+            peerId: { const: peerId },
+            userId: { const: userId },
+          },
+          required: ["protocol", "channel", "peerId", "userId"],
+        },
+      },
+    });
+    return object.actor;
+  }
+
+  authenticate(session: GraffitiSession) {
+    if (this.closed || this.bindings.has(session.actor)) return;
+    const proof = this.publish(session);
+    this.bindings.set(session.actor, proof);
+    // Cleanup is independent of connecting: a failed delete can be retried on
+    // the next join, and other tabs' proofs remain protected by their locks.
+    void deleteAbandonedProofs(this.graffiti, this.channel, session).catch(error => this.report(error));
+    void proof.then(() => {
+      for (const [id, peer] of this.peers) void this.syncIdentities(id, peer);
+    }).catch(error => {
+      if (this.bindings.get(session.actor) === proof) this.bindings.delete(session.actor);
+      this.report(error);
+    });
+  }
+
+  private async publish(session: GraffitiSession) {
+    const graffiti = this.graffiti;
+    const { peerId, userId } = await this.transport.getSelf();
+    const object = await graffiti.post({ value: { protocol, channel: this.channel, peerId, userId }, channels: [] }, session);
+    const release = await retainProof(object, this.channel).catch(error => {
+      this.report(error);
+      return () => {};
+    });
+    try {
+      await graffiti.flush(object.url, session);
+    } catch (error) {
+      release();
+      await deleteProof(graffiti, object.url, session).catch(() => {});
+      throw error;
+    }
+    return {
+      object,
+      remove: async () => {
+        release();
+        await deleteProof(graffiti, object.url, session);
+      },
+    };
+  }
+
+  forget(actor: string) {
+    const proof = this.bindings.get(actor);
+    if (!proof) return;
+    this.bindings.delete(actor);
+    const cleanup = proof.then(proof => proof.remove()).catch(error => this.report(error));
+    for (const [id, peer] of this.peers) void this.syncIdentities(id, peer);
+    return cleanup;
+  }
+
+  private async syncIdentities(peerId: string, peer: Peer) {
+    peer.needsSync = true;
+    if (peer.syncing || this.closed) return;
+    peer.syncing = true;
+    // Coalesce changes while a proof is being published or verified. Failed
+    // lookups retry only while this peer remains connected.
+    while (!this.closed && this.peers.get(peerId) === peer && peer.needsSync) {
+      peer.needsSync = false;
+      try {
+        const proofs = await Promise.all(this.bindings.values());
+        if (this.closed || this.peers.get(peerId) !== peer) break;
+        await this.identities.request(proofs.map(({ object }) => object.url), { target: peerId, timeoutMs: 5000 });
+      } catch (error) {
+        if (this.closed || this.peers.get(peerId) !== peer) break;
+        this.report(error);
+        peer.needsSync = true;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+    peer.syncing = false;
+  }
+
+  private receive(change: Change, recipient: string | null) {
+    this.onChange({ ...change, object: maskGraffitiObject(change.object, [this.channel], recipient) }, recipient);
+  }
+
+  private async deliver(change: Change, peerId: string, peer: Peer) {
+    if (this.closed || this.peers.get(peerId) !== peer || peer.sending) return;
+    peer.sending = true;
+    try {
+      // Author authentication is enforced on receipt. Only recipient proofs are
+      // needed here, to avoid sending private data to an unauthenticated actor.
+      for (const recipient of this.recipients(change, peer.proofs.values())) {
+        const object = maskGraffitiObject(change.object, [this.channel], recipient);
+        await this.changes.send({ object, tombstone: change.tombstone, recipient }, { target: peerId });
+      }
+    } catch (error) {
+      this.report(error);
+    } finally {
+      peer.sending = false;
     }
   }
 
+  send(change: Change) {
+    if (this.closed) return;
+    // The backend already authenticated this write. Deliver its author view
+    // locally even while the proof needed by remote peers is still publishing.
+    const actors = [change.object.actor, ...this.bindings.keys()];
+    for (const recipient of this.recipients(change, actors)) this.receive(change, recipient);
+    for (const [id, peer] of this.peers) void this.deliver(change, id, peer);
+  }
+
   async close() {
+    if (this.closed) return;
     this.closed = true;
     this.peers.clear();
-    try { await this.room.leave(); }
-    finally { await this.relay.close(); }
+    await Promise.all([
+      this.transport.leave(),
+      ...[...this.bindings.keys()].map(actor => this.forget(actor)),
+    ]);
   }
 }

@@ -30,6 +30,7 @@ function fixture(answer: GuardAnswer = { logout: "site" }) {
   const implementation = {
     sessionEvents: events,
     post: vi.fn(async object => object),
+    discover: vi.fn<Graffiti["discover"]>(async function* () { return { cursor: "next" }; }),
     logout: vi.fn<Graffiti["logout"]>(async (session, options) => {
       events.dispatchEvent(new CustomEvent("logout", {
         detail: { actor: session.actor, state: options?.state },
@@ -60,6 +61,73 @@ function fixture(answer: GuardAnswer = { logout: "site" }) {
 }
 
 describe("site logout", () => {
+  it.each(["child", "root", "clear"] as const)("notifies on the next authenticated call after %s login is revoked", async target => {
+    const f = fixture();
+    const access = new LoginAccess(f.saved);
+    const source = sourceFromContext(origin, { source: target === "child" ? [chat, room] : [] });
+    try {
+      // Consent may change for any reason. No storage event is required.
+      if (target === "clear") access.clear("alice");
+      else access.revoke("alice", source);
+      expect(Object.values(f.seen).flat()).toEqual([]);
+      await expect(f.child.graffiti.post({ value: {}, channels: [] }, { actor: "alice" }))
+        .rejects.toBeInstanceOf(GraffitiErrorForbidden);
+      expect(f.seen.child).toEqual([{ actor: "alice", state: undefined }]);
+      for (const name of ["root", "parent", "sibling"]) {
+        expect(f.seen[name]).toEqual(target === "child" ? [] : [{ actor: "alice", state: undefined }]);
+      }
+      // Stale repeated calls do not repeat the child's logout or end other logins.
+      await expect(f.child.graffiti.post({ value: {}, channels: [] }, { actor: "alice" }))
+        .rejects.toBeInstanceOf(GraffitiErrorForbidden);
+      expect(f.seen.child).toHaveLength(1);
+      expect(f.implementation.logout).not.toHaveBeenCalled();
+      await expect(f.child.graffiti.post({ value: {}, channels: [] }, { actor: "bob" })).resolves.toBeDefined();
+    } finally { f.destroy(); }
+  });
+
+  it("notifies when login is lost while an authenticated discovery is waiting", async () => {
+    const f = fixture();
+    const ready = Promise.withResolvers<void>();
+    vi.mocked(f.implementation.discover).mockImplementation(async function* () {
+      await ready.promise;
+      yield { object: {
+        actor: "alice", url: "graffiti:private", value: {}, channels: [], allowed: [],
+      } };
+      return { cursor: "next" };
+    });
+    const next = f.child.graffiti.discover([], {}, { session: { actor: "alice" } }).next();
+    try {
+      await vi.waitFor(() => expect(f.implementation.discover).toHaveBeenCalledOnce());
+      f.access.clear("alice");
+      ready.resolve();
+      await expect(next).resolves.toEqual({ done: true, value: { cursor: "next" } });
+      expect(f.seen.child).toEqual([{ actor: "alice", state: undefined }]);
+    } finally { ready.resolve(); f.destroy(); }
+  });
+
+  it("forwards an implementation logout such as an expired token to all visible sites", () => {
+    const f = fixture();
+    try {
+      f.implementation.sessionEvents.dispatchEvent(new CustomEvent("logout", {
+        detail: { actor: "alice" },
+      }));
+      for (const logouts of Object.values(f.seen)) expect(logouts).toEqual([{ actor: "alice" }]);
+      expect(f.access.allows("alice", sourceFromContext(origin, {}))).toBe(false);
+      expect(f.access.allows("bob", sourceFromContext(origin, {}))).toBe(true);
+    } finally { f.destroy(); }
+  });
+
+  it("does not treat an ordinary permission denial as a logout", async () => {
+    const f = fixture(false);
+    try {
+      await expect(f.child.graffiti.post({ value: { "confirm with guard": true }, channels: [] }, { actor: "alice" }))
+        .rejects.toBeInstanceOf(GraffitiErrorForbidden);
+      expect(f.ask).toHaveBeenCalledOnce();
+      expect(Object.values(f.seen).flat()).toEqual([]);
+      expect(f.access.allows("alice", sourceFromContext(origin, { source: [chat, room] }))).toBe(true);
+    } finally { f.destroy(); }
+  });
+
   it.each(["site", "device"] as const)("allows %s logout from a blocked site without loading data permissions", async (logout) => {
     const f = fixture({ logout });
     const child = sourceFromContext(origin, { source: [chat, room] });

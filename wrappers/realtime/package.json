@@ -21,6 +21,7 @@
   },
   "files": [
     "src",
+    "examples",
     "dist",
     "README.md",
     "LICENSE"
@@ -50,7 +51,7 @@
   },
   "dependencies": {
     "@graffiti-garden/wrapper-runtime-types": "^0.2.2",
-    "@trystero-p2p/core": "0.27.0"
+    "@trystero-p2p/nostr": "0.27.0"
   },
   "peerDependencies": {
     "@graffiti-garden/api": "^1.6.0"
@@ -58,12 +59,15 @@
   "devDependencies": {
     "@graffiti-garden/api": "^1.6.0",
     "@graffiti-garden/implementation-local": "^1.6.0",
+    "@trystero-p2p/core": "0.27.0",
     "@types/node": "^26.6.2",
+    "@types/ws": "^8.18.2",
+    "@vitest/browser-playwright": "^4.0.17",
     "esbuild": "^0.28.2",
+    "playwright": "1.65.1",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vitest": "^4.0.17",
-    "@vitest/browser-playwright": "^4.0.17",
-    "playwright": "1.65.1"
+    "ws": "^8.23.1"
   }
 }

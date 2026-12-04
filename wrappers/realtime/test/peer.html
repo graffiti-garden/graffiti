@@ -1,0 +1,4 @@
+<!doctype html><title>Realtime test peer</title>
+<!-- These are independent peers, not Vitest runner frames. Use native imports. -->
+<script>globalThis.__vitest_browser_runner__ = { wrapDynamicImport: factory => factory() };</script>
+<script type="module" src="/test/peer.ts"></script>

@@ -2,10 +2,14 @@ import { playwright } from "@vitest/browser-playwright";
 import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
 
+import { testRelay } from "./test/relay.mts";
+
 export default defineConfig({
-  // Local's browser bundle includes the Node shims required by PouchDB.
+  plugins: [testRelay()],
+  // Use one copy of the API (including error classes), and PouchDB's browser build.
   resolve: { alias: {
-    "@graffiti-garden/implementation-local": fileURLToPath(new URL("../../implementations/local/dist/browser/index.js", import.meta.url)),
+    "pouchdb": fileURLToPath(new URL("../../node_modules/pouchdb/dist/pouchdb.js", import.meta.url)),
+    "@graffiti-garden/implementation-local": fileURLToPath(new URL("../../implementations/local/src/index.ts", import.meta.url)),
   } },
   test: {
     include: ["test/**/*.spec.ts"],
@@ -13,6 +17,7 @@ export default defineConfig({
     browser: {
       enabled: true,
       headless: true,
+      screenshotFailures: false,
       provider: playwright(),
       instances: [{ browser: "chromium" }],
     },

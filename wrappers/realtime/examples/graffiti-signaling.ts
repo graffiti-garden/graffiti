@@ -1,3 +1,5 @@
+// Historical example, not a fallback: Graffiti signaling requires a session
+// to publish discovery records, so it cannot serve anonymous participants.
 import type {
   Graffiti,
   GraffitiObjectBase,
@@ -13,6 +15,7 @@ import {
 
 export const PROTOCOL = "graffiti-realtime/v1";
 const SIGNAL_TTL = 120_000;
+const MAX_POLL_INTERVAL = 4000;
 const signalSchema = () =>
   ({
     properties: {
@@ -35,7 +38,7 @@ export class GraffitiRelay {
     string,
     ReturnType<typeof setTimeout> | undefined
   >();
-  private subscriptions = new Set<() => void>();
+  private subscriptions = new Map<() => void, () => void>();
 
   constructor(
     private graffiti: Graffiti,
@@ -68,6 +71,7 @@ export class GraffitiRelay {
   }
 
   async publish(topic: string, message: StrategyMessage) {
+    this.wake();
     try {
       // Topic strategies exchange JSON; Graffiti performs serialization.
       await this.post(
@@ -85,8 +89,13 @@ export class GraffitiRelay {
     }
   }
 
+  /** Connection activity resumes fast polling without starting a second poll. */
+  wake() {
+    for (const wake of this.subscriptions.values()) wake();
+  }
+
   subscribe(
-    topic: string,
+    topics: string[],
     receive: (topic: string, message: StrategyMessage) => unknown,
   ) {
     if (this.closed) return () => {};
@@ -94,6 +103,8 @@ export class GraffitiRelay {
     let cursor: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let iterator: GraffitiObjectStream<SignalSchema> | undefined;
+    let polling = false;
+    let interval = 0;
     const stop = () => {
       stopped = true;
       clearTimeout(timer);
@@ -101,17 +112,18 @@ export class GraffitiRelay {
       void iterator?.return({ cursor: "" }).catch(this.report);
     };
     const poll = async () => {
-      // Graffiti paces continuation. Yield a task between pages, without adding
-      // another second to every step of the signaling handshake.
-      let delay = 0;
+      polling = true;
+      const started = Date.now();
+      interval = Math.min(interval * 2 || 1000, MAX_POLL_INTERVAL);
       try {
+        // Signals are public (SDP is encrypted by Trystero). Reading them needs
+        // no session or personal-inbox query; publishing still authenticates.
         iterator =
           cursor !== undefined
-            ? this.graffiti.continueDiscover<SignalSchema>(cursor, this.session)
+            ? this.graffiti.continueDiscover<SignalSchema>(cursor)
             : this.graffiti.discover<SignalSchema>(
-                [`realtime:${topic}`],
+                topics.map(topic => `realtime:${topic}`),
                 signalSchema(),
-                this.session,
               );
         while (!stopped) {
           const next = await iterator.next();
@@ -121,19 +133,24 @@ export class GraffitiRelay {
             break;
           }
           if (next.value.error) {
+            interval = MAX_POLL_INTERVAL;
             this.report(next.value.error);
             continue;
           }
           if (next.value.tombstone) continue;
           const value = next.value.object.value;
           if (value.expires <= Date.now()) continue;
+          interval = 0;
           // Finish processing an SDP message before delivering the next signal.
           // Trystero's async decryption can otherwise let a candidate overtake it.
-          await Promise.resolve()
-            .then(() => {
-              if (!stopped) return receive(topic, value.payload);
-            })
-            .catch(this.report);
+          for (const topic of topics) {
+            if (!next.value.object.channels.includes(`realtime:${topic}`)) continue;
+            await Promise.resolve()
+              .then(() => {
+                if (!stopped) return receive(topic, value.payload);
+              })
+              .catch(this.report);
+          }
         }
       } catch (error) {
         if (stopped) return;
@@ -142,16 +159,21 @@ export class GraffitiRelay {
           error instanceof Error &&
           error.name === "GraffitiErrorCursorExpired"
         ) {
-          delay = 0;
+          interval = 0;
         } else {
-          delay = 5000;
+          interval = MAX_POLL_INTERVAL;
           this.report(error);
         }
       } finally {
-        if (!stopped) timer = setTimeout(() => void poll(), delay);
+        polling = false;
+        // Count time already spent in the underlying call, including its backoff.
+        if (!stopped) timer = setTimeout(() => void poll(), Math.max(0, interval - (Date.now() - started)));
       }
     };
-    this.subscriptions.add(stop);
+    this.subscriptions.set(stop, () => {
+      interval = 0;
+      if (!polling && !stopped) { clearTimeout(timer); void poll(); }
+    });
     void poll();
     return stop;
   }
@@ -161,6 +183,7 @@ export class GraffitiRelay {
     if (!this.records.delete(url)) return;
     try {
       await this.graffiti.delete(url, this.session);
+      await this.graffiti.flush(url, this.session);
     } catch (error) {
       // A failed explicit flush may already have discarded its pending post.
       if (!(error instanceof Error) || error.name !== "GraffitiErrorNotFound")
@@ -170,7 +193,7 @@ export class GraffitiRelay {
 
   async close() {
     this.closed = true;
-    for (const stop of this.subscriptions) stop();
+    for (const stop of this.subscriptions.keys()) stop();
     await Promise.all([...this.records.keys()].map((url) => this.remove(url)));
   }
 }
@@ -182,7 +205,11 @@ export function joinTransport(config: Config, channel: string) {
   // Each room instance gets a fresh endpoint and signaling inbox.
   return createTopicStrategy<GraffitiRelay, Config>({
     init: ({ relay }) => relay,
-    subscribeTopic: (relay, topic, receive) => relay.subscribe(topic, receive),
+    // Trystero registers self, then root. Graffiti can read both addresses in
+    // one query, so start a single subscription when root is registered.
+    subscribeTopic: (relay, _topic, receive, context) => context.kind === "root"
+      ? relay.subscribe([context.rootTopic, context.selfTopic], receive)
+      : () => {},
     publishTopic: (relay, topic, message) => relay.publish(topic, message),
   })(config, channel);
 }

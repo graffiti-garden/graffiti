@@ -80,6 +80,121 @@ describe("Outbox", () => {
     };
   }
 
+  function observeVisibility(hidden = false) {
+    const document = Object.assign(new EventTarget(), { hidden });
+    vi.stubGlobal("document", document);
+    return (hidden: boolean) => {
+      document.hidden = hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+  }
+
+  test("visibility changes preserve each write's remaining grace and warning deadline", async () => {
+    const hide = observeVisibility();
+    const { graffiti, local, postPrepared } = setup();
+    const warns = await observeUnload(local);
+    const first = await graffiti.post({ value: { n: 1 }, channels: [] }, session);
+    await vi.advanceTimersByTimeAsync(500);
+    hide(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const second = await graffiti.post({ value: { n: 2 }, channels: [] }, session);
+    local.sessionEvents.dispatchEvent(new CustomEvent("login", { detail: { session } }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(postPrepared).not.toHaveBeenCalled();
+    expect(warns()).toBe(false);
+
+    hide(false);
+    await vi.advanceTimersByTimeAsync(200);
+    hide(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    hide(false);
+    const secondDue = Date.now() + 800;
+    await vi.advanceTimersByTimeAsync(299);
+    expect(postPrepared).not.toHaveBeenCalled();
+    expect(warns()).toBe(false);
+    // The warning uses the same paused clock even before the timer can run.
+    vi.setSystemTime(Date.now() + 1);
+    expect(warns()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(postPrepared).toHaveBeenCalledOnce());
+    await graffiti.flush(first.url, session);
+    expect(warns()).toBe(false); // The second post still has grace remaining.
+    await vi.advanceTimersByTimeAsync(secondDue - Date.now() - 1);
+    expect(postPrepared).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(postPrepared).toHaveBeenCalledTimes(2));
+    await graffiti.flush(second.url, session);
+    expect(warns()).toBe(false);
+  });
+
+  test("a page opened hidden can flush or cancel without waiting for visibility", async () => {
+    const hide = observeVisibility(true);
+    const { graffiti, local, postPrepared, cacheName } = setup();
+    const warns = await observeUnload(local);
+    const first = await graffiti.post({ value: { n: 1 }, channels: [] }, session);
+    const second = await graffiti.post({ value: { n: 2 }, channels: [] }, session);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(postPrepared).not.toHaveBeenCalled();
+    expect(warns()).toBe(false);
+    await graffiti.delete(first, session);
+    const upload = Promise.withResolvers<void>();
+    postPrepared.mockImplementationOnce(async (...args) => {
+      await upload.promise;
+      await local.postPrepared(...args);
+    });
+    const flushing = graffiti.flush(second.url, session);
+    expect(warns()).toBe(true);
+    await vi.waitFor(() => expect(postPrepared).toHaveBeenCalledOnce());
+    upload.resolve();
+    await flushing;
+    expect(warns()).toBe(false);
+    expect(await new OutboxStore(cacheName).all()).toEqual([]);
+    hide(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(postPrepared).toHaveBeenCalledOnce();
+  });
+
+  test("cursor-style post/delete stays bounded throughout a long hidden period", async () => {
+    const hide = observeVisibility();
+    const { graffiti, postPrepared, cacheName } = setup();
+    const store = new OutboxStore(cacheName);
+    let previous = await graffiti.post({ value: { x: 0 }, channels: ["game"] }, session);
+    hide(true);
+    for (let x = 1; x <= 64; x++) {
+      // Sparse background execution: many days pass without consuming grace.
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      const next = await graffiti.post({ value: { x }, channels: ["game"] }, session);
+      expect(await store.all()).toHaveLength(2);
+      await graffiti.delete(previous, session);
+      expect(await store.all()).toHaveLength(1);
+      previous = next;
+    }
+    expect(postPrepared).not.toHaveBeenCalled();
+    await graffiti.delete(previous, session);
+    hide(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(postPrepared).not.toHaveBeenCalled();
+    expect(await store.all()).toEqual([]);
+  });
+
+  test("a queued deletion resumes after its remaining grace", async () => {
+    const hide = observeVisibility();
+    const { graffiti, local } = setup();
+    const object = await local.post({ value: {}, channels: [] }, session);
+    const remove = vi.spyOn(local, "delete");
+    await graffiti.delete(object, session);
+    await vi.advanceTimersByTimeAsync(500);
+    hide(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(remove).not.toHaveBeenCalled();
+    hide(false);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(remove).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce());
+    await graffiti.flush(object.url, session);
+  });
+
   test("short-lived posts do not warn during preparation, grace, or cancellation", async () => {
     const { graffiti, local, preparePost, postPrepared } = setup();
     const warns = await observeUnload(local);

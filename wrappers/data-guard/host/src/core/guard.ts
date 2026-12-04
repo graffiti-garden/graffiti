@@ -49,6 +49,8 @@ export class Guard {
   private previousAuthorization = Promise.resolve();
   private readonly itemReads = new Set<string>();
   private readonly queue: GuardQueueStatus = { pending: 0, events: new EventTarget() };
+  /** Notify the wrapper when a check finds that this site's login was revoked. */
+  onLoginRequired?: (actor: string) => void;
 
   constructor(
     private readonly graffiti: Graffiti,
@@ -241,6 +243,7 @@ export class Guard {
 
   private requireLogin(source: Source, actor: string) {
     if (this.loginAccess && !this.loginAccess.allows(actor, source)) {
+      this.onLoginRequired?.(actor);
       throw new GraffitiErrorForbidden("Log in to use your account on this site.");
     }
   }

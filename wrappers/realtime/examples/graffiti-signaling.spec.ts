@@ -4,7 +4,7 @@ import {
   GraffitiErrorNotFound,
 } from "@graffiti-garden/api";
 import { localGraffiti } from "../test/graffiti-local.js";
-import { GraffitiRelay, PROTOCOL } from "./signaling.js";
+import { GraffitiRelay, PROTOCOL } from "./graffiti-signaling.js";
 
 const session = { actor: "did:example:alice" };
 
@@ -12,6 +12,7 @@ describe("Graffiti signaling", () => {
   const relays: GraffitiRelay[] = [];
   const databases: Awaited<ReturnType<typeof localGraffiti>>[] = [];
   afterEach(async () => {
+    vi.useRealTimers();
     await Promise.all(relays.splice(0).map((relay) => relay.close()));
     await Promise.all(
       databases.splice(0).map((database) => database.dispose()),
@@ -46,7 +47,7 @@ describe("Graffiti signaling", () => {
       { value: { unrelated: true }, channels: ["realtime:root"] },
       session,
     );
-    relay.subscribe("root", receive);
+    relay.subscribe(["root"], receive);
     await relay.publish("root", { peerId: "other" });
     await vi.waitFor(
       () =>
@@ -62,7 +63,7 @@ describe("Graffiti signaling", () => {
     const { relay, graffiti, report } = await setup();
     const receive = vi.fn();
     await relay.publish("root", "presence");
-    relay.subscribe("root", receive);
+    relay.subscribe(["root"], receive);
     await vi.waitFor(() =>
       expect(receive).toHaveBeenCalledWith("root", "presence"),
     );
@@ -77,6 +78,53 @@ describe("Graffiti signaling", () => {
     expect(report).not.toHaveBeenCalled();
   });
 
+  it("reads announcement and personal topics together and routes each signal", async () => {
+    const { relay, graffiti, report } = await setup();
+    await relay.publish("root", "announcement");
+    await relay.publish("self", "offer");
+    await relay.publish("someone-else", "unrelated");
+    const discover = vi.spyOn(graffiti, "discover");
+    const receive = vi.fn();
+    relay.subscribe(["root", "self"], receive);
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(2));
+    expect(receive).toHaveBeenCalledWith("root", "announcement");
+    expect(receive).toHaveBeenCalledWith("self", "offer");
+    expect(discover).toHaveBeenCalledExactlyOnceWith(
+      ["realtime:root", "realtime:self"], expect.anything(),
+    );
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it("backs off quiet polling to four seconds, counts read time, and wakes without overlapping polls", async () => {
+    const { relay, graffiti } = await setup();
+    vi.useFakeTimers();
+    const start = Date.now(), starts: number[] = [];
+    let active = 0, maximum = 0;
+    // Model one second of underlying I/O/backoff; no signaling data is needed.
+    const read = async function* () {
+      starts.push(Date.now() - start);
+      maximum = Math.max(maximum, ++active);
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      active--;
+      return { cursor: "next" };
+    };
+    vi.spyOn(graffiti, "discover").mockImplementation(read);
+    const continuation = vi.spyOn(graffiti, "continueDiscover").mockImplementation(read);
+    relay.subscribe(["root", "self"], () => {});
+    await vi.advanceTimersByTimeAsync(11_001);
+    expect(starts).toEqual([0, 1001, 3001, 7001, 11_001]);
+    relay.wake(); // The poll at 11s is still in flight.
+    expect(starts).toHaveLength(5);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(starts.at(-1)).toBe(12_002);
+    expect(maximum).toBe(1);
+    expect(continuation.mock.calls.every(args => args.length === 1)).toBe(true);
+    await relay.close();
+    const count = starts.length;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(starts).toHaveLength(count);
+  });
+
   it("continues past an individual provider error", async () => {
     const { relay, graffiti, report } = await setup();
     const receive = vi.fn();
@@ -89,7 +137,7 @@ describe("Graffiti signaling", () => {
       return yield* discover<{}>(...args);
     } as typeof graffiti.discover;
     await relay.publish("root", "available elsewhere");
-    relay.subscribe("root", receive);
+    relay.subscribe(["root"], receive);
     await vi.waitFor(() =>
       expect(receive).toHaveBeenCalledWith("root", "available elsewhere"),
     );
@@ -106,7 +154,7 @@ describe("Graffiti signaling", () => {
       throw error;
     };
     await relay.publish("root", "recovered");
-    relay.subscribe("root", receive);
+    relay.subscribe(["root"], receive);
     await vi.waitFor(
       () => expect(receive).toHaveBeenCalledWith("root", "recovered"),
       { timeout: 7000 },
@@ -178,7 +226,7 @@ describe("Graffiti signaling", () => {
         delivered.resolve();
       }
     });
-    const stop = relay.subscribe("peer", receive);
+    const stop = relay.subscribe(["peer"], receive);
     await started.promise;
     // Let all independently scheduled callbacks run while offer processing waits.
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -227,7 +275,7 @@ describe("Graffiti signaling", () => {
         finished.resolve();
       }
     } as typeof graffiti.discover;
-    relay.subscribe("root", receive);
+    relay.subscribe(["root"], receive);
     await relay.close();
     pending.resolve();
     await finished.promise;

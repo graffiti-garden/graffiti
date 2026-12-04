@@ -1,10 +1,11 @@
 ---
 "@graffiti-garden/realtime": minor
-"@graffiti-garden/implementation-local": patch
+"@graffiti-garden/wrapper-outbox": patch
+"@graffiti-garden/implementation-decentralized": patch
 ---
 
-Replace the experimental RealtimeRoom extra with the GraffitiRealtime wrapper, published under the same package name. Ordinary Graffiti object methods use authenticated Trystero peers for frequent live activity while the supplied implementation owns persistence and flush. One-off and anonymous reads continue through storage. Media operations delegate unchanged to the underlying implementation.
+Replace the experimental RealtimeRoom extra with the GraffitiRealtime wrapper, published under the same package name. Frequent Graffiti object operations share live updates through Trystero, with Nostr signaling, anonymous public discovery, and Graffiti proofs for actor authentication. Use Trystero's default servers or configure relays and ICE servers. Persistence, flush, and media operations remain with the supplied implementation.
 
-Keep live history, cursors, and idle rooms short-lived and bounded. Wake continuous discovery on changes and pace empty polls for Vue autopoll. Use Graffiti signaling with explicit flushes, retry actor verification, and acknowledge readiness before sending live objects. Include a minimal Vue cursor demo and tests over Local and real Trystero connections.
+Keep live updates, cursors, and idle rooms short-lived and bounded. Pace empty polls for Vue autopoll and reduce storage polling during realtime activity. Clean up actor proofs on leave and after abandoned pages. Include a Vue cursor demo, API conformance tests, real Trystero connection tests, and Graffiti signaling as an unused example.
 
-Keep concurrent Local publications after a discovery snapshot's cutoff in its continuation, so fast polling does not deliver them twice.
+Pause the outbox's remaining grace period while the page is hidden, without delaying explicit flushes. Propagate expired or revoked sessions from decentralized discovery, and avoid repeating remote cleanup for cached tombstones.
