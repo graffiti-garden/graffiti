@@ -29,6 +29,7 @@
   "scripts": {
     "check": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "vitest run",
+    "migrate:bucket": "esbuild migrations/migrate-bucket.ts --bundle --platform=node --format=cjs --outfile=dist/migrate-bucket.cjs && node dist/migrate-bucket.cjs",
     "test:watch": "vitest --watch",
     "test:coverage": "vitest --coverage",
     "build:types": "tsc --declaration --emitDeclarationOnly",
@@ -62,6 +63,7 @@
     "@noble/ed25519": "^3.1.0",
     "@noble/hashes": "2.4",
     "did-resolver": "^5.0.1",
+    "jose": "6.2.10",
     "js-cookie": "^3.0.8",
     "openid-client": "^6.8.4",
     "plc-did-resolver": "^1.0.0",

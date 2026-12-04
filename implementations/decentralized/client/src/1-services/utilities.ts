@@ -1,3 +1,5 @@
+import { base64url } from "jose";
+import { decode } from "@ipld/dag-cbor";
 import {
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
@@ -33,10 +35,38 @@ export class GraffitiErrorUnauthorized extends Error {
   }
 }
 
-export async function fetchWithErrorHandling(
-  ...args: Parameters<typeof fetch>
-) {
-  const response = await fetch(...args);
+export const OWNER_AUTHORIZATION_PREFIX = "ga1.";
+
+export function ownerAuthorization(auth: string) {
+  if (!auth.startsWith(OWNER_AUTHORIZATION_PREFIX)) throw new GraffitiErrorUnauthorized("Sign in again to authorize encrypted bucket storage");
+  let parts: unknown;
+  try {
+    parts = decode(base64url.decode(auth.slice(OWNER_AUTHORIZATION_PREFIX.length)));
+  } catch {
+    throw new GraffitiErrorUnauthorized("Invalid bucket authorization");
+  }
+  if (!Array.isArray(parts) || parts.length !== 2 || typeof parts[0] !== "string" ||
+    !(parts[1] instanceof Uint8Array) || parts[1].length !== 65) throw new GraffitiErrorUnauthorized("Invalid bucket authorization");
+  return { bearer: parts[0], publicBytes: parts[1] as Uint8Array<ArrayBuffer> };
+}
+
+export function bearerToken(auth: string) {
+  return auth.startsWith(OWNER_AUTHORIZATION_PREFIX) ? ownerAuthorization(auth).bearer : auth;
+}
+
+export class ServiceConflict extends Error {}
+
+export async function fetchWithErrorHandling(input: RequestInfo | URL, init?: RequestInit) {
+  const source = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+  if (source) {
+    const headers = new Headers(source);
+    const token = /^Bearer +(.+)$/i.exec(headers.get("Authorization") ?? "")?.[1];
+    if (token?.startsWith(OWNER_AUTHORIZATION_PREFIX)) {
+      headers.set("Authorization", "Bearer " + bearerToken(token));
+      init = { ...init, headers };
+    }
+  }
+  const response = await fetch(input, init);
 
   if (!response.ok) {
     let errorText: string;
@@ -52,6 +82,8 @@ export async function fetchWithErrorHandling(
       throw new GraffitiErrorForbidden(errorText);
     } else if (response.status === 404) {
       throw new GraffitiErrorNotFound(errorText);
+    } else if (response.status === 409) {
+      throw new ServiceConflict(errorText);
     } else if (response.status === 410) {
       throw new GraffitiErrorCursorExpired(errorText);
     } else if (response.status === 413) {

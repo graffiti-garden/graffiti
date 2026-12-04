@@ -16,6 +16,8 @@ import {
 } from "@graffiti-garden/api/tests";
 import { DecentralizedIdentifiers } from "./1-services/2-dids";
 import { Authorization } from "./1-services/1-authorization";
+import { bucketEncryptionTests } from "../test/bucket-encryption";
+import { bucketItem } from "./1-services/bucket-crypto";
 import { StorageBuckets } from "./1-services/3-storage-buckets";
 import { Inboxes } from "./1-services/4-inboxes";
 import { InboxHistory } from "./3-protocol/4-discovery/inbox-history";
@@ -94,10 +96,11 @@ describe("GraffitiDecentralized Tests", () => {
   });
 
   // Service tests
+  bucketEncryptionTests(environment);
   didTests();
   storageBucketTests(
     decentralizedTestUsers[0].bucketEndpoint,
-    decentralizedTestUsers[0].token,
+    () => decentralizedTestUsers[0].auth,
   );
   inboxTests(
     decentralizedTestUsers[0].inboxEndpoint,
@@ -292,19 +295,16 @@ describe("GraffitiDecentralized Tests", () => {
     const largeValue = new Uint8Array(32 * 1024 + 1).fill(7);
     const authorization = { Authorization: `Bearer ${account.token}` };
 
+    const buckets = new StorageBuckets();
     for (const [key, value] of [
       [smallKey, new Uint8Array([1, 2, 3])],
       [largeKey, largeValue],
     ] as const) {
-      const response = await fetch(`${account.bucketEndpoint}/value/${key}`, {
-        method: "PUT",
-        headers: authorization,
-        body: value,
-      });
-      expect(response.status).toBe(201);
+      await buckets.put(account.bucketEndpoint, key, value, account.auth);
     }
 
-    const r2Key = `${account.bucketId}/${largeKey}`;
+    const locators = await Promise.all([smallKey, largeKey].map(async key => (await bucketItem(account.bucketEndpoint, key)).locator));
+    const r2Key = `${account.bucketId}/${locators[1]}`;
     expect(await environment.storedR2ObjectExists(r2Key)).toBe(true);
 
     const deletion = await fetch(
@@ -320,19 +320,19 @@ describe("GraffitiDecentralized Tests", () => {
     expect(deletion.status).toBe(200);
 
     expect(await environment.storedR2ObjectExists(r2Key)).toBe(false);
-    for (const key of [smallKey, largeKey]) {
-      const response = await fetch(`${account.bucketEndpoint}/value/${key}`);
+    for (const key of locators) {
+      const response = await fetch(`${account.bucketEndpoint}/v1/value/${key}`);
       expect(response.status).toBe(404);
     }
-    const batch = await fetch(`${account.bucketEndpoint}/values`, {
+    const batch = await fetch(`${account.bucketEndpoint}/v1/values`, {
       method: "POST",
       headers: { "Content-Type": "application/cbor" },
-      body: dagCborEncode({ keys: [smallKey, largeKey], maxValueBytes: largeValue.length }).slice(),
+      body: dagCborEncode({ keys: locators, maxValueBytes: largeValue.length }).slice(),
     });
     expect((dagCborDecode(await batch.arrayBuffer()) as { results: { status: number }[] }).results)
       .toEqual([{ status: 404 }, { status: 404 }]);
 
-    const putAfterDeletion = await fetch(`${account.bucketEndpoint}/value/${smallKey}`, {
+    const putAfterDeletion = await fetch(`${account.bucketEndpoint}/v1/value/${locators[0]}`, {
       method: "PUT",
       headers: authorization,
       body: new Uint8Array([4]),
