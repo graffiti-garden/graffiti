@@ -1,6 +1,8 @@
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
+import { PersonalInbox } from "./personal-inbox";
+import { personalEndpoint as parsePersonalEndpoint } from "./personal-inbox-format";
 import {
   type infer as infer_,
   string,
@@ -19,7 +21,7 @@ import {
 // are handled by the caller; this client has no persistent state.
 const INBOX_REQUEST_TIMEOUT_MS = 30_000;
 
-export class Inboxes {
+class HttpInboxes {
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
   async send(inboxUrl: string, message: Message<{}>): Promise<string> {
@@ -167,3 +169,36 @@ export const MessageResultSchema = strictObject({
   hasMore: boolean(),
   cursor: string(),
 });
+
+/** The personal service selects its recipient by endpoint before the transport sees any tags. */
+export class Inboxes extends HttpInboxes {
+  private readonly personal = new PersonalInbox();
+  private readonly readPage = (...args: Parameters<HttpInboxes["export"]>) => super.export(...args);
+
+  /** Select a DID-declared personal service without falling back to a generic transport. */
+  personalEndpoint(url: string) {
+    if (!parsePersonalEndpoint(url)) throw new Error("Personal inbox has no supported public key");
+    return url;
+  }
+
+  override async send(...args: Parameters<HttpInboxes["send"]>) {
+    const [url, message] = args;
+    const endpoint = parsePersonalEndpoint(url);
+    if (!endpoint) return super.send(...args);
+    return super.send(url, await this.personal.seal(endpoint, message));
+  }
+
+  override query(...args: Parameters<HttpInboxes["query"]>) {
+    const [url, query, token, signal] = args;
+    const endpoint = parsePersonalEndpoint(url);
+    if (!endpoint) return super.query(...args);
+    return this.personal.read(endpoint, "query", query, token, this.readPage, signal);
+  }
+
+  override export(...args: Parameters<HttpInboxes["export"]>) {
+    const [url, token, cursor, signal] = args;
+    const endpoint = parsePersonalEndpoint(url);
+    if (!endpoint) return super.export(...args);
+    return this.personal.read(endpoint, "export", { cursor }, token, this.readPage, signal);
+  }
+}

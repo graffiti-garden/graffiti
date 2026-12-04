@@ -95,3 +95,39 @@ In Cloudflare, create a
   other than the client, for example a malicious browser extension or a local
   redirect interceptor. This is a less likely path in the current flow. Later,
   bind each code to a client-held verifier using S256 PKCE.
+
+### Personal inbox cutover
+
+A personal inbox's opaque service ID contains its P-256 public key. Anyone can seal a
+delivery with JOSE ECDH-ES and AES-256-GCM. The owner authorizes a full export and
+filters the decrypted messages locally. The account portal asks new owners to save a
+recovery file. An app can reopen a key cached in its own Cache API partition under
+the same OAuth grant. A new grant, partition, or device needs the recovery file.
+If the browser blocks Cache API storage, reloading the iframe requires the file again.
+A Node client reads the file selected by `GRAFFITI_PERSONAL_INBOX_KEY_FILE`.
+Losing all copies of that file and the unlocked cache loses access to the mailbox.
+
+For existing accounts, freeze personal inbox writes during cutover. Run these
+commands from the server package with Node 24 or later and the workspace dependencies
+built. Each owner runs the first command on their own device and publishes its
+printed service entry as `graffitiPersonalInbox` using their existing DID controller.
+
+```sh
+npm run migrate:personal -- enroll OLD_INBOX_URL inbox-key.json
+npx wrangler d1 export graffiti-db --remote --output backup.sql
+sqlite3 snapshot.sqlite < backup.sql
+npm run migrate:personal -- migrate snapshot.sqlite https://your-host.example personal.sql
+npx wrangler d1 execute graffiti-db --remote --file personal.sql
+```
+
+The operator runs the remaining four commands. The generator reads each account's
+published PLC document and requires every personal inbox to have an enrolled owner
+at this host. It emits sealed rows, removes their tag indexes, and switches the
+service IDs. It preserves message IDs, arrival order, and pins. Apply the complete
+delta to the frozen source database. Deploy the updated clients and restart the worker
+before admitting writes. Existing users sign in again to pick up the new inbox URL.
+Updated clients refuse an unsupported personal service before sending a delivery,
+including when the endpoint comes from a saved session.
+The delta is repeatable on that snapshot. Historical plaintext backups need separate
+retirement. This format provides mailbox confidentiality with a long-lived recipient
+key. The host can still observe the inbox, delivery times, ciphertext sizes and pins.

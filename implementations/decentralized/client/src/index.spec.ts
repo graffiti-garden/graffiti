@@ -29,6 +29,7 @@ import { authorizationTests } from "./1-services/1-authorization-tests";
 import { didTests } from "./1-services/2-dids-tests";
 import { storageBucketTests } from "./1-services/3-storage-buckets-tests";
 import { inboxRetentionTests } from "./1-services/4-inbox-retention-tests";
+import { personalInboxTests } from "./1-services/personal-inbox-tests";
 import { inboxPinTests } from "./1-services/4-inbox-pins-tests";
 import { inboxTests, inboxUnitTests } from "./3-protocol/4-discovery/inbox-history-tests";
 import { inboxCacheTests } from "./3-protocol/4-discovery/message-store-tests";
@@ -95,6 +96,7 @@ describe("GraffitiDecentralized Tests", () => {
 
   // Service tests
   didTests();
+  personalInboxTests(environment);
   storageBucketTests(
     decentralizedTestUsers[0].bucketEndpoint,
     decentralizedTestUsers[0].token,

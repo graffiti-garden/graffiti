@@ -1197,7 +1197,7 @@ export class GraffitiDecentralized implements Graffiti {
             [MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY]: recipientIndex,
           };
           await this.inboxes.send(
-            personalInbox.serviceEndpoint,
+            this.inboxes.personalEndpoint(personalInbox.serviceEndpoint),
             {
               [MESSAGE_TAGS_KEY]: tags,
               [MESSAGE_OBJECT_KEY]: masked,

@@ -3,6 +3,7 @@ import { getOrigin, type Bindings } from "../env";
 import { type OpenAPIHono, z, createRoute } from "@hono/zod-openapi";
 import { swaggerUI } from "@hono/swagger-ui";
 import { HTTPException } from "hono/http-exception";
+import { personalInboxKey } from "../../../client/src/1-services/personal-inbox-format";
 import { serviceIdToUrl } from "../../shared/service-urls";
 
 const Base64IdSchema = z.base64url().length(43);
@@ -13,6 +14,10 @@ export const ExportBodySchema = z.object({
 
 export function getId(context: Context<{ Bindings: Bindings }>, type: string) {
   const inboxId = context.req.param(`${type}Id`);
+  if (type === "inbox" && inboxId) {
+    try { if (personalInboxKey(inboxId)) return inboxId; }
+    catch { throw new HTTPException(400, { message: "Invalid personal inbox ID" }); }
+  }
   const schema =
     type === "inbox"
       ? z.union([Base64IdSchema, z.literal("shared")])

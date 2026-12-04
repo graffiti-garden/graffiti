@@ -58,6 +58,7 @@
 import { ref, watch } from "vue";
 import { fetchFromSelf } from "../globals";
 import type { Service } from "./types";
+import { createPersonalInbox } from "./create-personal-inbox";
 import DisplayService from "./DisplayService.vue";
 
 const emit = defineEmits(["loaded"]);
@@ -103,9 +104,9 @@ watch(
 const creating = ref(false);
 function createService() {
     creating.value = true;
-    fetchFromSelf(`/app/service-instances/${props.type}/create`, {
-        method: "POST",
-    })
+    const request = props.type === "inbox" ? createPersonalInbox() :
+        fetchFromSelf("/app/service-instances/bucket/create", { method: "POST" });
+    request
         .then(({ serviceId, createdAt }) => {
             services.value = [
                 { serviceId, createdAt, type: props.type },
