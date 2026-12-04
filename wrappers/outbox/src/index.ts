@@ -37,7 +37,10 @@ export interface GraffitiOutboxOptions<Prepared extends PreparedPost> {
   ) => Promise<Prepared>;
   /** Publish the prepared data. Retrying it must preserve the object and URL. */
   postPrepared: (post: Prepared, session: GraffitiSession) => Promise<unknown>;
-  /** Delay before publication, in milliseconds. Defaults to 1000 (one second). */
+  /**
+   * Delay before publication, in milliseconds. Defaults to 1000 (one second).
+   * The running page's delay pauses while hidden and resumes with time remaining.
+   */
   gracePeriod?: number;
   /** Reuse this name after refresh; use different names for different backends. */
   cacheName?: string;
@@ -74,7 +77,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     if (session)
       await this.store.lock(url, () => this.publish(url, session, true));
   });
-  private readonly unloadWarning = new UnloadWarning();
+  private readonly unloadWarning = new UnloadWarning(this.writes.now);
   readonly sessionEvents: Graffiti["sessionEvents"];
   login: Graffiti["login"];
   logout: Graffiti["logout"];
@@ -117,7 +120,9 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     if (known && !rescan) return;
     try {
       for (const { data, due, retryAt } of await this.store.all()) {
-        if (data.object.actor === session.actor)
+        // A login rescan must not replace an already-paused local deadline
+        // with the earlier wall-clock deadline saved for crash recovery.
+        if (data.object.actor === session.actor && !this.writes.has(data.object.url))
           this.schedule(data.object, due, retryAt);
       }
     } catch (error) {
@@ -127,7 +132,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
   }
 
   private schedule({ url, actor }: GraffitiObjectBase, due: number, retryAt = due) {
-    this.unloadWarning.add(url, due);
+    this.unloadWarning.add(url, this.writes.deadline(due));
     this.writes.add(url, actor, retryAt);
   }
 

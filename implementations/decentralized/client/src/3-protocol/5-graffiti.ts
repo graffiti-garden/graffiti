@@ -7,6 +7,7 @@ import {
   type GraffitiLoginEvent,
   type GraffitiObjectBase,
   type GraffitiSession,
+  type GraffitiReadOptions,
   type GraffitiObject,
   unpackObjectUrl,
   compileGraffitiObjectSchema,
@@ -249,8 +250,10 @@ export class GraffitiDecentralized implements Graffiti {
         try {
           return await fn(...args);
         } catch (e) {
-          const session = args[args.length - 1] as any;
-          await this.tryLogoutIfUnauthorized(e, session);
+          // Writes take a session directly; reads can wrap it in read options.
+          const context = args[method === "get" || method === "getMedia" ? 2 : 1] as
+            GraffitiReadOptions | GraffitiSession | null | undefined;
+          this.tryLogoutIfUnauthorized(e, normalizeGraffitiReadOptions(context).session);
           throw e;
         }
       };
@@ -1031,11 +1034,12 @@ export class GraffitiDecentralized implements Graffiti {
           // Remove it from the race
           indexedIteratorNexts[next.index] = new Promise(() => {});
           active--;
+          // Notify even if the consumer stops iterating at this error.
+          this.tryLogoutIfUnauthorized(next.error, session);
           yield {
             error: next.error,
             origin: allInboxes[next.index].serviceEndpoint,
           };
-          this.tryLogoutIfUnauthorized(next.error, session);
         } else if (next.result.done) {
           const inbox = allInboxes[next.index];
           cursors[inbox.serviceEndpoint] = next.result.value;
@@ -1617,7 +1621,10 @@ export class GraffitiDecentralized implements Graffiti {
       // Only a previously verified announcement can establish deletion of its
       // storage key. An unverified 404 retires just that announcement.
       await remember(cached?.verified ? "deleted" : "invalid");
-      if (cached?.verified) addHint(scan, object.url, inboxEndpoint);
+      if (cached?.verified) {
+        addHint(scan, object.url, inboxEndpoint);
+        if (scan.session) await this.unpinDeletedAnnouncements(object.url, scan.session);
+      }
       if (unpinToken && !cached?.verified) await this.unpinBestEffort(inboxEndpoint, [messageId], unpinToken);
       return;
     }
@@ -1726,6 +1733,7 @@ export class GraffitiDecentralized implements Graffiti {
           message = await readOriginal(original);
         }
         let endpoint: Promise<string> | undefined;
+        let newlyDeleted = false;
         const checks = await Promise.all([...new Set(verified.map(entry => entry.storageKey))].map(async key => {
           if (verified.filter(entry => entry.storageKey === key).every(entry => entry.status === "deleted")) return true;
           try {
@@ -1735,6 +1743,7 @@ export class GraffitiDecentralized implements Graffiti {
           } catch (error) {
             if (!(error instanceof GraffitiErrorNotFound)) throw error;
             await this.verification.deleted(url, key);
+            newlyDeleted = true;
             return true;
           }
         }));
@@ -1750,7 +1759,9 @@ export class GraffitiDecentralized implements Graffiti {
             kind: metadata[RECORD_KIND_KEY], tombstone: true,
           } };
         }
-        if (scan.session) await this.unpinDeletedAnnouncements(url, scan.session);
+        // Replaying cached tombstones must not repeat network cleanup, even
+        // if an earlier cleanup attempt failed.
+        if (newlyDeleted && scan.session) await this.unpinDeletedAnnouncements(url, scan.session);
         scan.pendingHints.delete(url);
       } catch (cause) {
         if (cause instanceof GraffitiErrorCursorExpired) throw cause;

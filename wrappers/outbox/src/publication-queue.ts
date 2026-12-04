@@ -6,10 +6,39 @@ export class PublicationQueue {
   private pending = new Map<string, { actor: string; due: number }>();
   private active = 0;
   private timer?: { due: number; handle: ReturnType<typeof setTimeout> };
+  private hiddenAt?: number;
+  private hiddenDuration = 0;
 
-  constructor(private publish: (url: string, actor: string) => Promise<void>) {}
+  constructor(private publish: (url: string, actor: string) => Promise<void>) {
+    if (typeof document !== "undefined") {
+      if (document.hidden) this.hiddenAt = Date.now();
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) this.hiddenAt ??= Date.now();
+        else if (this.hiddenAt !== undefined) {
+          this.hiddenDuration += Date.now() - this.hiddenAt;
+          this.hiddenAt = undefined;
+        }
+        clearTimeout(this.timer?.handle);
+        this.timer = undefined;
+        this.wake();
+      });
+    }
+  }
+
+  // Only visible time consumes the running page's grace period. Cache Storage
+  // keeps wall-clock deadlines so reopening still recovers pending writes.
+  now = () => (this.hiddenAt ?? Date.now()) - this.hiddenDuration;
+
+  deadline(due: number) {
+    return this.now() + due - Date.now();
+  }
+
+  has(url: string) {
+    return this.pending.has(url);
+  }
 
   add(url: string, actor: string, due: number) {
+    due = this.deadline(due);
     this.pending.set(url, { actor, due });
     this.wake(due);
   }
@@ -22,8 +51,9 @@ export class PublicationQueue {
     }
   }
 
-  private wake(due = Date.now()) {
+  private wake(due = this.now()) {
     if (
+      this.hiddenAt !== undefined ||
       this.active === 4 ||
       !this.pending.size ||
       (this.timer && this.timer.due <= due)
@@ -34,7 +64,7 @@ export class PublicationQueue {
       handle: setTimeout(() => {
         this.timer = undefined;
         this.run();
-      }, Math.max(0, due - Date.now())),
+      }, Math.max(0, due - this.now())),
     };
   }
 
@@ -42,7 +72,7 @@ export class PublicationQueue {
     let next = Infinity;
     for (const [url, { actor, due }] of this.pending) {
       if (this.active === 4) break;
-      if (due > Date.now()) {
+      if (due > this.now()) {
         next = Math.min(next, due);
         continue;
       }
