@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graffiti live cursors</title>
+<script type="importmap">
+{ "imports": { "vue": "/vue/vue.esm-browser.prod.js", "@graffiti-garden/wrapper-vue": "/vue-plugin/plugin.mjs" } }
+</script>
+<style>
+  body { max-width: 960px; margin: 24px auto; padding: 0 16px; font: 16px system-ui; }
+  #pad { position: relative; height: 70vh; overflow: hidden; touch-action: none;
+    background: #f1f5f9; border: 1px solid #94a3b8; border-radius: 12px; }
+  .cursor { position: absolute; pointer-events: none; color: #4338ca; white-space: nowrap; }
+</style>
+<div id="app">Loading…</div>
+<template id="app-template">
+  <h1>Live cursors</h1>
+  <p>Open this link on two devices. Watch without signing in; sign in to share your cursor.</p>
+  <p v-if="session === undefined">Checking your account…</p>
+  <button v-else-if="!session" @click="graffiti.login().catch(showError)">Sign in</button>
+  <button v-else @click="graffiti.logout(session).catch(showError)">Sign out</button>
+  <button @click="copyLink">Copy room link</button>
+  <p v-if="error" role="alert">{{ error }}</p>
+  <p v-if="discoveryError" role="status">{{ discoveryError.message }}. Retrying…</p>
+  <p v-else-if="!cursors.length" role="status">Waiting for other cursors… Connection setup can take a few seconds.</p>
+  <div id="pad" @pointermove="move" @pointerdown="move">
+    <span v-for="cursor in cursors" :key="JSON.stringify([cursor.actor, cursor.value.device])" class="cursor"
+      :style="{ left: `${cursor.value.x * 100}%`, top: `${cursor.value.y * 100}%` }">
+      ➤ <graffiti-actor-to-handle :actor="cursor.actor"></graffiti-actor-to-handle>
+    </span>
+  </div>
+</template>
+<script type="module">
+import { createApp, computed, ref, watch, onUnmounted } from "vue";
+import { GraffitiPlugin, useGraffiti, useGraffitiSession, useGraffitiDiscover } from "@graffiti-garden/wrapper-vue";
+import { GraffitiDecentralized } from "/decentralized/index.js";
+import { GraffitiOutbox } from "/outbox/index.js";
+import { GraffitiRealtime } from "/realtime/index.js";
+const storage = new GraffitiDecentralized();
+const realtime = new GraffitiRealtime(new GraffitiOutbox({
+  graffiti: storage, preparePost: storage.preparePost, postPrepared: storage.postPrepared,
+}));
+// This standalone demo shares a channel through its URL; Social.Wiki supplies routing and imports.
+const channel = location.hash.slice(1) || `cursors:${crypto.randomUUID()}`;
+location.hash = channel;
+const schema = { properties: { value: { properties: {
+  x: { type: "number", minimum: 0, maximum: 1 }, y: { type: "number", minimum: 0, maximum: 1 },
+  device: { type: "string" }, expires: { type: "number" },
+}, required: ["x", "y", "device", "expires"] } } };
+createApp({
+  template: "#app-template",
+  setup() {
+    const graffiti = useGraffiti(), session = useGraffitiSession();
+    const { objects, error: discoveryError } = useGraffitiDiscover([channel], schema, { autopoll: true });
+    const now = ref(Date.now()), error = ref("");
+    const device = crypto.randomUUID();
+    const showError = reason => { error.value = reason.message; };
+    let position, previous, stopped = false;
+    const clock = setInterval(() => { now.value = Date.now(); }, 250);
+    onUnmounted(() => { stopped = true; clearInterval(clock); });
+    // Recover after refresh using the same discovery. Expiry is application
+    // data: remove only our expired cursors, including those found later.
+    let cleaning = false;
+    const alreadyDeleted = new WeakSet();
+    watch([objects, session, now], async ([found, author, time]) => {
+      if (cleaning || !author) return;
+      cleaning = true;
+      try {
+        for (const object of found) if (object.actor === author.actor && object.value.expires <= time && !alreadyDeleted.has(object)) {
+          await remove(object.url, author);
+          // Discovery may still hold this observation until its next poll.
+          alreadyDeleted.add(object);
+        }
+      } catch (reason) { showError(reason); }
+      finally { cleaning = false; }
+    });
+    async function remove(url, author) {
+      await graffiti.delete(url, author).catch(reason => {
+        // Startup cleanup and another tab can both remove an expired position.
+        if (reason.name !== "GraffitiErrorNotFound") throw reason;
+      });
+    }
+    function removePrevious() {
+      const old = previous; previous = undefined;
+      return old ? remove(old.url, old.session) : Promise.resolve();
+    }
+    function move(event) {
+      const box = event.currentTarget.getBoundingClientRect();
+      position = { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height };
+    }
+    // Filter expiry here: a Date.now() schema would defeat caching on each reload.
+    const cursors = computed(() => {
+      const latest = new Map();
+      for (const object of objects.value) {
+        if (object.value.device === device || object.value.expires <= now.value) continue;
+        const key = JSON.stringify([object.actor, object.value.device]);
+        if (!latest.has(key) || object.value.expires > latest.get(key).value.expires) latest.set(key, object);
+      }
+      return [...latest.values()];
+    });
+    async function publish() {
+      while (!stopped) {
+        const author = session.value;
+        try {
+          if (author && position) {
+            const next = await graffiti.post({ value: { ...position, device, expires: Date.now() + 3000 }, channels: [channel] }, author);
+            const old = previous;
+            previous = { url: next.url, session: author };
+            if (old) await remove(old.url, old.session);
+          } else await removePrevious();
+        } catch (reason) { showError(reason); }
+        // Limit publishing to 20 Hz. Discovery is paced by Graffiti, not the app.
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      await removePrevious();
+    }
+    void publish().catch(showError);
+    const copyLink = () => navigator.clipboard.writeText(location.href).catch(showError);
+    return { graffiti, session, discoveryError, error, move, cursors, copyLink, showError };
+  },
+}).use(GraffitiPlugin, { graffiti: realtime }).mount("#app");
+</script>
+</html>

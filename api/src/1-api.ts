@@ -222,8 +222,9 @@ export abstract class Graffiti {
    *
    * Await the preceding post or deletion before calling flush.
    *
-   * If the flush fails (e.g. due to a network error), it can
-   * be retried without re-posting or re-deleting the object.
+   * If flushing the pending write fails (e.g. due to a network error),
+   * the corresponding error will be thrown. To retry, the object must
+   * be posted or deleted again.
    *
    * @group 1 - Single-Object Methods
    */

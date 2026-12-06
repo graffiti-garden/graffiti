@@ -76,8 +76,28 @@ export function unpinCleanupTests() {
       unpin.mockResolvedValue();
       const continued = await collectDiscovery(graffiti.continueDiscover(deleted.cursor, { actor }));
       expect(continued.entries).toEqual([]);
+      // Restarting discovery replays cached tombstones, not cleanup work.
+      for (const refresh of [false, true]) {
+        const replay = await collectDiscovery(graffiti.discover([channel], {}, { session: { actor }, refresh }));
+        expect(replay.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+      }
       expect(unpin).toHaveBeenCalledTimes(1);
       expect(read).not.toHaveBeenCalled();
+    });
+
+    test("cleans up when a refreshed get first observes a verified deletion", async () => {
+      const graffiti = new ValidationGraffiti();
+      const original = await graffiti.announcement("original");
+      serveMessages(graffiti, [original.message]);
+      mockSession(graffiti);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
+      const unpin = vi.spyOn(graffiti.inboxService, "unpin").mockResolvedValue();
+      await collectDiscovery(graffiti.discover([channel], {}, { actor }));
+      read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
+      await expect(graffiti.get(original.message.m.o.url, {}, { session: { actor }, refresh: true }))
+        .rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      await collectDiscovery(graffiti.discover([channel], {}, { actor }));
+      expect(unpin).toHaveBeenCalledExactlyOnceWith(inboxEndpoint, [original.message.id], "session-token");
     });
   });
 }
@@ -93,6 +113,22 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       LEFT JOIN inbox_message_pins p ON p.message_seq = m.message_seq
       WHERE json_extract(m.object, '$.url') = ?
     `).bind(url).all<{ id: string; metadata: ArrayBuffer; inbox_id: string; sponsor: number | null }>();
+
+    test("replays cached deletions without repeating unpin requests", async () => {
+      const [session] = useSessions();
+      const graffiti = useGraffiti();
+      const object = await graffiti.post({ value: {}, channels: [crypto.randomUUID()] }, session);
+      await collectDiscovery(graffiti.discover(object.channels, {}, { session }));
+      await graffiti.delete(object, session);
+      const unpin = vi.spyOn(Inboxes.prototype, "unpin");
+      try {
+        for (const refresh of [false, true]) {
+          const replay = await collectDiscovery(graffiti.discover(object.channels, {}, { session, refresh }));
+          expect(replay.entries).toContainEqual({ tombstone: true, object });
+        }
+        expect(unpin).not.toHaveBeenCalled();
+      } finally { unpin.mockRestore(); }
+    });
 
     test("recovers a failed delete unpin after losing the verification cache", async () => {
       const [session] = useSessions();

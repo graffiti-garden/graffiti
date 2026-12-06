@@ -133,7 +133,8 @@ export const GraffitiObjectJSONSchema = {
  * {@link GraffitiObjectBase.value | `value`} property.
  * Matching fields are inferred as `Blob`.
  *
- * Byte string contents are opaque to `const`, `enum`, and `uniqueItems`.
+ * The result of `const`, `enum`, or `uniqueItems` is unspecified when a
+ * compared value is or contains a byte string.
  *
  * @example
  * ```ts
