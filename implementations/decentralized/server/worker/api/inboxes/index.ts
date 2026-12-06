@@ -140,8 +140,7 @@ inbox.use(
 );
 inbox.openapi(sendRoute, async (c) => {
   const inboxId = getInboxId(c);
-  const messageBlob = await c.req.blob();
-  const messageBytes = await messageBlob.arrayBuffer();
+  const messageBytes = await c.req.arrayBuffer();
   let message: z.infer<typeof PutMessageSchema>;
   try {
     const messageDecoded = dagCborDecode(messageBytes);
@@ -312,7 +311,7 @@ inbox.openapi(queryRoute, async (c) => {
     cursor,
   };
 
-  return c.body(dagCborEncode(queryResults).slice(), 200, {
+  return c.body(dagCborEncode(queryResults) as Uint8Array<ArrayBuffer>, 200, {
     "Content-Type": "application/cbor",
     ...(!hasMore
       ? {
@@ -414,7 +413,7 @@ inbox.openapi(exportRoute, async (c) => {
     cursor,
   };
 
-  return c.body(dagCborEncode(exportResults).slice(), 200, {
+  return c.body(dagCborEncode(exportResults) as Uint8Array<ArrayBuffer>, 200, {
     "Content-Type": "application/cbor",
     ...(!hasMore
       ? {
