@@ -98,7 +98,10 @@
   },
   "dependencies": {
     "@graffiti-garden/api": "^1.5.0",
+    "@graffiti-garden/byte-strings": "^0.0.0",
     "@graffiti-garden/wrapper-runtime-types": "^0.2.1",
+    "@ipld/dag-cbor": "^10.0.2",
+    "multiformats": "^14.0.5",
     "pouchdb": "^9.0.0"
   }
 }

@@ -9,6 +9,8 @@ import { HTTPException } from "hono/http-exception";
 import { LRUCache } from "lru-cache";
 import z from "zod";
 import { Validator, type Schema } from "@cfworker/json-schema";
+import { GraffitiBytesJSONSchema, type GraffitiObjectBase } from "@graffiti-garden/api";
+import { valueWithBlobs } from "@graffiti-garden/byte-strings";
 import { randomBase64, encodeBase64 } from "../../app/auth/utils";
 
 const INBOX_QUERY_LIMIT = 100;
@@ -51,6 +53,7 @@ export const MessageSchema = z
     m: Uint8ArraySchema,
   })
   .strict();
+
 export const PINNED_BY_ME_KEY = "p";
 export const QueryMessageSchema = z.object({
   id: z.string(),
@@ -59,6 +62,51 @@ export const QueryMessageSchema = z.object({
     description: "Whether the authenticated account pins this entry. False for anonymous queries.",
   }),
 });
+
+type InboxMessageRow = {
+  message_seq: number;
+  message_id: string;
+  tags: number[];
+  object_cbor: number[];
+  metadata: number[];
+  pinned_by_me: number;
+};
+
+// Wrap byte strings in Blobs only if the query inspects the object's value.
+function objectForQuery(object: GraffitiObjectBase): GraffitiObjectBase {
+  let value: GraffitiObjectBase["value"] | undefined;
+  return {
+    ...object,
+    get value() { return value ??= valueWithBlobs(object.value); },
+  };
+}
+
+function readMessagePage(
+  rows: InboxMessageRow[],
+  sinceSeq: number,
+  limit: number,
+  validator?: Validator,
+) {
+  const results: z.infer<typeof QueryMessageSchema>[] = [];
+  let lastSeq = sinceSeq;
+  for (const row of rows.slice(0, limit)) {
+    // Advance the cursor even when the query skips this message.
+    lastSeq = row.message_seq;
+    const object = dagCborDecode<GraffitiObjectBase>(new Uint8Array(row.object_cbor));
+    if (validator && !validator.validate(objectForQuery(object)).valid) continue;
+    const message = MessageSchema.parse({
+      t: dagCborDecode(new Uint8Array(row.tags)),
+      o: object,
+      m: dagCborDecode(new Uint8Array(row.metadata)),
+    });
+    results.push({
+      id: row.message_id,
+      m: message,
+      [PINNED_BY_ME_KEY]: row.pinned_by_me === 1,
+    });
+  }
+  return { results, lastSeq, hasMore: rows.length > limit };
+}
 
 const inboxInfoCache = new LRUCache<
   string,
@@ -117,7 +165,7 @@ export async function sendMessage(
   const operationBytes = dagCborEncode({ inboxSeq, ...message });
   const messageHash = await crypto.subtle.digest(
     "SHA-256",
-    new Uint8Array(operationBytes),
+    operationBytes as Uint8Array<ArrayBuffer>,
   );
 
   const messageId = messageId_ ?? randomBase64();
@@ -144,7 +192,7 @@ export async function sendMessage(
           hash,
           inbox_seq,
           tags,
-          object,
+          object_cbor,
           metadata,
           created_at
         )
@@ -159,7 +207,7 @@ export async function sendMessage(
         messageHash,
         inboxSeq,
         dagCborEncode(message.t),
-        JSON.stringify(message.o),
+        dagCborEncode(message.o),
         dagCborEncode(message.m),
         messageHash,
       ),
@@ -207,9 +255,15 @@ export async function queryMessages(
   if (tags.length === 0)
     return { results: [], hasMore: false, lastSeq: sinceSeq };
 
-  let objectValidator: Validator;
+  let validator: Validator;
   try {
-    objectValidator = new Validator(objectSchema, "2020-12");
+    validator = new Validator(objectSchema, "2020-12");
+    // cfworker's `required` sees the inherited Blob.size. `maxProperties` counts
+    // own keys, so it excludes every decoded JSON record with a `size` property.
+    validator.addSchema(
+      { type: "object", required: ["size"], maxProperties: 0 },
+      GraffitiBytesJSONSchema.$ref,
+    );
   } catch (error) {
     throw new HTTPException(400, {
       message: `Error compiling schema: ${error instanceof Error ? error.message : "unknown"}`,
@@ -236,7 +290,7 @@ export async function queryMessages(
       m.message_seq,
       m.message_id,
       m.tags,
-      m.object,
+      m.object_cbor,
       m.metadata,`,
     accountId
       ? `EXISTS (SELECT 1 FROM inbox_message_pins p
@@ -260,44 +314,8 @@ export async function queryMessages(
 
   const res = await context.env.DB.prepare(sql)
     .bind(...bindings)
-    .all<{
-      message_seq: number;
-      message_id: string;
-      tags: ArrayBuffer;
-      object: string;
-      metadata: ArrayBuffer;
-      pinned_by_me: number;
-    }>();
-
-  const hasMore = res.results.length === limit + 1;
-  const resultsRaw = res.results.slice(0, limit);
-
-  const lastSeq = resultsRaw.length
-    ? resultsRaw[resultsRaw.length - 1].message_seq
-    : sinceSeq;
-
-  const results = resultsRaw
-    .map((r) => {
-      const messageRaw = {
-        t: dagCborDecode(new Uint8Array(r.tags)),
-        o: JSON.parse(r.object),
-        m: dagCborDecode(new Uint8Array(r.metadata)),
-      };
-      const message = MessageSchema.parse(messageRaw);
-      const inboxMessage: z.infer<typeof QueryMessageSchema> = {
-        id: r.message_id,
-        m: message,
-        [PINNED_BY_ME_KEY]: r.pinned_by_me === 1,
-      };
-      return inboxMessage;
-    })
-    .filter((r) => objectValidator.validate(r.m.o).valid);
-
-  return {
-    results,
-    hasMore,
-    lastSeq,
-  };
+    .all<InboxMessageRow>();
+  return readMessagePage(res.results, sinceSeq, limit, validator);
 }
 
 export async function setMessagePins(
@@ -369,54 +387,20 @@ export async function exportMessages(
   const res = await context.env.DB.prepare(
     `
     SELECT
-      inbox_messages.message_seq,
-      message_id,
-      tags,
-      object,
-      metadata,
+      m.message_seq,
+      m.message_id,
+      m.tags,
+      m.object_cbor,
+      m.metadata,
       EXISTS (SELECT 1 FROM inbox_message_pins p
-        WHERE p.message_seq = inbox_messages.message_seq AND p.account_id = ?) AS pinned_by_me
-    FROM inbox_messages
-    WHERE inbox_seq = ? AND inbox_messages.message_seq > ?
-    ORDER BY inbox_messages.message_seq ASC
+        WHERE p.message_seq = m.message_seq AND p.account_id = ?) AS pinned_by_me
+    FROM inbox_messages m
+    WHERE inbox_seq = ? AND m.message_seq > ?
+    ORDER BY m.message_seq ASC
     LIMIT ?
   `,
   )
     .bind(accountId, inboxSeq, sinceSeq, INBOX_QUERY_LIMIT + 1)
-    .all<{
-      message_seq: number;
-      message_id: string;
-      tags: ArrayBuffer;
-      object: string;
-      metadata: ArrayBuffer;
-      pinned_by_me: number;
-    }>();
-
-  const hasMore = res.results.length === INBOX_QUERY_LIMIT + 1;
-  const resultsRaw = res.results.slice(0, INBOX_QUERY_LIMIT);
-
-  const lastSeq = resultsRaw.length
-    ? resultsRaw[resultsRaw.length - 1].message_seq
-    : sinceSeq;
-
-  const results = resultsRaw.map((r) => {
-    const messageRaw = {
-      t: dagCborDecode(new Uint8Array(r.tags)),
-      o: JSON.parse(r.object),
-      m: dagCborDecode(new Uint8Array(r.metadata)),
-    };
-    const message = MessageSchema.parse(messageRaw);
-    const inboxMessage: z.infer<typeof QueryMessageSchema> = {
-      id: r.message_id,
-      m: message,
-      [PINNED_BY_ME_KEY]: r.pinned_by_me === 1,
-    };
-    return inboxMessage;
-  });
-
-  return {
-    results,
-    lastSeq,
-    hasMore,
-  };
+    .all<InboxMessageRow>();
+  return readMessagePage(res.results, sinceSeq, INBOX_QUERY_LIMIT);
 }

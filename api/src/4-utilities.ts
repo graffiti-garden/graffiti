@@ -5,6 +5,7 @@ import type {
   GraffitiSession,
   GraffitiReadOptions,
 } from "./2-types.js";
+import { GraffitiBytesJSONSchema } from "./2-types.js";
 import { GraffitiErrorInvalidSchema } from "./3-errors.js";
 import type { JSONSchema } from "json-schema-to-ts";
 import type Ajv from "ajv";
@@ -85,11 +86,46 @@ export function isMediaAcceptable(
   });
 }
 
+/**
+ * Recognize byte strings within Graffiti objects
+ */
+export function isGraffitiByteString(value: unknown): value is Blob {
+  if (!value || typeof value !== "object" || !("arrayBuffer" in value)) return false;
+  try {
+    // The native getter checks the Blob's internal state across realms.
+    Object.getOwnPropertyDescriptor(Blob.prototype, "size")!.get!.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Snapshot Graffiti data.
+ *
+ * Non-serialable data is dropped:
+ * - Undefined, function, and symbol values are omitted from records and become null in arrays.
+ * - Blob MIME types, file metadata, and caller-defined properties are dropped.
+ */
+export function cloneGraffitiData<T>(data: T): T;
+export function cloneGraffitiData(data: unknown): unknown {
+  if (typeof data === "function" || typeof data === "symbol") return undefined;
+  if (data === null || typeof data !== "object") return data;
+  if (isGraffitiByteString(data)) return new Blob([data]);
+  if (Array.isArray(data)) {
+    return Array.from(data, (item) => cloneGraffitiData(item) ?? null);
+  }
+  return Object.fromEntries(
+    Object.entries(data)
+      .map(([key, value]) => [key, cloneGraffitiData(value)])
+      .filter(([, value]) => value !== undefined),
+  );
+}
+
 const COMPILED_SCHEMA_CACHE_LIMIT = 128;
 type SchemaCompiler = (schema: JSONSchema) => ReturnType<Ajv["compile"]>;
 let compilerInitialization: Promise<SchemaCompiler> | undefined;
 const compiledSchemas = new Map<string, ReturnType<Ajv["compile"]>>();
-
 function useSchemaCompiler(): Promise<SchemaCompiler> {
   if (!compilerInitialization) {
     compilerInitialization = import("ajv")
@@ -98,13 +134,22 @@ function useSchemaCompiler(): Promise<SchemaCompiler> {
         // schemas in it. Each cache miss gets an isolated compiler so neither
         // identifiers nor AJV's generated-code references leak across queries.
         const metaValidator = new Ajv({ strict: false });
+        const byteStringSchema = { graffitiByteString: true };
         return (schema: JSONSchema) => {
           metaValidator.validateSchema(schema, true);
           // The shared validator just checked the schema; do not repeat that
           // compilation in the short-lived query compiler.
-          return new Ajv({ strict: false, validateSchema: false }).compile(
-            schema,
-          );
+          const ajv = new Ajv({ strict: false, validateSchema: false });
+          ajv.addKeyword({
+            keyword: "graffitiByteString",
+            // Only the registered schema gives this keyword meaning.
+            compile: (_, parentSchema) =>
+              parentSchema === byteStringSchema
+                ? isGraffitiByteString
+                : () => true,
+          });
+          ajv.addSchema(byteStringSchema, GraffitiBytesJSONSchema.$ref);
+          return ajv.compile(schema);
         };
       })
       .catch((error) => {
@@ -115,7 +160,9 @@ function useSchemaCompiler(): Promise<SchemaCompiler> {
   return compilerInitialization;
 }
 
-/** Compile a self-contained schema; identifiers are local to this query. */
+/**
+ * Compile a self-contained {@link GraffitiObject} JSON schema into a type guard function.
+ */
 export async function compileGraffitiObjectSchema<Schema extends JSONSchema>(
   schema: Schema,
 ) {

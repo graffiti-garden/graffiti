@@ -6,7 +6,7 @@ import type {
   JSONSchema,
 } from "@graffiti-garden/api";
 import type { GraffitiObjectStreamSuccess } from "@graffiti-garden/wrapper-synchronize";
-import { normalizeGraffitiReadOptions, GraffitiErrorNotFound } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions, GraffitiErrorNotFound, unpackObjectUrl } from "@graffiti-garden/api";
 import type { MaybeRefOrGetter, Ref } from "vue";
 import { ref, toValue, watch, onScopeDispose } from "vue";
 import { useGraffitiSynchronize } from "../globals";
@@ -63,7 +63,7 @@ export function useGraffitiGet<Schema extends JSONSchema>(
 
   const args_ = () =>
     [
-      toValue(url),
+      unpackObjectUrl(toValue(url)),
       toValue(schema),
       { session: toValue(options_().session), refresh: toValue(options_().refresh) },
     ] as const;

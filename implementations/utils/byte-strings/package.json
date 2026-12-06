@@ -1,0 +1,37 @@
+{
+  "name": "@graffiti-garden/byte-strings",
+  "version": "0.0.0",
+  "description": "Convert nested Graffiti byte strings between Blobs and byte arrays",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": ["src", "dist", "LICENSE"],
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "tsc && esbuild src/index.ts --format=cjs --outfile=dist/index.cjs",
+    "prepublishOnly": "npm run build"
+  },
+  "author": "Theia Henderson",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/graffiti-garden/graffiti.git",
+    "directory": "implementations/utils/byte-strings"
+  },
+  "dependencies": {
+    "@graffiti-garden/api": "^1.6.0",
+    "@ipld/dag-cbor": "^10.0.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}

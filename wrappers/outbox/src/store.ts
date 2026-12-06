@@ -2,6 +2,7 @@ import {
   GraffitiErrorCursorExpired,
   type GraffitiObjectBase,
 } from "@graffiti-garden/api";
+import { blobsFromDecodedValue } from "@graffiti-garden/byte-strings";
 import { cacheBatch, OutboxCache, withLock } from "./cache.js";
 import type { PreparedPost } from "./index.js";
 
@@ -25,6 +26,12 @@ type Change = {
 // window of changes; readers outside it can restart discovery.
 const HISTORY = 1024;
 
+// Only the object's value contains Graffiti byte strings. Prepared upload
+// buffers elsewhere in the same record must stay Uint8Arrays for postPrepared.
+function restoreValue({ object }: PreparedPost) {
+  object.value = blobsFromDecodedValue(object.value);
+}
+
 /** Pending writes and a bounded change log; published objects belong to graffiti. */
 export class OutboxStore<Prepared extends PreparedPost> {
   private readonly writes;
@@ -35,17 +42,31 @@ export class OutboxStore<Prepared extends PreparedPost> {
     this.changes = new OutboxCache<Change | number>(`${name}:changes`);
   }
 
-  get(url: string) {
-    return this.writes.get(url);
+  async get(url: string) {
+    const write = await this.writes.get(url);
+    if (write) restoreValue(write.data);
+    return write;
   }
 
-  async all() {
-    const values = await cacheBatch(await this.writes.keys(), (key) =>
-      this.writes.get(key),
-    );
-    return values.filter(
-      (value): value is Pending<Prepared> => value !== undefined,
-    );
+  private async mapWrites<R>(select: (write: Pending<Prepared>) => R) {
+    const values = await cacheBatch(await this.writes.keys(), async (key) => {
+      const write = await this.writes.get(key);
+      if (write) return select(write);
+    });
+    return values.filter((value): value is R => value !== undefined);
+  }
+
+  all() {
+    return this.mapWrites(write => {
+      restoreValue(write.data);
+      return write;
+    });
+  }
+
+  deadlines() {
+    return this.mapWrites(({ data: { object }, due, retryAt }) => ({
+      url: object.url, actor: object.actor, due, retryAt,
+    }));
   }
 
   // This lock protects only short local changes, never network requests.
@@ -134,12 +155,9 @@ export class OutboxStore<Prepared extends PreparedPost> {
         return change;
       },
     );
-    return {
-      sequence,
-      entries: [
-        ...new Map(entries.map((entry) => [entry.object.url, entry])).values(),
-      ],
-    };
+    const latest = [...new Map(entries.map((entry) => [entry.object.url, entry])).values()];
+    for (const entry of latest) restoreValue(entry);
+    return { sequence, entries: latest };
   }
 
   // Scheduling metadata does not change the object or discovery's history.

@@ -1,4 +1,5 @@
-import { encode, decode } from "@ipld/dag-cbor";
+import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
+import { decode } from "@ipld/dag-cbor";
 
 /** Bound lock acquisition, but never interrupt work already holding the lock. */
 export async function withLock<T>(
@@ -33,7 +34,7 @@ export async function withLock<T>(
   }
 }
 
-/** CBOR preserves prepared binary data as well as JSON object values. */
+/** CBOR keeps native byte strings in both writes and discovery history. */
 export class OutboxCache<T> {
   private cache?: Promise<Cache>;
 
@@ -57,15 +58,12 @@ export class OutboxCache<T> {
 
   async get(key: string): Promise<T | undefined> {
     const response = await (await this.open()).match(this.url(key));
-    return response
-      ? decode<T>(new Uint8Array(await response.arrayBuffer()))
-      : undefined;
+    return response && decode<T>(await response.arrayBuffer());
   }
 
   async set(key: string, value: T): Promise<void> {
-    await (
-      await this.open()
-    ).put(this.url(key), new Response(new Uint8Array(encode(value))));
+    const cache = await this.open();
+    await cache.put(this.url(key), new Response(await encodeWithBlobs(value)));
   }
 
   async delete(key: string): Promise<void> {

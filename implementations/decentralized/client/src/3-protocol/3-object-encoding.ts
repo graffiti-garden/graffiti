@@ -1,9 +1,11 @@
 import type { JSONSchema } from "json-schema-to-ts";
-import type {
-  GraffitiObject,
-  GraffitiObjectBase,
-  GraffitiPostObject,
+import {
+  cloneGraffitiData,
+  type GraffitiObject,
+  type GraffitiObjectBase,
+  type GraffitiPostObject,
 } from "@graffiti-garden/api";
+import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
 import type { ChannelAttestations } from "../2-primitives/3-channel-attestations";
 import type { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 import {
@@ -62,8 +64,7 @@ export class ObjectEncoding {
     actor: string,
     kind?: RecordKind,
   ): Promise<EncodedObject<Schema>> {
-    // Clean out any undefineds
-    partialObject = cleanUndefined(partialObject);
+    partialObject = cloneGraffitiData(partialObject);
 
     const uniqueChannels = [...new Set(partialObject.channels)];
 
@@ -121,7 +122,7 @@ export class ObjectEncoding {
     }
 
     // Encode the mixed JSON/binary data using CBOR
-    const objectBytes = dagCborEncode(objectData);
+    const objectBytes = await encodeWithBlobs(objectData, MAX_OBJECT_SIZE_BYTES);
     if (objectBytes.byteLength > MAX_OBJECT_SIZE_BYTES) {
       throw new Error("The object is too large");
     }
@@ -226,7 +227,7 @@ export class ObjectEncoding {
 
     // Validate that the object's value matches
     const valueBytes = dagCborEncode(value);
-    const expectedValueBytes = dagCborEncode(object.value);
+    const expectedValueBytes = await encodeWithBlobs(object.value, MAX_OBJECT_SIZE_BYTES);
     if (
       valueBytes.length !== expectedValueBytes.length ||
       !valueBytes.every((b, i) => b === expectedValueBytes[i])
@@ -402,22 +403,4 @@ export function decodeObjectUrl(objectUrl: string) {
     actor: decodeObjectUrlComponent(actor),
     contentAddress: decodeObjectUrlComponent(contentAddress),
   };
-}
-
-function cleanUndefined(value: any): any {
-  if (value === undefined) return null;
-
-  if (Array.isArray(value)) {
-    return value.map(cleanUndefined);
-  }
-
-  if (typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, v]) => v !== undefined)
-        .map(([k, v]) => [k, cleanUndefined(v)]),
-    );
-  }
-
-  return value;
 }

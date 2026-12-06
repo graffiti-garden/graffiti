@@ -5,6 +5,7 @@ import type {
   JSONSchema,
 } from "@graffiti-garden/api";
 import {
+  GraffitiBytesJSONSchema,
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorInvalidSchema,
@@ -58,6 +59,35 @@ export const graffitiDiscoverTests = (
       expect(value.actor).toEqual(session.actor);
       const result2 = await iterator.next();
       expect(result2.done).toBe(true);
+    });
+
+    it("discovers byte strings separately from JSON values", async () => {
+      const channels = [randomString()];
+      const data = new Blob([Uint8Array.of(255)]);
+      const posted = await graffiti.post({ value: { data }, channels }, session);
+      for (const other of [[255], { "0": 255 }, "/w=="]) {
+        await graffiti.post({ value: { data: other }, channels }, session);
+      }
+
+      const schema = {
+        properties: {
+          value: { properties: { data: GraffitiBytesJSONSchema }, required: ["data"] },
+        },
+      } as const satisfies JSONSchema;
+      const iterator = graffiti.discover(channels, schema);
+      const result = await nextStreamValue<typeof schema>(iterator);
+      expect(result.url).toBe(posted.url);
+      expect(new Uint8Array(await result.value.data.arrayBuffer())).toEqual(Uint8Array.of(255));
+      const end = await iterator.next();
+      assert(end.done);
+      await graffiti.delete(posted, session);
+      const continued = graffiti.continueDiscover<typeof schema>(end.value.cursor);
+      const next = await continued.next();
+      assert(!next.done && !next.value.error && next.value.tombstone);
+      expect(next.value.object.url).toBe(posted.url);
+      const deleted = next.value.object.value as typeof result.value;
+      expect(new Uint8Array(await deleted.data.arrayBuffer())).toEqual(Uint8Array.of(255));
+      expect((await continued.next()).done).toBe(true);
     });
 
     it("discover wrong channel", async () => {

@@ -103,8 +103,9 @@ describe("site-scoped Guard permissions", () => {
   it("posts ordinary objects and media without a publishing prompt or grant", async () => {
     const { db, guard, prompts } = harness();
 
+    const value = { type: "Note", bytes: new Blob([Uint8Array.of(1, 2)]) };
     const first = await guard.authorize("post", [
-      { value: { type: "Note", text: "one" }, channels: ["one"] },
+      { value, channels: ["one"] },
       sessionA,
     ], sourceA);
     await guard.authorize("post", [
@@ -117,9 +118,12 @@ describe("site-scoped Guard permissions", () => {
     ], sourceA);
 
     expect(prompts).toEqual([]);
+    value.bytes = new Blob();
     expect(first!.args[0]).toMatchObject({
       value: { "via site": { name: "A", id: siteAKey } },
     });
+    const stamped = first!.args[0] as { value: typeof value };
+    expect(new Uint8Array(await stamped.value.bytes.arrayBuffer())).toEqual(Uint8Array.of(1, 2));
     expect((await db.rulesSnapshot()).permissions).toEqual([]);
   });
 

@@ -7,6 +7,7 @@ import type {
   GraffitiPostMedia,
   GraffitiSession,
 } from "@graffiti-garden/api";
+import { cloneGraffitiData } from "@graffiti-garden/api";
 import { connect as connectRpc, WindowMessenger } from "penpal";
 import { statePrefix } from "../client/session-relay.js";
 export { createGraffitiRelay } from "../client/session-relay.js";
@@ -23,7 +24,7 @@ type ConnectionState = {
 };
 
 type SerializedPostMedia = Omit<GraffitiPostMedia, "data"> & {
-  data: { buffer: ArrayBuffer; type: string };
+  data: { buffer: Blob | ArrayBuffer; type: string };
 };
 
 const simpleMethods = [
@@ -93,9 +94,9 @@ export function serveGraffiti(graffiti: Graffiti) {
   const rpcSimpleMethods = Object.fromEntries(
     simpleMethods.map((method) => [
       method,
-      (...args: unknown[]) => {
+      async (...args: unknown[]) => {
         const call = graffiti[method] as (...args: unknown[]) => unknown;
-        return call.apply(graffiti, args);
+        return cloneGraffitiData(await call.apply(graffiti, args));
       },
     ]),
   );
@@ -161,8 +162,10 @@ export function serveGraffiti(graffiti: Graffiti) {
         ) {
           await replaceStream(id, graffiti.continueDiscover<{}>(...args));
         },
-        streamNext(id: string) {
-          return streams.get(id)?.next();
+        async streamNext(id: string) {
+          const result = await streams.get(id)?.next();
+          if (!result || result.done || result.value.error) return result;
+          return cloneGraffitiData(result);
         },
         async streamReturn(id: string) {
           await streams.get(id)?.return({ cursor: "" });

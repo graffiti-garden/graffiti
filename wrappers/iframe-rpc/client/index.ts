@@ -1,5 +1,7 @@
 import {
   Graffiti,
+  cloneGraffitiData,
+  unpackObjectUrl,
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorInvalidSchema,
@@ -8,11 +10,11 @@ import {
   GraffitiErrorSchemaMismatch,
   GraffitiErrorTooLarge,
   type GraffitiObjectStream,
+  type GraffitiObjectUrl,
   type GraffitiPostMedia,
   type GraffitiSession,
 } from "@graffiti-garden/api";
 import {
-  CallOptions,
   connect,
   type Connection,
   type RemoteProxy,
@@ -26,7 +28,7 @@ type MethodsOf<T> = {
 };
 
 type SerializedPostMedia = Omit<GraffitiPostMedia, "data"> & {
-  data: { buffer: ArrayBuffer; type: string };
+  data: { buffer: Blob; type: string };
 };
 
 type RPCMethods = MethodsOf<Graffiti> & {
@@ -125,9 +127,13 @@ export class GraffitiRpcClient extends Graffiti {
 
     for (const method of simpleMethods) {
       (this as any)[method] = async (...args: unknown[]) => {
+        if (method === "get" || method === "delete") {
+          args[0] = unpackObjectUrl(args[0] as string | GraffitiObjectUrl);
+        }
+        const snapshot = cloneArgs(args);
         const remote = await this.remote();
         const call = remote[method] as (...args: unknown[]) => unknown;
-        return call(...cloneArgs(args));
+        return call(...snapshot);
       };
     }
 
@@ -160,15 +166,14 @@ export class GraffitiRpcClient extends Graffiti {
     return (await this.remote()).getMedia(...cloneArgs(args));
   };
 
-  postMedia: Graffiti["postMedia"] = async (media, session) => {
-    const buffer = await media.data.arrayBuffer();
+  postMedia: Graffiti["postMedia"] = async ({ data, ...metadata }, session) => {
     return (await this.remote()).postMedia(
       {
-        ...clone(media),
-        data: { buffer, type: media.data.type },
+        ...cloneGraffitiData(metadata),
+        // Released hosts already accept Blob parts in this envelope.
+        data: { buffer: new Blob([data]), type: data.type },
       },
-      clone(session),
-      new CallOptions({ transferables: [buffer] }),
+      cloneGraffitiData(session),
     );
   };
 
@@ -215,14 +220,9 @@ export class GraffitiRpcClient extends Graffiti {
   }
 }
 
-// Clone arguments separately: JSON turns undefined array entries into null,
-// but an omitted optional argument must stay undefined across nested RPC calls.
+// Optional positional arguments must stay undefined across nested RPC calls.
 function cloneArgs<Args extends unknown[]>(args: Args): Args {
-  return args.map(arg => arg === undefined ? undefined : clone(arg)) as Args;
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  return args.map(cloneGraffitiData) as Args;
 }
 
 function restoreErrors(remote: RemoteProxy<RPCMethods>) {

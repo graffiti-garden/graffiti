@@ -1,10 +1,11 @@
-import { it, expect, describe, beforeAll } from "vitest";
+import { it, expect, expectTypeOf, describe, beforeAll } from "vitest";
 import type {
   Graffiti,
   GraffitiSession,
   JSONSchema,
 } from "@graffiti-garden/api";
 import {
+  GraffitiBytesJSONSchema,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorInvalidSchema,
@@ -143,6 +144,32 @@ export const graffitiCRUDTests = (
         expect(gotten.value.another).toEqual(goodValue.another);
         expect(gotten.value.another[0]).toEqual(1);
         expect(gotten.value.deeper.deepProp).toEqual(goodValue.deeper.deepProp);
+      });
+
+      it("posts, gets, and deletes nested byte strings", async () => {
+        const parts = [
+          new Blob(),
+          new Blob([Uint8Array.of(1, 0, 255, 2)]).slice(1, 3, "application/octet-stream"),
+        ];
+        const schema = {
+          properties: {
+            value: {
+              properties: { parts: { type: "array", items: GraffitiBytesJSONSchema } },
+              required: ["parts"],
+            },
+          },
+        } as const satisfies JSONSchema;
+        const posted = await graffiti.post<typeof schema>({ value: { parts }, channels: [] }, session);
+        const gotten = await graffiti.get(posted, schema);
+        expectTypeOf(posted.value.parts[0]).toEqualTypeOf<Blob>();
+        expectTypeOf(gotten.value.parts[0]).toEqualTypeOf<Blob>();
+        const deleted = await graffiti.delete(gotten, session);
+        for (const value of [posted.value, gotten.value, deleted.value as typeof gotten.value]) {
+          expect(value.parts.map(part => part.type)).toEqual(["", ""]);
+          const bytes = await Promise.all(value.parts.map(part => part.arrayBuffer()));
+          expect(bytes.map(buffer => new Uint8Array(buffer))).toEqual([new Uint8Array(), Uint8Array.of(0, 255)]);
+        }
+        await expect(graffiti.get(gotten, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
       });
 
       it("post and get with invalid schema", async () => {

@@ -24,6 +24,7 @@ import {
   type GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
 import { randomBytes } from "@noble/hashes/utils.js";
+import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
 import {
   encode as dagCborEncode,
   decode as dagCborDecode,
@@ -1169,8 +1170,7 @@ export class GraffitiDecentralized implements Graffiti {
 
           // Mask the object to not include any channels
           // and only include the recipient actor on the allowed list
-          const copy = JSON.parse(JSON.stringify(object)) as GraffitiObjectBase;
-          const masked = maskGraffitiObject(copy, [], recipient);
+          const masked = maskGraffitiObject(object, [], recipient);
 
           // Get the recipient's inbox
           const actorDocument = await this.dids.resolve(recipient);
@@ -1218,8 +1218,7 @@ export class GraffitiDecentralized implements Graffiti {
     } else {
       // Mask the object to not include any channels
       // and only include the recipient actor on the allowed list
-      const copy = JSON.parse(JSON.stringify(object)) as GraffitiObjectBase;
-      const masked = maskGraffitiObject(copy, []);
+      const masked = maskGraffitiObject(object, []);
 
       // Send the object to each shared inbox
       const sharedInboxes = resolvedSession.sharedInboxes;
@@ -1529,8 +1528,9 @@ export class GraffitiDecentralized implements Graffiti {
   }
 
   protected async digestMessage(message: Message<{}>): Promise<string> {
-    return this.stringEncoder.encode(STRING_ENCODER_METHOD_BASE64URL,
-      await this.contentAddresses.register(CONTENT_ADDRESS_METHOD_SHA256, dagCborEncode(message)));
+    const bytes = await encodeWithBlobs(message);
+    const digest = await this.contentAddresses.register(CONTENT_ADDRESS_METHOD_SHA256, bytes);
+    return this.stringEncoder.encode(STRING_ENCODER_METHOD_BASE64URL, digest);
   }
 
   protected async processOneMessage<Schema extends JSONSchema>(

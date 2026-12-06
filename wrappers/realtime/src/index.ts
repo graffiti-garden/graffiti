@@ -1,4 +1,5 @@
 import {
+  cloneGraffitiData,
   compileGraffitiObjectSchema,
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
@@ -269,7 +270,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
       const rooms = change.object.channels.flatMap(channel => this.connections.get(channel)?.room ?? []);
       if (!rooms.length) return;
       // Callers own the returned object; only live writes need a private copy.
-      change = structuredClone(change);
+      change = cloneGraffitiData(change);
       for (const room of rooms) room.send(change);
     } catch (error) {
       // The underlying write was accepted even if realtime setup failed.

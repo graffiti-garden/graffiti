@@ -70,7 +70,8 @@ import type { JSONSchema } from "json-schema-to-ts";
  * {
  *   name: "Theia Henderson",
  *   pronouns: "she/her",
- *   describes: "did:web:theias.place" // Theia's actor ID
+ *   describes: "did:web:theias.place", // Theia's actor ID
+ *   icon: new Blob([imageBytes]) // A byte string representing an image
  * }
  * ```
  *
