@@ -23,10 +23,7 @@ import {
   encode as dagCborEncode,
   decode as dagCborDecode,
 } from "@ipld/dag-cbor";
-import {
-  maskGraffitiObject,
-  type GraffitiObjectBase,
-} from "@graffiti-garden/api";
+import { maskGraffitiObject } from "@graffiti-garden/api";
 
 export function objectEncodingTests() {
   describe("object Urls", () => {
@@ -92,6 +89,7 @@ export function objectEncodingTests() {
         },
       },
       array: [1, "something 👻", { key: "value" }],
+      bytes: new Blob([Uint8Array.of(0, 255)]),
     };
     const channels = ["channel1👻", "channel2"];
     const allowed = ["did:web:noone.example.com", "did:web:someone.else.com"];
@@ -114,8 +112,7 @@ export function objectEncodingTests() {
       });
 
       for (const [index, recipient] of allowed.entries()) {
-        const copy = JSON.parse(JSON.stringify(object)) as GraffitiObjectBase;
-        const masked = maskGraffitiObject(copy, [], recipient);
+        const masked = maskGraffitiObject(object, [], recipient);
         await objectEncoding.validate(masked, tags, objectBytes, {
           recipient: recipient,
           allowedTicket: allowedTickets[index],

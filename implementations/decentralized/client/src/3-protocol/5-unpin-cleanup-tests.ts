@@ -107,12 +107,6 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
   describe("Deleted announcement cleanup with server", () => {
     const inboxes = new Inboxes();
     const [owner, recipient] = decentralizedTestUsers;
-    const rows = async (url: string) => (await environment.database()).prepare(`
-      SELECT m.message_id AS id, m.metadata, i.inbox_id, p.account_id AS sponsor
-      FROM inbox_messages m JOIN inboxes i ON i.inbox_seq = m.inbox_seq
-      LEFT JOIN inbox_message_pins p ON p.message_seq = m.message_seq
-      WHERE json_extract(m.object, '$.url') = ?
-    `).bind(url).all<{ id: string; metadata: ArrayBuffer; inbox_id: string; sponsor: number | null }>();
 
     test("replays cached deletions without repeating unpin requests", async () => {
       const [session] = useSessions();
@@ -134,7 +128,7 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       const [session] = useSessions();
       const writer = useGraffiti();
       const object = await writer.post({ value: {}, channels: [crypto.randomUUID()] }, session);
-      const sharedId = (await rows(object.url)).results.find(row => row.inbox_id === "shared")!.id;
+      const sharedId = (await environment.inboxMessagesFor(object.url)).find(row => row.inbox_id === "shared")!.id;
       await inboxes.pin(decentralizedSharedInbox, [sharedId], recipient.token);
       const unpin = vi.spyOn(Inboxes.prototype, "unpin").mockRejectedValue(new TypeError("Offline during cleanup"));
       try {
@@ -143,7 +137,7 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       } finally {
         unpin.mockRestore();
       }
-      expect((await rows(object.url)).results.filter(row => row.sponsor === owner.accountId)).toHaveLength(2);
+      expect((await environment.inboxMessagesFor(object.url)).filter(row => row.sponsor === owner.accountId)).toHaveLength(2);
 
       // A fresh instance has no verification evidence from before the deletion.
       // The server still reports these originals as pinned by this account.
@@ -151,7 +145,7 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       const scan = await collectDiscovery(reader.discover(object.channels, {}, { session }));
       expect(scan.entries).toEqual([]);
       await collectDiscovery(reader.continueDiscover(scan.cursor, { session }));
-      const after = (await rows(object.url)).results;
+      const after = await environment.inboxMessagesFor(object.url);
       expect(after.filter(row => row.sponsor === owner.accountId)).toHaveLength(0);
       expect(after.filter(row => row.sponsor === recipient.accountId).map(row => row.id)).toEqual([sharedId]);
     });
@@ -161,7 +155,7 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       const writer = useGraffiti();
       const unrelated = await writer.post({ value: { keep: true }, channels: [crypto.randomUUID()] }, session);
       const original = await writer.post({ value: {}, channels: [crypto.randomUUID()] }, session);
-      const originalRows = (await rows(original.url)).results;
+      const originalRows = await environment.inboxMessagesFor(original.url);
       const authorSharedId = originalRows.find(row => row.inbox_id === "shared")!.id;
       await inboxes.pin(decentralizedSharedInbox, [authorSharedId], recipient.token);
       // Deletion reads the personal original to find storage. Do not scan the
@@ -171,10 +165,10 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
         await useGraffiti().delete(original, session);
         expect(query.mock.calls.every(([endpoint]) => endpoint === owner.inboxEndpoint)).toBe(true);
       } finally { query.mockRestore(); }
-      const after = (await rows(original.url)).results;
+      const after = await environment.inboxMessagesFor(original.url);
       expect(after.filter(row => row.sponsor === owner.accountId).map(row => row.id)).toEqual([authorSharedId]);
       expect(after.filter(row => row.sponsor === recipient.accountId).map(row => row.id)).toEqual([authorSharedId]);
-      expect((await rows(unrelated.url)).results.filter(row => row.sponsor === owner.accountId)).toHaveLength(2);
+      expect((await environment.inboxMessagesFor(unrelated.url)).filter(row => row.sponsor === owner.accountId)).toHaveLength(2);
       // Both new deletion hints remain unpinned; neither refers to an old entry ID.
       const hints = after.filter(row => {
         const bytes = dagCborDecode<Uint8Array>(new Uint8Array(row.metadata));
@@ -191,11 +185,11 @@ export function unpinCleanupIntegrationTests(environment: DecentralizedTestEnvir
       const reader = useGraffiti();
       const original = await writer.post({ value: {}, channels: [crypto.randomUUID()], allowed: [recipientSession.actor] }, authorSession);
       const first = await collectDiscovery(reader.discover(original.channels, {}, { session: recipientSession }));
-      expect((await rows(original.url)).results.some(row => row.sponsor === recipient.accountId)).toBe(true);
+      expect((await environment.inboxMessagesFor(original.url)).some(row => row.sponsor === recipient.accountId)).toBe(true);
       await writer.delete(original, authorSession);
       const deleted = await collectDiscovery(reader.continueDiscover(first.cursor, { session: recipientSession }));
       expect(deleted.entries.some(item => !item.error && item.tombstone)).toBe(true);
-      expect((await rows(original.url)).results.every(row => row.sponsor === null)).toBe(true);
+      expect((await environment.inboxMessagesFor(original.url)).every(row => row.sponsor === null)).toBe(true);
     });
   });
 }

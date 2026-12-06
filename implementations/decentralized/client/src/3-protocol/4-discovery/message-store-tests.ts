@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, test, vi } from "vitest";
 import { mockCacheStorage } from "./cache-tests";
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import {
@@ -31,7 +31,7 @@ function message(index: number): InboxMessageBase {
 
 async function seed(store: MessageStore, count: number): Promise<CacheQueryValue> {
   return storeQueryPage(store, inboxUrl, queryKey, undefined, {
-    messages: Array.from({ length: count }, (_, index) => message(index)),
+    results: Array.from({ length: count }, (_, index) => message(index)),
     cursor: "server-cursor",
     hasMore: false,
   });
@@ -79,7 +79,7 @@ export function inboxCacheTests() {
       const original = message(0);
       const pinned = { ...original, [PINNED_BY_ME_KEY]: true };
       const query = await storeQueryPage(store, inboxUrl, queryKey, undefined, {
-        messages: [pinned], cursor: "server-cursor", hasMore: false,
+        results: [pinned], cursor: "server-cursor", hasMore: false,
       });
       // Another account can replay these bodies, but must not inherit this pin.
       expect(await replayQuery(store, inboxUrl, queryKey, query)).toEqual([original]);
@@ -103,22 +103,37 @@ export function inboxCacheTests() {
     test.each(["cache", "memory"])("retains payloads independently of query histories and rejects changed bodies (%s)", async storage => {
       if (storage === "memory") vi.stubGlobal("caches", undefined);
       const store = await createMessageStore();
-      await seed(store, 1);
-      const messageId = "message-0";
+      const original = message(0);
+      original.m.o.value.data = new Blob([Uint8Array.of(1)]);
+      await storeQueryPage(store, inboxUrl, queryKey, undefined, {
+        results: [original], cursor: "server-cursor", hasMore: false,
+      });
       // Expiring a query must not erase a message still referenced by Graffiti.
       await store.deleteQuery(queryKey);
-      expect(await store.getMessage(inboxUrl, messageId)).toEqual(message(0));
+      const cached = await store.getMessage(inboxUrl, original.id);
+      const blob = cached?.m.o.value.data;
+      assert(blob instanceof Blob);
+      expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(1));
       // Repeating the same immutable announcement is harmless.
-      const repeated = message(0);
-      await store.setMessages(inboxUrl, [repeated]);
-      expect(await store.getMessage(inboxUrl, messageId)).toEqual(repeated);
+      await store.setMessages(inboxUrl, [structuredClone(original)]);
       const changed = message(0);
-      changed.m.o.value.index = -1;
+      changed.m.o.value.data = new Blob([Uint8Array.of(2)]);
       await expect(storeQueryPage(store, inboxUrl, queryKey, undefined, {
-        messages: [changed], cursor: "changed-body", hasMore: false,
+        results: [changed], cursor: "changed-body", hasMore: false,
       })).rejects.toThrow("Inbox changed an existing announcement");
       expect(await store.getQuery(queryKey)).toBeUndefined();
-      expect(await store.getMessage(inboxUrl, messageId)).toEqual(repeated);
+      expect(await store.getMessage(inboxUrl, original.id)).toEqual(original);
+    });
+
+    test("rejects conflicting copies of a new ID in the same page", async () => {
+      const store = await createMessageStore();
+      const first = message(0);
+      const second = { ...message(1), id: first.id };
+      await expect(storeQueryPage(store, inboxUrl, queryKey, undefined, {
+        results: [first, second], cursor: "server-cursor", hasMore: false,
+      })).rejects.toThrow("Inbox changed an existing announcement");
+      expect(await store.getMessage(inboxUrl, first.id)).toBeUndefined();
+      expect(await store.getQuery(queryKey)).toBeUndefined();
     });
 
     test("invalidates a missing cached message", async () => {
@@ -148,8 +163,9 @@ export function inboxCacheTests() {
     test("keeps the previous cursor when only part of a page can be saved", async () => {
       const store = await createMessageStore();
       const previous = await seed(store, 1);
-      const page = { messages: [message(1), message(2)], cursor: "next-page", hasMore: false };
-      caches("graffiti-inbox-messages-v3").put.mockRejectedValueOnce(
+      const page = { results: [message(1), message(2)], cursor: "next-page", hasMore: false };
+      const cache = caches("graffiti-inbox-messages-v3");
+      cache.put.mockRejectedValueOnce(
         new DOMException("Cache full", "QuotaExceededError"),
       );
 
@@ -159,7 +175,9 @@ export function inboxCacheTests() {
       // The other write finished before releasing the lock. Retrying the
       // same page must safely reuse it and then advance the query.
       expect(await store.getMessage(inboxUrl, "message-2")).toEqual(message(2));
+      cache.put.mockClear();
       const retried = await storeQueryPage(store, inboxUrl, queryKey, previous, page);
+      expect(cache.put).toHaveBeenCalledTimes(1);
       expect(await replayQuery(store, inboxUrl, queryKey, retried)).toEqual([
         message(0), message(1), message(2),
       ]);

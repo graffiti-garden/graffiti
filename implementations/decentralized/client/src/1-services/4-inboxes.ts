@@ -1,5 +1,6 @@
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
+import { blobsFromDecodedValue, encodeWithBlobs } from "@graffiti-garden/byte-strings";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
 import {
   type infer as infer_,
@@ -10,6 +11,7 @@ import {
   nullable,
   strictObject,
   looseObject,
+  overwrite,
   custom,
   object,
   boolean,
@@ -31,11 +33,10 @@ export class Inboxes {
       headers: {
         "Content-Type": "application/cbor",
       },
-      body: new Uint8Array(dagCborEncode({ m: message })),
+      body: await encodeWithBlobs({ m: message }),
     });
 
-    const blob = await response.blob();
-    const cbor = dagCborDecode(await blob.arrayBuffer());
+    const cbor = dagCborDecode(await response.arrayBuffer());
     const parsed = SendResponseSchema.parse(cbor);
     return parsed.id;
   }
@@ -113,13 +114,14 @@ export class Inboxes {
         ? Date.now() + retryAfter * 1000
         : undefined;
 
-    const decoded = dagCborDecode(new Uint8Array(await response.arrayBuffer()));
+    const decoded = dagCborDecode(await response.arrayBuffer());
     return { ...MessageResultSchema.parse(decoded), waitTil };
   }
 }
 
 const GraffitiObjectSchema = strictObject({
-  value: looseObject({}),
+  // Only object values expose CBOR byte strings as Blobs. Tags and metadata keep their bytes.
+  value: looseObject({}).check(overwrite(blobsFromDecodedValue)),
   channels: array(string()),
   allowed: optional(nullable(array(url()))),
   url: url(),

@@ -131,26 +131,16 @@ export function publicationPinIntegrationTests(
         value: {}, channels: [crypto.randomUUID()],
         ...(privateObject ? { allowed: [author.actor, recipient.actor] } : {}),
       }, author);
-      const db = await environment.database();
-      const pins = () => db.prepare(`
-        SELECT i.account_id AS owner, p.account_id AS sponsor
-        FROM inbox_message_pins p JOIN inbox_messages m ON m.message_seq = p.message_seq
-        JOIN inboxes i ON i.inbox_seq = m.inbox_seq
-        WHERE json_extract(m.object, '$.url') = ? ORDER BY owner
-      `).bind(object.url).all<{ owner: number; sponsor: number }>();
+      const pins = async () => (await environment.inboxMessagesFor(object.url))
+        .filter(row => row.sponsor !== null).map(({ owner, sponsor }) => ({ owner, sponsor }));
       const sponsor = decentralizedTestUsers[0].accountId;
-      expect((await pins()).results).toEqual([
+      expect(await pins()).toEqual([
         ...(!privateObject ? [{ owner: 0, sponsor }] : []),
         { owner: sponsor, sponsor },
       ]);
       // The complete author copy is enough, even when the author is allowed.
       // An extra recipient copy would have only one ticket for the full list.
-      const authorMessages = await db.prepare(`
-        SELECT m.message_seq FROM inbox_messages m
-        JOIN inboxes i ON i.inbox_seq = m.inbox_seq
-        WHERE i.account_id = ? AND json_extract(m.object, '$.url') = ?
-      `).bind(sponsor, object.url).all();
-      expect(authorMessages.results).toHaveLength(1);
+      expect((await environment.inboxMessagesFor(object.url)).filter(row => row.owner === sponsor)).toHaveLength(1);
       // Existing reads/deletion still use the current announcement format.
       expect((await writer.get(object.url, {}, { session: author })).url).toBe(object.url);
       if (privateObject) {
@@ -159,7 +149,7 @@ export function publicationPinIntegrationTests(
         // Skipping the author must preserve this recipient's ticket index.
         expect((await useGraffiti().get(object.url, {}, { session: recipient })).url).toBe(object.url);
         const recipientId = decentralizedTestUsers[1].accountId;
-        expect((await pins()).results).toEqual([
+        expect(await pins()).toEqual([
           { owner: sponsor, sponsor }, { owner: recipientId, sponsor: recipientId },
         ]);
       }

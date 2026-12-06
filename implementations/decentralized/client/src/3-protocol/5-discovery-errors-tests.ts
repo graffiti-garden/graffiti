@@ -116,10 +116,12 @@ export function discoveryErrorTests() {
         vi.mocked(fetch).mockResolvedValueOnce(inboxPage([first.message, second.message]));
       }
       const failure = new TypeError("Connection lost");
-      const read = vi.spyOn(graffiti.services.buckets, "get")
-        .mockRejectedValueOnce(failure)
-        .mockResolvedValueOnce(second.bytes)
-        .mockResolvedValue(first.bytes);
+      const available = new Map([[second.message.id, second.bytes], [third.message.id, third.bytes]]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_, key) => {
+        const bytes = available.get(key);
+        if (!bytes) throw failure;
+        return bytes;
+      });
       const result = await collectDiscovery(cursor
         ? graffiti.continueDiscover<{}>(cursor)
         : graffiti.discover<{}>([channel], {}));
@@ -137,7 +139,6 @@ export function discoveryErrorTests() {
       // A poll before the retry is due still returns new objects and completes
       // without waiting or replaying the already delivered second object.
       vi.mocked(fetch).mockResolvedValueOnce(inboxPage([third.message]));
-      read.mockResolvedValueOnce(third.bytes);
       const deferred = await collectDiscovery(graffiti.continueDiscover<{}>(result.cursor));
       expect(deferred.entries).toEqual([
         { object: third.message.m.o },
@@ -147,6 +148,7 @@ export function discoveryErrorTests() {
       expect(read).toHaveBeenCalledTimes(3);
 
       // Only the failed message is replayed when a later poll finds it due.
+      available.set(first.message.id, first.bytes);
       now += 1000;
       const recovered = await collectDiscovery(graffiti.continueDiscover<{}>(deferred.cursor));
       expect(recovered.entries).toEqual([{ object: first.message.m.o }]);
@@ -197,7 +199,7 @@ export function discoveryErrorTests() {
       // The failed retries are cooling down, so the next poll can attempt the
       // two previously deferred reads. No messages are lost to the retry budget.
       cursor = await finishDiscovery(graffiti.continueDiscover<{}>(cursor));
-      expect(read.mock.calls.slice(-2).map(([, key]) => key)).toEqual(["32", "33"]);
+      expect(read.mock.calls.slice(-2).map(([, key]) => key).sort()).toEqual(["32", "33"]);
       expect(read).toHaveBeenCalledTimes(34 + 34);
       expect(checkpoint(cursor).pending).toHaveLength(34);
     });

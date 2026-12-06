@@ -20,7 +20,7 @@ import {
   cloneGraffitiData,
   GraffitiErrorCursorExpired,
 } from "@graffiti-garden/api";
-import { valueWithBlobs, valueWithByteArrays } from "@graffiti-garden/byte-strings";
+import { encodeWithBlobs, valueWithBlobs } from "@graffiti-garden/byte-strings";
 import {
   randomBase64,
   decodeObjectUrl,
@@ -77,11 +77,6 @@ type ContinueDiscoverParams = {
   lastDiscovered: number;
   ifModifiedSince: number;
 };
-
-async function encodeValue(value: GraffitiObjectBase["value"]) {
-  const { encode } = await import("@ipld/dag-cbor");
-  return base64.baseEncode(encode(await valueWithByteArrays(value)));
-}
 
 async function readObject(
   doc: GraffitiObjectData & PouchDB.Core.IdMeta,
@@ -291,7 +286,7 @@ export class GraffitiLocalObjects {
       await db.put({
         _id: object.url,
         kind,
-        value: await encodeValue(value),
+        value: base64.baseEncode(await encodeWithBlobs(value)),
         channels,
         allowed,
         lastModified: await this.getOperationClock(),
