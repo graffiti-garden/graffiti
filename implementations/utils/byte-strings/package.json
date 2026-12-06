@@ -1,6 +1,6 @@
 {
   "name": "@graffiti-garden/byte-strings",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Convert nested Graffiti byte strings between Blobs and byte arrays",
   "type": "module",
   "types": "./dist/index.d.ts",
@@ -27,7 +27,7 @@
     "directory": "implementations/utils/byte-strings"
   },
   "dependencies": {
-    "@graffiti-garden/api": "^1.6.0",
+    "@graffiti-garden/api": "^1.7.0",
     "@ipld/dag-cbor": "^10.0.2"
   },
   "devDependencies": {
