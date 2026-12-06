@@ -1,4 +1,4 @@
-import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
+import { graffitiToCBOR } from "@graffiti-garden/api";
 import { decode } from "@ipld/dag-cbor";
 
 /** Bound lock acquisition, but never interrupt work already holding the lock. */
@@ -63,7 +63,7 @@ export class OutboxCache<T> {
 
   async set(key: string, value: T): Promise<void> {
     const cache = await this.open();
-    await cache.put(this.url(key), new Response(await encodeWithBlobs(value)));
+    await cache.put(this.url(key), new Response(await graffitiToCBOR(value)));
   }
 
   async delete(key: string): Promise<void> {

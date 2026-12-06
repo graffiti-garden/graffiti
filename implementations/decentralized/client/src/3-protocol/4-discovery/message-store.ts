@@ -1,5 +1,4 @@
-import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
-import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
+import { graffitiToCBOR, GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import { decode } from "@ipld/dag-cbor";
 import { InboxMessageBaseSchema, type InboxMessageBase } from "../../1-services/4-inboxes";
 import { cacheBatch, createCache } from "./cache";
@@ -95,8 +94,8 @@ export async function storeQueryPage(
 
 // Announcement bodies are immutable, even across queries.
 async function checkPayload(previous: InboxMessageBase, next: InboxMessageBase) {
-  const original = await encodeWithBlobs(previous.m);
-  const received = await encodeWithBlobs(next.m);
+  const original = await graffitiToCBOR(previous.m);
+  const received = await graffitiToCBOR(next.m);
   if (previous.id !== next.id || original.length !== received.length || !original.every((byte, i) => byte === received[i])) {
     throw new Error("Inbox changed an existing announcement");
   }
@@ -104,7 +103,7 @@ async function checkPayload(previous: InboxMessageBase, next: InboxMessageBase) 
 
 export async function createMessageStore(): Promise<MessageStore> {
   const messages = await createCache<InboxMessageBase>("graffiti-inbox-messages-v3", {
-    encode: encodeWithBlobs,
+    encode: graffitiToCBOR,
     decode: bytes => InboxMessageBaseSchema.parse(decode(bytes)),
   });
   const queries = await createCache<CacheQueryValue>("graffiti-inbox-queries-v3");

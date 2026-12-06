@@ -122,6 +122,88 @@ export function cloneGraffitiData(data: unknown): unknown {
   );
 }
 
+// A visitor can replace a byte string immediately or after reading a Blob.
+function copyByteStrings<T>(
+  value: object,
+  isByteString: (item: unknown) => item is T,
+  visit: (bytes: T, replace: (replacement: Blob | Uint8Array) => void) => void,
+): object {
+  const copy = Array.isArray(value) ? Array.from(value) : { ...value };
+  for (const [key, item] of Object.entries(copy)) {
+    if (isByteString(item)) {
+      visit(item, (replacement) => Reflect.set(copy, key, replacement));
+    } else if (item !== null && typeof item === "object" &&
+        (Array.isArray(item) || Object.prototype.toString.call(item) === "[object Object]")) {
+      Reflect.set(copy, key, copyByteStrings(item, isByteString, visit));
+    }
+  }
+  return copy;
+}
+
+/**
+ * Copy a decoded Graffiti object value, turning its nested byte arrays into
+ * immutable Blobs. The caller can continue to use or modify the original arrays.
+ * @internal
+ */
+export function byteArraysToBlobs(value: Record<string, unknown>): Record<string, unknown> {
+  return copyByteStrings(value, ArrayBuffer.isView, (bytes, replace) => {
+    replace(new Blob([bytes as ArrayBufferView<ArrayBuffer>]));
+  }) as Record<string, unknown>;
+}
+
+// The same Blob can be encoded for storage and several recipients. Share its
+// read, but let GC reclaim the buffer while the application keeps the Blob.
+const blobBytes = new WeakMap<Blob, WeakRef<Promise<Uint8Array>>>();
+
+function readBlob(blob: Blob): Promise<Uint8Array> {
+  let bytes = blobBytes.get(blob)?.deref();
+  if (!bytes) {
+    bytes = Blob.prototype.arrayBuffer.call(blob).then(buffer => new Uint8Array(buffer)).catch(error => {
+      blobBytes.delete(blob);
+      throw error;
+    });
+    blobBytes.set(blob, new WeakRef(bytes));
+  }
+  return bytes;
+}
+
+/**
+ * Encode Graffiti data as DAG-CBOR, including nested Blobs as byte strings.
+ * Use maxBytes to limit the byte length of the complete encoding.
+ */
+export async function graffitiToCBOR(
+  data: unknown,
+  { maxBytes = Infinity }: { maxBytes?: number } = {},
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (maxBytes !== Infinity && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+    throw new RangeError("maxBytes must be a nonnegative safe integer or Infinity");
+  }
+  const reads: Array<() => Promise<void>> = [];
+  let blobBytesTotal = 0;
+  // Visit the root as an array element so it can be a byte string itself.
+  const values = copyByteStrings([data], isGraffitiByteString, (blob, replace) => {
+    // Blob payloads alone can exceed the limit before any bytes are read.
+    blobBytesTotal += blob.size;
+    if (blobBytesTotal > maxBytes) throw new Error("The object is too large");
+    reads.push(async () => replace(await readBlob(blob)));
+  }) as unknown[];
+  for (const read of reads) await read();
+  const { encode } = await import("@ipld/dag-cbor");
+  const bytes = encode(values[0]) as Uint8Array<ArrayBuffer>;
+  if (bytes.byteLength > maxBytes) throw new Error("The object is too large");
+  return bytes;
+}
+
+/**
+ * Decode DAG-CBOR into Graffiti data. Each byte string becomes an immutable Blob.
+ */
+export async function cborToGraffiti<T = unknown>(
+  bytes: Uint8Array | ArrayBuffer,
+): Promise<T> {
+  const { decode } = await import("@ipld/dag-cbor");
+  return byteArraysToBlobs({ value: decode(bytes) }).value as T;
+}
+
 const COMPILED_SCHEMA_CACHE_LIMIT = 128;
 type SchemaCompiler = (schema: JSONSchema) => ReturnType<Ajv["compile"]>;
 let compilerInitialization: Promise<SchemaCompiler> | undefined;

@@ -2,7 +2,7 @@ import {
   GraffitiErrorCursorExpired,
   type GraffitiObjectBase,
 } from "@graffiti-garden/api";
-import { blobsFromDecodedValue } from "@graffiti-garden/byte-strings";
+import { byteArraysToBlobs } from "@graffiti-garden/api/utilities";
 import { cacheBatch, OutboxCache, withLock } from "./cache.js";
 import type { PreparedPost } from "./index.js";
 
@@ -29,7 +29,7 @@ const HISTORY = 1024;
 // Only the object's value contains Graffiti byte strings. Prepared upload
 // buffers elsewhere in the same record must stay Uint8Arrays for postPrepared.
 function restoreValue({ object }: PreparedPost) {
-  object.value = blobsFromDecodedValue(object.value);
+  object.value = byteArraysToBlobs(object.value);
 }
 
 /** Pending writes and a bounded change log; published objects belong to graffiti. */

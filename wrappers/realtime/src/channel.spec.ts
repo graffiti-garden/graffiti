@@ -1,8 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import type { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { localGraffiti } from "../test/graffiti-local.js";
-import { cloneGraffitiData, GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
-import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
+import { graffitiToCBOR, cloneGraffitiData, GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
 import { decode } from "@ipld/dag-cbor";
 
 const factory = vi.hoisted(() => vi.fn());
@@ -38,7 +37,7 @@ function transport() {
     },
     disconnect: () => onLeave({ peerId: "peer" }),
     receive: async (change: any, recipient: string | null = change.object?.allowed ? "did:example:alice" : null) => {
-      const bytes = await encodeWithBlobs(cloneGraffitiData({ ...change, recipient }));
+      const bytes = await graffitiToCBOR(cloneGraffitiData({ ...change, recipient }));
       await onMessage(bytes, { peerId: "peer" });
     },
   };

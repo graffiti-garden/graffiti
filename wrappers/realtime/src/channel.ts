@@ -1,4 +1,5 @@
 import {
+  graffitiToCBOR,
   GraffitiObjectJSONSchema,
   compileGraffitiObjectSchema,
   isActorAllowedGraffitiObject,
@@ -7,7 +8,7 @@ import {
   type GraffitiObjectBase,
   type GraffitiSession,
 } from "@graffiti-garden/api";
-import { blobsFromDecodedValue, encodeWithBlobs } from "@graffiti-garden/byte-strings";
+import { byteArraysToBlobs } from "@graffiti-garden/api/utilities";
 import { decode } from "@ipld/dag-cbor";
 import { joinRoom, scale } from "@trystero-p2p/nostr";
 import { deleteAbandonedProofs, deleteProof, retainProof } from "./proofs.js";
@@ -95,7 +96,7 @@ export class Channel {
             !change.object.channels.includes(channel) ||
             (change.tombstone !== undefined && change.tombstone !== true) ||
             !isActorAllowedGraffitiObject(change.object, recipient ? { actor: recipient } : null)) return;
-        change.object.value = blobsFromDecodedValue(change.object.value);
+        change.object.value = byteArraysToBlobs(change.object.value);
         this.receive(change, recipient);
       } catch (error) {
         this.report(error);
@@ -218,7 +219,7 @@ export class Channel {
       // needed here, to avoid sending private data to an unauthenticated actor.
       const proofs = peer.proofs;
       for (const recipient of this.recipients(change, proofs.values())) {
-        const packet = messages.get(recipient) ?? encodeWithBlobs({
+        const packet = messages.get(recipient) ?? graffitiToCBOR({
           ...change, recipient,
           object: maskGraffitiObject(change.object, [this.channel], recipient),
         });

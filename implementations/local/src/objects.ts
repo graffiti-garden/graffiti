@@ -9,6 +9,8 @@ import type {
   GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
 import {
+  graffitiToCBOR,
+  cborToGraffiti,
   normalizeGraffitiReadOptions,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
@@ -20,7 +22,6 @@ import {
   cloneGraffitiData,
   GraffitiErrorCursorExpired,
 } from "@graffiti-garden/api";
-import { encodeWithBlobs, valueWithBlobs } from "@graffiti-garden/byte-strings";
 import {
   randomBase64,
   decodeObjectUrl,
@@ -83,8 +84,7 @@ async function readObject(
 ): Promise<GraffitiObjectBase> {
   const { _id: url, channels, allowed } = doc;
   const { actor } = decodeObjectUrl(url);
-  const { decode } = await import("@ipld/dag-cbor");
-  const value = valueWithBlobs(decode(base64.baseDecode(doc.value)));
+  const value = await cborToGraffiti<GraffitiObjectBase["value"]>(base64.baseDecode(doc.value));
   return { url, actor, channels, allowed, value };
 }
 
@@ -286,7 +286,7 @@ export class GraffitiLocalObjects {
       await db.put({
         _id: object.url,
         kind,
-        value: base64.baseEncode(await encodeWithBlobs(value)),
+        value: base64.baseEncode(await graffitiToCBOR(value)),
         channels,
         allowed,
         lastModified: await this.getOperationClock(),

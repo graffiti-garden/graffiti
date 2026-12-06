@@ -1,5 +1,6 @@
 import type { JSONSchema } from "json-schema-to-ts";
 import {
+  graffitiToCBOR,
   normalizeGraffitiReadOptions,
   GraffitiErrorNotFound,
   maskGraffitiObject,
@@ -24,7 +25,6 @@ import {
   type GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
 import { randomBytes } from "@noble/hashes/utils.js";
-import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
 import {
   encode as dagCborEncode,
   decode as dagCborDecode,
@@ -1528,7 +1528,7 @@ export class GraffitiDecentralized implements Graffiti {
   }
 
   protected async digestMessage(message: Message<{}>): Promise<string> {
-    const bytes = await encodeWithBlobs(message);
+    const bytes = await graffitiToCBOR(message);
     const digest = await this.contentAddresses.register(CONTENT_ADDRESS_METHOD_SHA256, bytes);
     return this.stringEncoder.encode(STRING_ENCODER_METHOD_BASE64URL, digest);
   }
