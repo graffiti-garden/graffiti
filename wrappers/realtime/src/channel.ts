@@ -7,6 +7,8 @@ import {
   type GraffitiObjectBase,
   type GraffitiSession,
 } from "@graffiti-garden/api";
+import { blobsFromDecodedValue, encodeWithBlobs } from "@graffiti-garden/byte-strings";
+import { decode } from "@ipld/dag-cbor";
 import { joinRoom, scale } from "@trystero-p2p/nostr";
 import { deleteAbandonedProofs, deleteProof, retainProof } from "./proofs.js";
 
@@ -27,7 +29,7 @@ type Peer = {
   needsSync: boolean;
   sending: boolean;
 };
-const protocol = "graffiti-wrapper-realtime/v2";
+const protocol = "graffiti-wrapper-realtime/v3";
 
 /** One channel's transport and actor proofs, owned by one realtime wrapper. */
 export class Channel {
@@ -55,7 +57,7 @@ export class Channel {
     }, `channel:${channel}`);
     // Acknowledgements let us retry failed proof lookups, without queuing data.
     this.identities = this.transport.makeAction<string[], null>("identities", { kind: "request" });
-    this.changes = this.transport.makeAction<Message>("objects");
+    this.changes = this.transport.makeAction<Uint8Array>("objects");
     const validate = compileGraffitiObjectSchema(GraffitiObjectJSONSchema);
     void validate.catch(error => this.report(error));
     this.transport.onError(error => this.report(new Error(error.message, { cause: error })));
@@ -77,21 +79,24 @@ export class Channel {
       void this.syncIdentities(peerId, peer);
     });
     this.transport.onPeerLeave(({ peerId }) => this.peers.delete(peerId));
-    this.changes.onMessage(async (message, { peerId }) => {
+    this.changes.onMessage(async (bytes, { peerId }) => {
       try {
         const peer = this.peers.get(peerId);
-        if (!peer || this.closed) return;
-        const { recipient, ...change } = message;
+        const isObject = await validate;
+        // A disconnected or unauthenticated peer cannot supply an author.
+        if (this.closed || !peer?.proofs.size || this.peers.get(peerId) !== peer) return;
+        const { recipient, ...change } = decode<Message>(bytes);
         if (recipient !== null && typeof recipient !== "string") return;
         // Never trust a message's actor, recipient, or channel list merely
         // because it arrived over an encrypted connection.
-        if (!(await validate)(change.object) ||
+        if (!isObject(change.object) ||
             ![...peer.proofs.values()].includes(change.object.actor) ||
             (recipient !== null && !this.bindings.has(recipient)) ||
             !change.object.channels.includes(channel) ||
             (change.tombstone !== undefined && change.tombstone !== true) ||
             !isActorAllowedGraffitiObject(change.object, recipient ? { actor: recipient } : null)) return;
-        if (this.peers.get(peerId) === peer && !this.closed) this.receive(change, recipient);
+        change.object.value = blobsFromDecodedValue(change.object.value);
+        this.receive(change, recipient);
       } catch (error) {
         this.report(error);
       }
@@ -205,15 +210,23 @@ export class Channel {
     this.onChange({ ...change, object: maskGraffitiObject(change.object, [this.channel], recipient) }, recipient);
   }
 
-  private async deliver(change: Change, peerId: string, peer: Peer) {
-    if (this.closed || this.peers.get(peerId) !== peer || peer.sending) return;
+  private async deliver(change: Change, peerId: string, peer: Peer, messages: Map<string | null, Promise<Uint8Array>>) {
+    if (peer.sending) return;
     peer.sending = true;
     try {
       // Author authentication is enforced on receipt. Only recipient proofs are
       // needed here, to avoid sending private data to an unauthenticated actor.
-      for (const recipient of this.recipients(change, peer.proofs.values())) {
-        const object = maskGraffitiObject(change.object, [this.channel], recipient);
-        await this.changes.send({ object, tombstone: change.tombstone, recipient }, { target: peerId });
+      const proofs = peer.proofs;
+      for (const recipient of this.recipients(change, proofs.values())) {
+        const packet = messages.get(recipient) ?? encodeWithBlobs({
+          ...change, recipient,
+          object: maskGraffitiObject(change.object, [this.channel], recipient),
+        });
+        messages.set(recipient, packet);
+        const bytes = await packet;
+        if (this.peers.get(peerId) !== peer) return;
+        if (recipient !== null && peer.proofs !== proofs && ![...peer.proofs.values()].includes(recipient)) continue;
+        await this.changes.send(bytes, { target: peerId });
       }
     } catch (error) {
       this.report(error);
@@ -228,7 +241,9 @@ export class Channel {
     // locally even while the proof needed by remote peers is still publishing.
     const actors = [change.object.actor, ...this.bindings.keys()];
     for (const recipient of this.recipients(change, actors)) this.receive(change, recipient);
-    for (const [id, peer] of this.peers) void this.deliver(change, id, peer);
+    // Peers with the same recipient view can share one encoded packet.
+    const messages = new Map<string | null, Promise<Uint8Array>>();
+    for (const [id, peer] of this.peers) void this.deliver(change, id, peer, messages);
   }
 
   async close() {

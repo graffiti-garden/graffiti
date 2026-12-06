@@ -3,6 +3,7 @@ import {
   GraffitiErrorForbidden,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
+  cloneGraffitiData,
   compileGraffitiObjectSchema,
   isActorAllowedGraffitiObject,
   maskGraffitiObject,
@@ -26,6 +27,13 @@ import { UnloadWarning } from "./unload-warning.js";
 /** Serializable publication data, including the object's final identity. */
 export interface PreparedPost {
   object: GraffitiObjectBase;
+}
+
+// Backends may return an explicit undefined allowed list. CBOR requires omission.
+function omitUndefinedAllowed<T extends PreparedPost>(data: T): T {
+  if (data.object.allowed !== undefined || !("allowed" in data.object)) return data;
+  const { allowed, ...object } = data.object;
+  return { ...data, object };
 }
 
 export interface GraffitiOutboxOptions<Prepared extends PreparedPost> {
@@ -119,11 +127,11 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     this.sessions.set(session.actor, session);
     if (known && !rescan) return;
     try {
-      for (const { data, due, retryAt } of await this.store.all()) {
+      for (const deadline of await this.store.deadlines()) {
         // A login rescan must not replace an already-paused local deadline
         // with the earlier wall-clock deadline saved for crash recovery.
-        if (data.object.actor === session.actor && !this.writes.has(data.object.url))
-          this.schedule(data.object, due, retryAt);
+        if (deadline.actor === session.actor && !this.writes.has(deadline.url))
+          this.schedule(deadline, deadline.due, deadline.retryAt);
       }
     } catch (error) {
       this.sessions.delete(session.actor);
@@ -131,7 +139,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     }
   }
 
-  private schedule({ url, actor }: GraffitiObjectBase, due: number, retryAt = due) {
+  private schedule({ url, actor }: Pick<GraffitiObjectBase, "url" | "actor">, due: number, retryAt = due) {
     this.unloadWarning.add(url, this.writes.deadline(due));
     this.writes.add(url, actor, retryAt);
   }
@@ -140,12 +148,10 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     object: GraffitiPostObject<Schema>,
     session: GraffitiSession,
   ): Promise<GraffitiObject<Schema>> => {
+    const snapshot = cloneGraffitiData(object);
     await this.resume(session);
-    const prepared = await this.options.preparePost(
-      structuredClone(object),
-      session,
-    );
-    const { due } = await this.store.put({ data: prepared }, this.gracePeriod);
+    const prepared = await this.options.preparePost(snapshot, session);
+    const { due } = await this.store.put({ data: omitUndefinedAllowed(prepared) }, this.gracePeriod);
     this.schedule(prepared.object, due);
     return structuredClone(prepared.object) as GraffitiObject<Schema>;
   };
@@ -220,11 +226,8 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
         this.writes.remove(url);
         this.unloadWarning.remove(url);
       } else {
-        // get() may return an explicit undefined allowed list; omit it for CBOR.
-        const { allowed, ...publicObject } = object;
-        const data = { object: allowed === undefined ? publicObject : object };
         const { due } = await this.store.put(
-          { data, tombstone: true },
+          { data: omitUndefinedAllowed({ object }), tombstone: true },
           this.gracePeriod,
         );
         this.schedule(object, due);

@@ -18,12 +18,19 @@ test("flush warns before leaving, and Cache Storage recovers posts and deletes d
       window.local = new GraffitiLocal({ continueBuffer: 0 });
       window.graffiti = new GraffitiOutbox({
         graffiti: local, gracePeriod: 60000,
-        preparePost: async (...args) => ({ ...await local.preparePost(...args), bytes: new Uint8Array([1, 2, 3]) }),
+        preparePost: async (...args) => {
+          const { object } = await local.preparePost(...args);
+          return { object: { ...object, allowed: undefined }, bytes: Uint8Array.of(1, 2, 3) };
+        },
         postPrepared: async (prepared, session) => {
           await window.uploadBlocked;
-          window.preparedBytes = Array.from(prepared.bytes);
+          window.preparedBytes = prepared.bytes instanceof Uint8Array && Array.from(prepared.bytes);
           await local.postPrepared(prepared, session);
         },
+      });
+      // Playwright serializes the result of evaluate. Read the Blob in the page.
+      window.readObject = async object => ({
+        ...object, value: { bytes: Array.from(new Uint8Array(await object.value.bytes.arrayBuffer())) },
       });
     `,
     },
@@ -63,8 +70,9 @@ test("flush warns before leaving, and Cache Storage recovers posts and deletes d
     await page.waitForFunction("window.graffiti");
     await page.getByRole("button").click(); // Browsers require user interaction.
     const object = await page.evaluate<GraffitiObjectBase>(
-      `graffiti.post({ value: { x: 1 }, channels: ['game'] }, session)`,
+      `graffiti.post({ value: { bytes: new Blob([Uint8Array.of(0, 255)]) }, channels: ['game'] }, session).then(readObject)`,
     );
+    expect(object.value).toEqual({ bytes: [0, 255] });
     expect(
       await page.evaluate(
         `local.get(${JSON.stringify(object)}, {}).then(() => false, () => true)`,
@@ -93,7 +101,7 @@ test("flush warns before leaving, and Cache Storage recovers posts and deletes d
     await page.waitForFunction("window.graffiti");
     expect(
       await page.evaluate(
-        `graffiti.get(${JSON.stringify(object)}, {}, session)`,
+        `graffiti.get(${JSON.stringify(object)}, {}, session).then(readObject)`,
       ),
     ).toEqual(object);
     expect(await warns()).toBe(false);
@@ -101,7 +109,7 @@ test("flush warns before leaving, and Cache Storage recovers posts and deletes d
       `graffiti.flush(${JSON.stringify(object.url)}, session)`,
     );
     expect(
-      await page.evaluate(`local.get(${JSON.stringify(object)}, {}, session)`),
+      await page.evaluate(`local.get(${JSON.stringify(object)}, {}, session).then(readObject)`),
     ).toEqual(object);
     expect(await page.evaluate("window.preparedBytes")).toEqual([1, 2, 3]);
     await page.evaluate(`graffiti.delete(${JSON.stringify(object.url)}, session)`);
@@ -109,7 +117,7 @@ test("flush warns before leaving, and Cache Storage recovers posts and deletes d
     await page.reload();
     await page.waitForFunction("window.graffiti");
     expect(
-      await page.evaluate(`local.get(${JSON.stringify(object)}, {}, session)`),
+      await page.evaluate(`local.get(${JSON.stringify(object)}, {}, session).then(readObject)`),
     ).toEqual(object);
     expect(await page.evaluate(`
       graffiti.get(${JSON.stringify(object)}, {}, session)

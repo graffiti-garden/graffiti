@@ -68,8 +68,9 @@ test("Nostr peers share public data anonymously and authenticate multiple actors
   const channel = crypto.randomUUID(), database = `realtime-${channel}`;
   const author = factories[0].start(database, channel, ["did:example:alice"]);
   const reader = factories[1].start(database, channel, [], true);
+  const value = { parts: [new Blob([Uint8Array.of(0, 255)])] };
   const publicChange: Change = { object: { url: "test:public", actor: "did:example:alice",
-    channels: [channel, "hidden"], value: { x: 1 } } };
+    channels: [channel, "hidden"], value } };
   // Like an ongoing stream, send future updates while connection/authentication
   // completes. Updates sent before then are deliberately not replayed.
   async function deliver(change: Change) {
@@ -82,7 +83,10 @@ test("Nostr peers share public data anonymously and authenticate multiple actors
   try {
     await deliver(publicChange);
     expect(reader.received[0].recipient).toBe(null);
-    expect(reader.received[0].change.object.channels).toEqual([channel]);
+    const received = reader.received[0].change.object;
+    expect(received.channels).toEqual([channel]);
+    const [bytes] = (received.value as typeof value).parts;
+    expect(new Uint8Array(await bytes.arrayBuffer())).toEqual(Uint8Array.of(0, 255));
     expect(Object.keys(author.transport.getPeers())).toHaveLength(1);
     reader.room.authenticate({ actor: "did:example:bob" });
     reader.room.authenticate({ actor: "did:example:carol" });

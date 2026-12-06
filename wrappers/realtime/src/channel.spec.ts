@@ -1,7 +1,9 @@
 import { afterEach, expect, test, vi } from "vitest";
 import type { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { localGraffiti } from "../test/graffiti-local.js";
-import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
+import { cloneGraffitiData, GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
+import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
+import { decode } from "@ipld/dag-cbor";
 
 const factory = vi.hoisted(() => vi.fn());
 vi.mock("@trystero-p2p/nostr", async original => ({
@@ -14,11 +16,15 @@ type Handler = (...args: any[]) => any;
 function transport() {
   let onJoin: Handler, onLeave: Handler, onMessage: Handler;
   const identity = { request: vi.fn(async (_urls: string[]) => null), onRequest: vi.fn() };
-  const changes = { send: vi.fn(async (_data: Change & { recipient: string | null }, _options: { target: string }) => {}),
+  type Message = Change & { recipient: string | null };
+  const changes = { send: vi.fn(async (_data: Message, _options: { target: string }) => {}),
     onMessage: (fn: Handler) => { onMessage = fn; } };
   return {
     identity, changes, bindings: [] as string[],
-    makeAction: (name: string) => name === "identities" ? identity : changes,
+    makeAction: (name: string) => name === "identities" ? identity : {
+      ...changes,
+      send: (bytes: Uint8Array, options: { target: string }) => changes.send(decode<Message>(bytes), options),
+    },
     getSelf: async () => ({ peerId: "self", userId: "self-key" }),
     onPeerJoin: (fn: Handler) => { onJoin = fn; },
     onPeerLeave: (fn: Handler) => { onLeave = fn; }, onError: vi.fn(), leave: vi.fn(async () => {}),
@@ -32,7 +38,8 @@ function transport() {
     },
     disconnect: () => onLeave({ peerId: "peer" }),
     receive: async (change: any, recipient: string | null = change.object?.allowed ? "did:example:alice" : null) => {
-      await onMessage({ ...change, recipient }, { peerId: "peer" });
+      const bytes = await encodeWithBlobs(cloneGraffitiData({ ...change, recipient }));
+      await onMessage(bytes, { peerId: "peer" });
     },
   };
 }
@@ -62,7 +69,7 @@ async function setup(active = true) {
   const polling = active ? await graffiti.continueDiscover(end.value.cursor, session).next() : end;
   if (!polling.done) throw new Error("Expected an empty continuation");
   const binding = await local.post({ value: {
-    protocol: "graffiti-wrapper-realtime/v2", channel: "game", peerId: "peer", userId: "key",
+    protocol: "graffiti-wrapper-realtime/v3", channel: "game", peerId: "peer", userId: "key",
   }, channels: [] }, peer);
   raw.bindings = [binding.url];
   if (active) await raw.connect();
@@ -539,7 +546,7 @@ test("synchronous discovery failure also releases its activity", async () => {
 test("live cursors and objects expire, and idle rooms close", async () => {
   const { graffiti, local, raw, session, peer, cursor } = await setup();
   const proof = raw.identity.request.mock.calls.flatMap(([urls]) => urls)[0];
-  expect((await local.get(proof, {}, session)).value.protocol).toBe("graffiti-wrapper-realtime/v2");
+  expect((await local.get(proof, {}, session)).value.protocol).toBe("graffiti-wrapper-realtime/v3");
   const object = { url: "test:temporary", actor: peer.actor, channels: ["game"], value: { x: 1 } };
   await raw.receive({ object });
   vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6000);
