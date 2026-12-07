@@ -32,7 +32,7 @@ const simpleMethods = [
   "get",
   "delete",
   "flush",
-  "objectSize",
+  "sizeOf",
   "deleteMedia",
   "actorToHandle",
   "handleToActor",

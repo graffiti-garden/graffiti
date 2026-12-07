@@ -258,7 +258,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     return object;
   };
 
-  objectSize: Graffiti["objectSize"] = (...args) => this.options.graffiti.objectSize(...args);
+  sizeOf: Graffiti["sizeOf"] = (...args) => this.options.graffiti.sizeOf(...args);
 
   discover = <Schema extends JSONSchema>(
     ...args: Parameters<typeof Graffiti.prototype.discover<Schema>>

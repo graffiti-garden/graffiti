@@ -10,6 +10,6 @@
 "@graffiti-garden/wrapper-vue": patch
 ---
 
-Add `graffiti.objectSize(object, session?)` to measure a visible object or estimate its posted size from a draft. Blob payloads are counted without reading them.
+Add `graffiti.sizeOf(object, session?)` to measure a visible object or estimate its posted size from a draft. Blob payloads are counted without reading them.
 
 Move utility imports from `@graffiti-garden/api` to `@graffiti-garden/api/utilities`. The new standalone `objectSize(object)` function is also available there.

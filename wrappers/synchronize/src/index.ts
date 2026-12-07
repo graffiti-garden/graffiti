@@ -323,7 +323,7 @@ export class GraffitiSynchronize implements Graffiti {
     return oldObject;
   };
 
-  objectSize: Graffiti["objectSize"] = (...args) => this.graffiti.objectSize(...args);
+  sizeOf: Graffiti["sizeOf"] = (...args) => this.graffiti.sizeOf(...args);
 
   protected objectStream<Schema extends JSONSchema>(
     iterator: GraffitiObjectStream<Schema>,

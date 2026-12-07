@@ -161,10 +161,10 @@ export class GraffitiRpcClient extends Graffiti {
     }
   }
 
-  objectSize: Graffiti["objectSize"] = async (object, session) => {
+  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
     if (isPostedObject(object)) return objectSize(object);
-    const args = cloneArgs<Parameters<Graffiti["objectSize"]>>([object, session]);
-    return (await this.remote()).objectSize(...args);
+    const args = cloneArgs<Parameters<Graffiti["sizeOf"]>>([object, session]);
+    return (await this.remote()).sizeOf(...args);
   };
 
   getMedia: Graffiti["getMedia"] = async (...args) => {

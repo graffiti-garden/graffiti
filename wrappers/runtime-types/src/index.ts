@@ -128,12 +128,12 @@ export class GraffitiRuntimeTypes implements Graffiti {
     return this.graffiti.flush(...typedArgs);
   };
 
-  objectSize: Graffiti["objectSize"] = (...args) => {
+  sizeOf: Graffiti["sizeOf"] = (...args) => {
     const typedArgs = tuple([
       GraffitiPostObjectSchema,
       optional(GraffitiSessionSchema),
     ]).parse(args);
-    return this.graffiti.objectSize(...typedArgs);
+    return this.graffiti.sizeOf(...typedArgs);
   };
 
   postMedia: Graffiti["postMedia"] = (...args) => {

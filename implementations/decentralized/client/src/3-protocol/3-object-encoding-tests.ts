@@ -295,8 +295,8 @@ export function objectEncodingTests() {
 
     test("predicts the posted size before the content address exists", async () => {
       const draft = { value, channels: [...channels, channels[0]], allowed };
-      const predicted = await objectEncoding.objectSize(draft, { actor });
-      expect(predicted).toBe(await objectEncoding.objectSize(object));
+      const predicted = await objectEncoding.sizeOf(draft, { actor });
+      expect(predicted).toBe(await objectEncoding.sizeOf(object));
     });
   });
 }

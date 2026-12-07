@@ -306,7 +306,7 @@ export class GraffitiLocalObjects {
     }
   }
 
-  objectSize: Graffiti["objectSize"] = async (object, session) => {
+  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
     if (isPostedObject(object)) return objectSize(object);
     if (!session) return Infinity;
     // All local IDs are unpadded base64url encodings of 32 bytes.

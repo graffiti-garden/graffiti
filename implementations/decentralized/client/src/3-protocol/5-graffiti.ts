@@ -780,7 +780,7 @@ export class GraffitiDecentralized implements Graffiti {
     return object;
   }
 
-  objectSize: Graffiti["objectSize"] = (...args) => this.objectEncoding.objectSize(...args);
+  sizeOf: Graffiti["sizeOf"] = (...args) => this.objectEncoding.sizeOf(...args);
 
   postMedia: Graffiti["postMedia"] = async (...args) => {
     const [media, session] = args;

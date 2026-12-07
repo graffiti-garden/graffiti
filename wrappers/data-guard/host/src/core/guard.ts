@@ -70,8 +70,8 @@ export class Guard {
     args: GraffitiArgs<Method>,
     source: Source = sourceFromContext(this.origin, {}),
   ) {
-    if (method === "objectSize") {
-      const [object, session] = args as GraffitiArgs<"objectSize">;
+    if (method === "sizeOf") {
+      const [object, session] = args as GraffitiArgs<"sizeOf">;
       if (!session || isPostedObject(object)) return undefined;
       // Sizing only uses the supplied draft and this site's usual post stamp.
       return { source, args: [stampPost(object, source).object, snapshotSession(session)] };

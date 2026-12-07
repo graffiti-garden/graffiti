@@ -333,7 +333,7 @@ export class ObjectEncoding {
     }
   }
 
-  objectSize: Graffiti["objectSize"] = async (object, session) => {
+  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
     if (isPostedObject(object)) return objectSize(object);
     if (!session) return Infinity;
     // The multibase prefix and unpadded base64url SHA-256 multihash occupy 47 bytes.

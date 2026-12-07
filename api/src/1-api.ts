@@ -259,7 +259,7 @@ export abstract class Graffiti {
    *
    * @group 1 - Single-Object Methods
    */
-  abstract objectSize(
+  abstract sizeOf(
     object: GraffitiObjectBase | GraffitiPostObject<{}>,
     session?: GraffitiSession,
   ): Promise<number>;
