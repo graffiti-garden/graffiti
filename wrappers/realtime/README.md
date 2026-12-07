@@ -11,7 +11,7 @@ Usage looks like this:
 ```ts
 import { GraffitiDecentralized } from "@graffiti-garden/implementation-decentralized";
 import { GraffitiOutbox } from "@graffiti-garden/wrapper-outbox";
-import { GraffitiRealtime } from "@graffiti-garden/realtime";
+import { GraffitiRealtime } from "@graffiti-garden/wrapper-realtime";
 
 // Underlying persistent Graffiti implementation
 const storage = new GraffitiDecentralized();

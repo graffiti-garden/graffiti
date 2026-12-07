@@ -1,4 +1,4 @@
-# @graffiti-garden/realtime
+# @graffiti-garden/wrapper-realtime
 
 ## 0.1.1
 

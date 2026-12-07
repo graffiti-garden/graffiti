@@ -1,5 +1,5 @@
 {
-  "name": "@graffiti-garden/realtime",
+  "name": "@graffiti-garden/wrapper-realtime",
   "version": "0.1.1",
   "description": "Live peer delivery layered over the Graffiti API",
   "type": "module",
