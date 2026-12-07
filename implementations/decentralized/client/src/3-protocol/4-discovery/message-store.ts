@@ -1,4 +1,5 @@
-import { graffitiToCBOR, GraffitiErrorCursorExpired } from "@graffiti-garden/api";
+import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
+import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { decode } from "@ipld/dag-cbor";
 import { InboxMessageBaseSchema, type InboxMessageBase } from "../../1-services/4-inboxes";
 import { cacheBatch, createCache } from "./cache";

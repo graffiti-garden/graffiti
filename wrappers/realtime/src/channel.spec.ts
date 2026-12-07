@@ -1,7 +1,8 @@
 import { afterEach, expect, test, vi } from "vitest";
 import type { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { localGraffiti } from "../test/graffiti-local.js";
-import { graffitiToCBOR, cloneGraffitiData, GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
+import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
+import { graffitiToCBOR, cloneGraffitiData } from "@graffiti-garden/api/utilities";
 import { decode } from "@ipld/dag-cbor";
 
 const factory = vi.hoisted(() => vi.fn());

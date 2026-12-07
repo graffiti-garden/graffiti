@@ -7,7 +7,7 @@ import type {
   GraffitiPostMedia,
   GraffitiSession,
 } from "@graffiti-garden/api";
-import { cloneGraffitiData } from "@graffiti-garden/api";
+import { cloneGraffitiData } from "@graffiti-garden/api/utilities";
 import { connect as connectRpc, WindowMessenger } from "penpal";
 import { statePrefix } from "../client/session-relay.js";
 export { createGraffitiRelay } from "../client/session-relay.js";
@@ -32,6 +32,7 @@ const simpleMethods = [
   "get",
   "delete",
   "flush",
+  "sizeOf",
   "deleteMedia",
   "actorToHandle",
   "handleToActor",

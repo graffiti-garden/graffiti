@@ -1,8 +1,8 @@
 import {
-  compileGraffitiObjectSchema,
   GraffitiErrorForbidden,
   type Graffiti,
 } from "@graffiti-garden/api";
+import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Request } from "../src/core/db.js";
 import { MemoryRules } from "./memory-rules.js";

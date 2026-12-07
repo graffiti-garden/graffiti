@@ -1,13 +1,8 @@
 import {
-  cloneGraffitiData,
-  compileGraffitiObjectSchema,
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
-  maskGraffitiObject,
-  normalizeGraffitiReadOptions,
-  unpackObjectUrl,
   type Graffiti,
   type GraffitiObject,
   type GraffitiObjectStream,
@@ -15,6 +10,13 @@ import {
   type GraffitiSession,
   type JSONSchema,
 } from "@graffiti-garden/api";
+import {
+  cloneGraffitiData,
+  compileGraffitiObjectSchema,
+  maskGraffitiObject,
+  normalizeGraffitiReadOptions,
+  unpackObjectUrl,
+} from "@graffiti-garden/api/utilities";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
 import { Channel, type Change, type GraffitiRealtimeOptions } from "./channel.js";
 export type { GraffitiRealtimeOptions } from "./channel.js";

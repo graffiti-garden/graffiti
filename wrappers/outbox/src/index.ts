@@ -3,12 +3,6 @@ import {
   GraffitiErrorForbidden,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
-  cloneGraffitiData,
-  compileGraffitiObjectSchema,
-  isActorAllowedGraffitiObject,
-  maskGraffitiObject,
-  normalizeGraffitiReadOptions,
-  unpackObjectUrl,
   type Graffiti,
   type GraffitiLoginEvent,
   type GraffitiLogoutEvent,
@@ -19,6 +13,14 @@ import {
   type GraffitiSession,
   type JSONSchema,
 } from "@graffiti-garden/api";
+import {
+  cloneGraffitiData,
+  compileGraffitiObjectSchema,
+  isActorAllowedGraffitiObject,
+  maskGraffitiObject,
+  normalizeGraffitiReadOptions,
+  unpackObjectUrl,
+} from "@graffiti-garden/api/utilities";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
 import { PublicationQueue } from "./publication-queue.js";
 import { OutboxStore } from "./store.js";
@@ -255,6 +257,8 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     if (!validate(object)) throw new GraffitiErrorSchemaMismatch();
     return object;
   };
+
+  sizeOf: Graffiti["sizeOf"] = (...args) => this.options.graffiti.sizeOf(...args);
 
   discover = <Schema extends JSONSchema>(
     ...args: Parameters<typeof Graffiti.prototype.discover<Schema>>

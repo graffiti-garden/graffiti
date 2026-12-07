@@ -242,6 +242,29 @@ export abstract class Graffiti {
   ): Promise<void>;
 
   /**
+   * Measure the size of a Graffiti {@link GraffitiObjectBase | object}.
+   *
+   * If the object has been {@link post | `post`}ed, the size will be
+   * its exact the size in bytes of the object in uncompressed
+   * [CBOR](https://cbor.io/) format.
+   *
+   * If the object is a {@link GraffitiPostObject | partial object} that
+   * has not yet been posted (i.e. it does not yet have a
+   * {@link GraffitiObjectBase.url | `url`} or
+   * {@link GraffitiObjectBase.actor | `actor`}),
+   * the size will be an upper bound on the object's posted size.
+   * For partial objects, you can get a better bound by passing the
+   * {@link GraffitiSession | session} that will be used
+   * to post the object.
+   *
+   * @group 1 - Single-Object Methods
+   */
+  abstract sizeOf(
+    object: GraffitiObjectBase | GraffitiPostObject<{}>,
+    session?: GraffitiSession,
+  ): Promise<number>;
+
+  /**
    * Discovers objects created by any actor that are contained
    * in at least one of the given {@link GraffitiObjectBase.channels | `channels`}
    * and match the given [JSON Schema](https://json-schema.org).

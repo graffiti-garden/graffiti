@@ -6,7 +6,8 @@ import type {
   JSONSchema,
 } from "@graffiti-garden/api";
 import type { GraffitiObjectStreamSuccess } from "@graffiti-garden/wrapper-synchronize";
-import { normalizeGraffitiReadOptions, GraffitiErrorNotFound, unpackObjectUrl } from "@graffiti-garden/api";
+import { GraffitiErrorNotFound } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions, unpackObjectUrl } from "@graffiti-garden/api/utilities";
 import type { MaybeRefOrGetter, Ref } from "vue";
 import { ref, toValue, watch, onScopeDispose } from "vue";
 import { useGraffitiSynchronize } from "../globals";

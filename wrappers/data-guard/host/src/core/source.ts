@@ -1,4 +1,5 @@
-import { normalizeGraffitiReadOptions, type GraffitiReadOptions, type GraffitiSession } from "@graffiti-garden/api";
+import type { GraffitiReadOptions, GraffitiSession } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import type { GraffitiMethod } from "./graffiti.js";
 import { encodeGuardSiteId, readOptionsArgumentIndex, sessionArgumentIndex, type GuardSourceSegment } from "../../../client/src/source.js";
 

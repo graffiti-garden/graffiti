@@ -1,6 +1,12 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GraffitiErrorForbidden, GraffitiErrorNotAcceptable, GraffitiErrorNotFound, GraffitiErrorTooLarge, isMediaAcceptable } from "@graffiti-garden/api";
+import {
+  GraffitiErrorForbidden,
+  GraffitiErrorNotAcceptable,
+  GraffitiErrorNotFound,
+  GraffitiErrorTooLarge,
+} from "@graffiti-garden/api";
+import { isMediaAcceptable } from "@graffiti-garden/api/utilities";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { format, parse } from "content-type";
 import { expect, it, vi } from "vitest";

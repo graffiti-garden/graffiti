@@ -1,21 +1,15 @@
 import type { JSONSchema } from "json-schema-to-ts";
 import {
-  graffitiToCBOR,
-  normalizeGraffitiReadOptions,
   GraffitiErrorNotFound,
-  maskGraffitiObject,
   type Graffiti,
   type GraffitiLoginEvent,
   type GraffitiObjectBase,
   type GraffitiSession,
   type GraffitiReadOptions,
   type GraffitiObject,
-  unpackObjectUrl,
-  compileGraffitiObjectSchema,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorForbidden,
   GraffitiErrorTooLarge,
-  isMediaAcceptable,
   GraffitiErrorNotAcceptable,
   GraffitiErrorCursorExpired,
   GraffitiErrorInvalidSchema,
@@ -24,6 +18,14 @@ import {
   type GraffitiObjectStreamEntry,
   type GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
+import {
+  graffitiToCBOR,
+  normalizeGraffitiReadOptions,
+  maskGraffitiObject,
+  unpackObjectUrl,
+  compileGraffitiObjectSchema,
+  isMediaAcceptable,
+} from "@graffiti-garden/api/utilities";
 import { randomBytes } from "@noble/hashes/utils.js";
 import {
   encode as dagCborEncode,
@@ -777,6 +779,8 @@ export class GraffitiDecentralized implements Graffiti {
 
     return object;
   }
+
+  sizeOf: Graffiti["sizeOf"] = (...args) => this.objectEncoding.sizeOf(...args);
 
   postMedia: Graffiti["postMedia"] = async (...args) => {
     const [media, session] = args;

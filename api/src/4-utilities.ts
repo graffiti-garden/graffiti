@@ -2,6 +2,7 @@ import type {
   GraffitiObject,
   GraffitiObjectBase,
   GraffitiObjectUrl,
+  GraffitiPostObject,
   GraffitiSession,
   GraffitiReadOptions,
 } from "./2-types.js";
@@ -109,17 +110,44 @@ export function isGraffitiByteString(value: unknown): value is Blob {
  */
 export function cloneGraffitiData<T>(data: T): T;
 export function cloneGraffitiData(data: unknown): unknown {
+  return mapGraffitiData(data, (blob) => new Blob([blob]));
+}
+
+function mapGraffitiData(data: unknown, mapBlob: (blob: Blob) => unknown): unknown {
   if (typeof data === "function" || typeof data === "symbol") return undefined;
   if (data === null || typeof data !== "object") return data;
-  if (isGraffitiByteString(data)) return new Blob([data]);
+  if (isGraffitiByteString(data)) return mapBlob(data);
   if (Array.isArray(data)) {
-    return Array.from(data, (item) => cloneGraffitiData(item) ?? null);
+    return Array.from(data, (item) => mapGraffitiData(item, mapBlob) ?? null);
   }
   return Object.fromEntries(
     Object.entries(data)
-      .map(([key, value]) => [key, cloneGraffitiData(value)])
+      .map(([key, value]) => [key, mapGraffitiData(value, mapBlob)])
       .filter(([, value]) => value !== undefined),
   );
+}
+
+/** A posted object, including a masked one, already has both identity fields. @internal */
+export function isPostedObject(object: GraffitiPostObject<{}> | GraffitiObjectBase): object is GraffitiObjectBase {
+  return typeof object.url === "string" && typeof object.actor === "string";
+}
+
+/**
+ * Return the uncompressed DAG-CBOR byte length of a posted object.
+ */
+export async function objectSize(object: GraffitiObjectBase): Promise<number> {
+  let payloadSize = 0;
+  const metadata = mapGraffitiData(object, (blob) => {
+    // The CBOR integer N and the header of a byte string of length N have equal widths.
+    const length: number = Object.getOwnPropertyDescriptor(Blob.prototype, "size")!.get!.call(blob);
+    payloadSize += length;
+    return length;
+  });
+  const [{ encodedLength }, { encodeOptions }] = await Promise.all([
+    import("cborg/length"),
+    import("@ipld/dag-cbor"),
+  ]);
+  return encodedLength(metadata, encodeOptions) + payloadSize;
 }
 
 // A visitor can replace a byte string immediately or after reading a Blob.
