@@ -1,11 +1,11 @@
 import type { JSONSchema } from "json-schema-to-ts";
 import {
+  graffitiToCBOR,
   cloneGraffitiData,
   type GraffitiObject,
   type GraffitiObjectBase,
   type GraffitiPostObject,
 } from "@graffiti-garden/api";
-import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
 import type { ChannelAttestations } from "../2-primitives/3-channel-attestations";
 import type { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 import {
@@ -122,10 +122,7 @@ export class ObjectEncoding {
     }
 
     // Encode the mixed JSON/binary data using CBOR
-    const objectBytes = await encodeWithBlobs(objectData, MAX_OBJECT_SIZE_BYTES);
-    if (objectBytes.byteLength > MAX_OBJECT_SIZE_BYTES) {
-      throw new Error("The object is too large");
-    }
+    const objectBytes = await graffitiToCBOR(objectData, { maxBytes: MAX_OBJECT_SIZE_BYTES });
 
     // Compute a public identifier (hash) of the object data
     const objectContentAddressBytes =
@@ -227,7 +224,7 @@ export class ObjectEncoding {
 
     // Validate that the object's value matches
     const valueBytes = dagCborEncode(value);
-    const expectedValueBytes = await encodeWithBlobs(object.value, MAX_OBJECT_SIZE_BYTES);
+    const expectedValueBytes = await graffitiToCBOR(object.value, { maxBytes: MAX_OBJECT_SIZE_BYTES });
     if (
       valueBytes.length !== expectedValueBytes.length ||
       !valueBytes.every((b, i) => b === expectedValueBytes[i])

@@ -1,8 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import type { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { localGraffiti } from "../test/graffiti-local.js";
-import { cloneGraffitiData, GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
-import { encodeWithBlobs } from "@graffiti-garden/byte-strings";
+import { graffitiToCBOR, cloneGraffitiData, GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectBase } from "@graffiti-garden/api";
 import { decode } from "@ipld/dag-cbor";
 
 const factory = vi.hoisted(() => vi.fn());
@@ -38,7 +37,7 @@ function transport() {
     },
     disconnect: () => onLeave({ peerId: "peer" }),
     receive: async (change: any, recipient: string | null = change.object?.allowed ? "did:example:alice" : null) => {
-      const bytes = await encodeWithBlobs(cloneGraffitiData({ ...change, recipient }));
+      const bytes = await graffitiToCBOR(cloneGraffitiData({ ...change, recipient }));
       await onMessage(bytes, { peerId: "peer" });
     },
   };
@@ -96,8 +95,8 @@ test("a new peer receives future changes without replaying recent writes", async
 test("an already connected peer recovers from a failed identity lookup", async () => {
   const { graffiti, local, raw, session, peer } = await setup();
   const get = vi.spyOn(local, "get").mockRejectedValueOnce(new GraffitiErrorCursorExpired("Cache out of sync"));
-  raw.connect();
-  await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2), { timeout: 3000 });
+  await raw.connect();
+  expect(get).toHaveBeenCalledTimes(2);
   const object = { url: "test:after-recovery", actor: peer.actor, channels: ["game"], value: { x: 1 } };
   await raw.receive({ object });
   expect(await graffiti.get(object, {}, session)).toMatchObject({ value: { x: 1 } });

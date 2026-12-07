@@ -26,7 +26,6 @@
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",
     "@graffiti-garden/api": "^1.7.0",
-    "@graffiti-garden/byte-strings": "*",
     "@hono/swagger-ui": "^0.6.1",
     "@hono/zod-openapi": "^1.2.0",
     "@ipld/dag-cbor": "^10.0.2",

@@ -10,7 +10,7 @@ import { LRUCache } from "lru-cache";
 import z from "zod";
 import { Validator, type Schema } from "@cfworker/json-schema";
 import { GraffitiBytesJSONSchema, type GraffitiObjectBase } from "@graffiti-garden/api";
-import { valueWithBlobs } from "@graffiti-garden/byte-strings";
+import { byteArraysToBlobs } from "@graffiti-garden/api/utilities";
 import { randomBase64, encodeBase64 } from "../../app/auth/utils";
 
 const INBOX_QUERY_LIMIT = 100;
@@ -77,7 +77,7 @@ function objectForQuery(object: GraffitiObjectBase): GraffitiObjectBase {
   let value: GraffitiObjectBase["value"] | undefined;
   return {
     ...object,
-    get value() { return value ??= valueWithBlobs(object.value); },
+    get value() { return value ??= byteArraysToBlobs(object.value); },
   };
 }
 

@@ -15,7 +15,6 @@
   "workspaces": [
     "api",
     "wrappers/runtime-types",
-    "implementations/utils/byte-strings",
     "implementations/utils/modal",
     "implementations/local",
     "wrappers/outbox",

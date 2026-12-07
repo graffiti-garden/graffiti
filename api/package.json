@@ -17,6 +17,11 @@
         "default": "./dist/cjs/index.js"
       }
     },
+    "./utilities": {
+      "types": "./dist/src/4-utilities.d.ts",
+      "import": "./dist/esm/4-utilities.js",
+      "require": "./dist/cjs/4-utilities.js"
+    },
     "./tests": {
       "import": {
         "types": "./dist/tests/index.d.ts",
@@ -59,6 +64,7 @@
     "vitest": "^4.0.17"
   },
   "dependencies": {
+    "@ipld/dag-cbor": "^10.0.2",
     "ajv": "^8.17.1",
     "json-schema-to-ts": "^3.1.1"
   }

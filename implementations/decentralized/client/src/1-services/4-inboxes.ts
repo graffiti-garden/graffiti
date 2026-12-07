@@ -1,6 +1,7 @@
+import { graffitiToCBOR } from "@graffiti-garden/api";
+import { byteArraysToBlobs } from "@graffiti-garden/api/utilities";
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
-import { blobsFromDecodedValue, encodeWithBlobs } from "@graffiti-garden/byte-strings";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
 import {
   type infer as infer_,
@@ -33,7 +34,7 @@ export class Inboxes {
       headers: {
         "Content-Type": "application/cbor",
       },
-      body: await encodeWithBlobs({ m: message }),
+      body: await graffitiToCBOR({ m: message }),
     });
 
     const cbor = dagCborDecode(await response.arrayBuffer());
@@ -121,7 +122,7 @@ export class Inboxes {
 
 const GraffitiObjectSchema = strictObject({
   // Only object values expose CBOR byte strings as Blobs. Tags and metadata keep their bytes.
-  value: looseObject({}).check(overwrite(blobsFromDecodedValue)),
+  value: looseObject({}).check(overwrite(byteArraysToBlobs)),
   channels: array(string()),
   allowed: optional(nullable(array(url()))),
   url: url(),

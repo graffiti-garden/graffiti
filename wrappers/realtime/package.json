@@ -50,7 +50,6 @@
     "url": "https://github.com/graffiti-garden/graffiti/issues"
   },
   "dependencies": {
-    "@graffiti-garden/byte-strings": "^0.1.0",
     "@graffiti-garden/wrapper-runtime-types": "^0.3.0",
     "@ipld/dag-cbor": "^10.0.2",
     "@trystero-p2p/nostr": "0.27.0"

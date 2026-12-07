@@ -41,7 +41,6 @@
   },
   "dependencies": {
     "@graffiti-garden/api": "^1.7.0",
-    "@graffiti-garden/byte-strings": "^0.1.0",
     "@graffiti-garden/wrapper-runtime-types": "^0.3.0",
     "@ipld/dag-cbor": "^10.0.1"
   },
