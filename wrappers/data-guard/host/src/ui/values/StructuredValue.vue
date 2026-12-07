@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { isGraffitiByteString } from "@graffiti-garden/api";
+import { isGraffitiByteString } from "@graffiti-garden/api/utilities";
 import { formatBytes } from "../media.js";
 import BooleanValue from "./BooleanValue.vue";
 import GraffitiLinkValue from "./GraffitiLinkValue.vue";

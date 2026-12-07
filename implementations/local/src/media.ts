@@ -1,11 +1,13 @@
 import {
-  normalizeGraffitiReadOptions,
   GraffitiErrorNotAcceptable,
   GraffitiErrorTooLarge,
-  isMediaAcceptable,
   type Graffiti,
   type JSONSchema,
 } from "@graffiti-garden/api";
+import {
+  normalizeGraffitiReadOptions,
+  isMediaAcceptable,
+} from "@graffiti-garden/api/utilities";
 import { blobToBase64, base64ToBlob } from "./utilities";
 
 const MEDIA_OBJECT_SCHEMA = {

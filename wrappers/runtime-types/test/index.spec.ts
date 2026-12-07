@@ -1,4 +1,5 @@
-import { normalizeGraffitiReadOptions, type Graffiti } from "@graffiti-garden/api";
+import type { Graffiti } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import { describe, expect, it, vi } from "vitest";
 import {
   GraffitiMediaAcceptSchema,

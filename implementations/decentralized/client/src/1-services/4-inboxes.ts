@@ -1,5 +1,4 @@
-import { graffitiToCBOR } from "@graffiti-garden/api";
-import { byteArraysToBlobs } from "@graffiti-garden/api/utilities";
+import { byteArraysToBlobs, graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";

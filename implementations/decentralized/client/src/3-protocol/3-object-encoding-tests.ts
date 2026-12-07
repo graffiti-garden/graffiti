@@ -23,7 +23,7 @@ import {
   encode as dagCborEncode,
   decode as dagCborDecode,
 } from "@ipld/dag-cbor";
-import { maskGraffitiObject } from "@graffiti-garden/api";
+import { maskGraffitiObject } from "@graffiti-garden/api/utilities";
 
 export function objectEncodingTests() {
   describe("object Urls", () => {
@@ -291,6 +291,12 @@ export function objectEncodingTests() {
           },
         ),
       ).rejects.toThrow();
+    });
+
+    test("predicts the posted size before the content address exists", async () => {
+      const draft = { value, channels: [...channels, channels[0]], allowed };
+      const predicted = await objectEncoding.objectSize(draft, { actor });
+      expect(predicted).toBe(await objectEncoding.objectSize(object));
     });
   });
 }

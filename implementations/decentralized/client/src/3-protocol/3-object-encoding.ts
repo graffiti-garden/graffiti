@@ -1,11 +1,11 @@
 import type { JSONSchema } from "json-schema-to-ts";
-import {
-  graffitiToCBOR,
-  cloneGraffitiData,
-  type GraffitiObject,
-  type GraffitiObjectBase,
-  type GraffitiPostObject,
+import type {
+  Graffiti,
+  GraffitiObject,
+  GraffitiObjectBase,
+  GraffitiPostObject,
 } from "@graffiti-garden/api";
+import { isPostedObject, graffitiToCBOR, cloneGraffitiData, objectSize } from "@graffiti-garden/api/utilities";
 import type { ChannelAttestations } from "../2-primitives/3-channel-attestations";
 import type { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 import {
@@ -332,6 +332,19 @@ export class ObjectEncoding {
       throw new Error("Object is private but no recipient info provided");
     }
   }
+
+  objectSize: Graffiti["objectSize"] = async (object, session) => {
+    if (isPostedObject(object)) return objectSize(object);
+    if (!session) return Infinity;
+    // The multibase prefix and unpadded base64url SHA-256 multihash occupy 47 bytes.
+    return objectSize({
+      value: object.value,
+      channels: [...new Set(object.channels)],
+      ...(object.allowed ? { allowed: object.allowed } : {}),
+      actor: session.actor,
+      url: encodeObjectUrl(session.actor, "u" + "A".repeat(46)),
+    });
+  };
 }
 
 // A compact data representation of the object data

@@ -1,4 +1,4 @@
-import { normalizeGraffitiReadOptions } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import type { Graffiti } from "@graffiti-garden/api";
 import {
   looseObject,
@@ -126,6 +126,14 @@ export class GraffitiRuntimeTypes implements Graffiti {
   flush: Graffiti["flush"] = (...args) => {
     const typedArgs = tuple([url(), GraffitiSessionSchema]).parse(args);
     return this.graffiti.flush(...typedArgs);
+  };
+
+  objectSize: Graffiti["objectSize"] = (...args) => {
+    const typedArgs = tuple([
+      GraffitiPostObjectSchema,
+      optional(GraffitiSessionSchema),
+    ]).parse(args);
+    return this.graffiti.objectSize(...typedArgs);
   };
 
   postMedia: Graffiti["postMedia"] = (...args) => {

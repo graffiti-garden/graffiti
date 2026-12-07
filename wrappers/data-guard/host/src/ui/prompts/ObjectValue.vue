@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, useTemplateRef } from "vue";
-import { isGraffitiByteString } from "@graffiti-garden/api";
+import { isGraffitiByteString } from "@graffiti-garden/api/utilities";
 import StructuredValue from "../values/StructuredValue.vue";
 
 const props = withDefaults(

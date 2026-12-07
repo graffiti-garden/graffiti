@@ -1,6 +1,5 @@
 import {
   GraffitiErrorForbidden,
-  normalizeGraffitiReadOptions,
   type GraffitiReadOptions,
   type Graffiti,
   type GraffitiMediaAccept,
@@ -9,13 +8,14 @@ import {
   type GraffitiPostMedia,
   type GraffitiSession,
 } from "@graffiti-garden/api";
+import { isPostedObject, normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import type { GuardDB, Permission, Request } from "./db.js";
 import type { GraffitiArgs, GraffitiMethod } from "./graffiti.js";
 import { encodeGuardSiteId } from "../../../client/src/source.js";
 import { readMedia, stampMedia } from "./media-provenance.js";
 import { LoginAccess } from "./login-access.js";
 import { latestDecision } from "./permissions.js";
-import { isWithinSource, preparePost, viaSite, type SiteProvenance } from "./provenance.js";
+import { isWithinSource, stampPost, viaSite, type SiteProvenance } from "./provenance.js";
 import { actorFromArgs, sessionFromArgs, snapshotSession, sourceFromContext, type Source } from "./source.js";
 
 export type GuardAnswer =
@@ -70,6 +70,12 @@ export class Guard {
     args: GraffitiArgs<Method>,
     source: Source = sourceFromContext(this.origin, {}),
   ) {
+    if (method === "objectSize") {
+      const [object, session] = args as GraffitiArgs<"objectSize">;
+      if (!session || isPostedObject(object)) return undefined;
+      // Sizing only uses the supplied draft and this site's usual post stamp.
+      return { source, args: [stampPost(object, source).object, snapshotSession(session)] };
+    }
     const actor = actorFromArgs(args, method);
     if (actor) this.requireLogin(source, actor);
     // Signing out must work even when data access is blocked or its rules cannot load.
@@ -258,7 +264,7 @@ export class Guard {
       ? { ...normalizeGraffitiReadOptions(args[2] as GraffitiReadOptions | GraffitiSession | undefined), session }
       : { session, refresh: true };
     if (method === "post") {
-      const { object, confirm } = preparePost(args[0], source);
+      const { object, confirm } = stampPost(args[0], source);
       return {
         args: [object, session],
         subject: { kind: "object", object },

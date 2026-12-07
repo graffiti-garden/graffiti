@@ -11,11 +11,12 @@ import {
   GraffitiErrorInvalidSchema,
   GraffitiErrorForbidden,
 } from "@graffiti-garden/api";
+import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { randomString, randomUrl } from "./utils.js";
 import { randomPostObject } from "@graffiti-garden/api/tests";
 
 export const graffitiCRUDTests = (
-  useGraffiti: () => Pick<Graffiti, "post" | "get" | "delete" | "flush">,
+  useGraffiti: () => Pick<Graffiti, "post" | "get" | "delete" | "flush" | "objectSize">,
   useSession1: () => GraffitiSession | Promise<GraffitiSession>,
   useSession2: () => GraffitiSession | Promise<GraffitiSession>,
 ) => {
@@ -397,6 +398,41 @@ export const graffitiCRUDTests = (
         );
         expect(await graffiti.get(object.url, {}, session)).toEqual(object);
         await graffiti.delete(object.url, session);
+      });
+
+      it("objectSize is exact for posted objects and upper bound for partial objects", async () => {
+        const channel = randomString();
+        const draft = {
+          value: { nested: [new Blob([new Uint8Array(256)]), 1.5, "é"] },
+          channels: [channel, channel],
+          allowed: [session2.actor, session.actor],
+        };
+
+        // Adding the session tightens the estimate
+        const estimateWithoutSession =
+          await graffiti.objectSize(draft);
+        const estimateWithSession =
+          await graffiti.objectSize(draft, session);
+        expect(estimateWithSession).toBeLessThanOrEqual(estimateWithoutSession);
+
+        const posted = await graffiti.post<{}>(draft, session);
+        try {
+          const size = (await graffitiToCBOR(posted)).byteLength;
+
+          // The estimated size from the partial object
+          // upper bounds the actual size of the posted object.
+          expect(size).toBeLessThanOrEqual(estimateWithoutSession);
+
+          // The size of the posted object is exactly the size
+          // of the CBOR representation.
+          expect(await graffiti.objectSize(posted)).toBe(size);
+
+          // The size of an object reflects its masking
+          const masked = await graffiti.get(posted, {}, { session: session2 });
+          expect(await graffiti.objectSize(masked, session)).toBe((await graffitiToCBOR(masked)).byteLength);
+        } finally {
+          await graffiti.delete(posted, session);
+        }
       });
     },
   );

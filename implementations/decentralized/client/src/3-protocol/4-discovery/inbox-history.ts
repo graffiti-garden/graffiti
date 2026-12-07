@@ -1,10 +1,8 @@
 import type { JSONSchema } from "@graffiti-garden/api";
 import { verifyHTTPSEndpoint } from "../../1-services/utilities";
 import { Inboxes, PINNED_BY_ME_KEY, type InboxMessage } from "../../1-services/4-inboxes";
-import {
-  compileGraffitiObjectSchema,
-  GraffitiErrorCursorExpired,
-} from "@graffiti-garden/api";
+import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
+import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import {
   type infer as infer_,

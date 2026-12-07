@@ -9,17 +9,9 @@ import type {
   GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
 import {
-  graffitiToCBOR,
-  cborToGraffiti,
-  normalizeGraffitiReadOptions,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorForbidden,
-  unpackObjectUrl,
-  maskGraffitiObject,
-  isActorAllowedGraffitiObject,
-  compileGraffitiObjectSchema,
-  cloneGraffitiData,
   GraffitiErrorCursorExpired,
 } from "@graffiti-garden/api";
 import {
@@ -28,10 +20,30 @@ import {
   encodeObjectUrl,
   stripGraffitiUrlAddendums,
 } from "./utilities.js";
+import {
+  isPostedObject,
+  graffitiToCBOR,
+  cborToGraffiti,
+  normalizeGraffitiReadOptions,
+  unpackObjectUrl,
+  maskGraffitiObject,
+  isActorAllowedGraffitiObject,
+  compileGraffitiObjectSchema,
+  cloneGraffitiData,
+  objectSize,
+} from "@graffiti-garden/api/utilities";
 import { base64 } from "multiformats/bases/base64";
 
 const DATABASE_VERSION = 2;
 const DISCOVER_CURSOR_PREFIX = `discover:v${DATABASE_VERSION}:`;
+
+function localObject(
+  { value, channels, allowed }: Pick<GraffitiObjectBase, "value" | "channels" | "allowed">,
+  actor: string,
+  id: string,
+): GraffitiObjectBase {
+  return { value, channels, ...(allowed ? { allowed } : {}), actor, url: encodeObjectUrl(actor, id) };
+}
 
 function versionedDatabaseName(name: string) {
   const versionedPath = (path: string) => `${path.replace(/\/+$/, "")}-v${DATABASE_VERSION}`;
@@ -240,15 +252,8 @@ export class GraffitiLocalObjects {
   async preparePost<Schema extends JSONSchema>(
     ...[partial, session]: Parameters<typeof Graffiti.prototype.post<Schema>>
   ) {
-    const { value, channels, allowed } = cloneGraffitiData(partial);
     return {
-      object: {
-        value,
-        channels,
-        ...(allowed ? { allowed } : {}),
-        actor: session.actor,
-        url: encodeObjectUrl(session.actor, randomBase64()),
-      } as GraffitiObject<Schema>,
+      object: localObject(cloneGraffitiData(partial), session.actor, randomBase64()) as GraffitiObject<Schema>,
     };
   }
 
@@ -300,6 +305,13 @@ export class GraffitiLocalObjects {
       // object is already stored; leave its existing revision alone.
     }
   }
+
+  objectSize: Graffiti["objectSize"] = async (object, session) => {
+    if (isPostedObject(object)) return objectSize(object);
+    if (!session) return Infinity;
+    // All local IDs are unpadded base64url encodings of 32 bytes.
+    return objectSize(localObject(object, session.actor, "A".repeat(43)));
+  };
 
   protected async *discoverMeta<Schema extends JSONSchema>(
     args: Parameters<typeof Graffiti.prototype.discover<Schema>>,

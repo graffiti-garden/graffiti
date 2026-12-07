@@ -1,7 +1,5 @@
 import {
   Graffiti,
-  cloneGraffitiData,
-  unpackObjectUrl,
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorInvalidSchema,
@@ -20,6 +18,7 @@ import {
   type RemoteProxy,
   WindowMessenger,
 } from "penpal";
+import { isPostedObject, cloneGraffitiData, objectSize, unpackObjectUrl } from "@graffiti-garden/api/utilities";
 import { rememberSessionEvents } from "./session-relay.js";
 export type * from "@graffiti-garden/api";
 
@@ -161,6 +160,12 @@ export class GraffitiRpcClient extends Graffiti {
       );
     }
   }
+
+  objectSize: Graffiti["objectSize"] = async (object, session) => {
+    if (isPostedObject(object)) return objectSize(object);
+    const args = cloneArgs<Parameters<Graffiti["objectSize"]>>([object, session]);
+    return (await this.remote()).objectSize(...args);
+  };
 
   getMedia: Graffiti["getMedia"] = async (...args) => {
     return (await this.remote()).getMedia(...cloneArgs(args));

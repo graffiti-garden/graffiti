@@ -45,6 +45,7 @@ class GraffitiLocal_ implements Graffiti {
   delete: Graffiti["delete"];
   /** Local writes have reached their storage before their promises resolve. */
   flush: Graffiti["flush"] = async () => {};
+  objectSize: Graffiti["objectSize"] = (...args) => this.graffitiLocalObjects.objectSize(...args);
   discover: Graffiti["discover"];
   continueDiscover: Graffiti["continueDiscover"];
 

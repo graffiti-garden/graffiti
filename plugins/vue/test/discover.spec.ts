@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { effectScope, watch, type EffectScope, type Ref } from "vue";
-import {
-  compileGraffitiObjectSchema,
-  type GraffitiObjectBase,
-  type GraffitiObjectStream,
+import type {
+  GraffitiObjectBase,
+  GraffitiObjectStream,
 } from "@graffiti-garden/api";
+import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { GraffitiSynchronize } from "@graffiti-garden/wrapper-synchronize";
 import * as globals from "../src/globals";

@@ -16,7 +16,7 @@ import {
   isActorAllowedGraffitiObject,
   maskGraffitiObject,
   unpackObjectUrl,
-} from "@graffiti-garden/api";
+} from "@graffiti-garden/api/utilities";
 import { Repeater } from "@repeaterjs/repeater";
 export type * from "@graffiti-garden/api";
 
@@ -322,6 +322,8 @@ export class GraffitiSynchronize implements Graffiti {
     await this.synchronizeDispatch({ tombstone: true, object: oldObject }, true);
     return oldObject;
   };
+
+  objectSize: Graffiti["objectSize"] = (...args) => this.graffiti.objectSize(...args);
 
   protected objectStream<Schema extends JSONSchema>(
     iterator: GraffitiObjectStream<Schema>,

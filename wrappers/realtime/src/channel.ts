@@ -1,14 +1,16 @@
 import {
-  graffitiToCBOR,
   GraffitiObjectJSONSchema,
-  compileGraffitiObjectSchema,
-  isActorAllowedGraffitiObject,
-  maskGraffitiObject,
   type Graffiti,
   type GraffitiObjectBase,
   type GraffitiSession,
 } from "@graffiti-garden/api";
-import { byteArraysToBlobs } from "@graffiti-garden/api/utilities";
+import {
+  byteArraysToBlobs,
+  graffitiToCBOR,
+  compileGraffitiObjectSchema,
+  isActorAllowedGraffitiObject,
+  maskGraffitiObject,
+} from "@graffiti-garden/api/utilities";
 import { decode } from "@ipld/dag-cbor";
 import { joinRoom, scale } from "@trystero-p2p/nostr";
 import { deleteAbandonedProofs, deleteProof, retainProof } from "./proofs.js";

@@ -1,4 +1,4 @@
-import { graffitiToCBOR } from "@graffiti-garden/api";
+import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { decode } from "@ipld/dag-cbor";
 
 /** Bound lock acquisition, but never interrupt work already holding the lock. */

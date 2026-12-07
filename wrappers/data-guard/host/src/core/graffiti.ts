@@ -1,12 +1,12 @@
 import {
   Graffiti,
-  normalizeGraffitiReadOptions,
   type GraffitiReadOptions,
   type GraffitiLoginEvent,
   type GraffitiLogoutEvent,
   type GraffitiObjectStream,
   type GraffitiSession,
 } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import { requestLoginRedirect } from "../bootstrap/protocol.js";
 import { askLogin } from "../ui/ask-login.js";
 import { readOptionsArgumentIndex, type GuardLoginOptions, type GuardSession } from "../../../client/src/source.js";
