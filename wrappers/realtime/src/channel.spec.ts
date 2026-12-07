@@ -95,8 +95,8 @@ test("a new peer receives future changes without replaying recent writes", async
 test("an already connected peer recovers from a failed identity lookup", async () => {
   const { graffiti, local, raw, session, peer } = await setup();
   const get = vi.spyOn(local, "get").mockRejectedValueOnce(new GraffitiErrorCursorExpired("Cache out of sync"));
-  raw.connect();
-  await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2), { timeout: 3000 });
+  await raw.connect();
+  expect(get).toHaveBeenCalledTimes(2);
   const object = { url: "test:after-recovery", actor: peer.actor, channels: ["game"], value: { x: 1 } };
   await raw.receive({ object });
   expect(await graffiti.get(object, {}, session)).toMatchObject({ value: { x: 1 } });
