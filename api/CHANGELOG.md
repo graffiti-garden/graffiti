@@ -1,5 +1,11 @@
 # @graffiti-garden/api
 
+## 1.8.0
+
+### Minor Changes
+
+- d54b274: Add `graffitiToCBOR` and `cborToGraffiti` to the API for encoding and decoding Graffiti data with Blob byte strings. The encoder accepts an optional `maxBytes` limit on the complete DAG-CBOR encoding. Implementations and wrappers share the API's Blob read cache.
+
 ## 1.7.0
 
 ### Minor Changes
