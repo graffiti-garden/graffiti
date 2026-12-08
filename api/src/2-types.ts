@@ -232,6 +232,18 @@ export interface GraffitiReadOptions {
    * invalidate saved results. A failed refresh is reported, not hidden by reuse.
    */
   refresh?: boolean;
+  /**
+   * A limit on the size of object ouputs,
+   * as measured by {@link Graffiti.sizeOf}. Any masking of
+   * {@link GraffitiObjectBase.allowed | `allowed`} or {@link GraffitiObjectBase.channels | `channels`}
+   * is applied before measuring the size.
+   *
+   * Defaults to Infinity for {@link Graffiti.get | `get`}
+   * and 32 KiB for
+   * {@link Graffiti.discover | `discover`} and
+   * {@link Graffiti.continueDiscover | `continueDiscover`}.
+   */
+  maxSize?: number;
 }
 
 /**

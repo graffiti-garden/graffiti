@@ -58,7 +58,7 @@ const simpleMethods = [
   "handleToActor",
 ] as const;
 
-const graffitiErrors = [
+const graffitiErrors = new Map(Object.entries({
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorInvalidSchema,
@@ -66,7 +66,7 @@ const graffitiErrors = [
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorTooLarge,
-] as const;
+}));
 
 let instance: GraffitiRpcClient | undefined;
 
@@ -246,7 +246,7 @@ function restoreErrors(remote: RemoteProxy<RPCMethods>) {
 
 function restoreError(error: unknown): never {
   if (error instanceof Error) {
-    const ErrorType = graffitiErrors.find(({ name }) => name === error.name);
+    const ErrorType = graffitiErrors.get(error.name);
     if (ErrorType) Object.setPrototypeOf(error, ErrorType.prototype);
   }
   throw error;

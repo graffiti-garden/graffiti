@@ -119,6 +119,9 @@ export abstract class Graffiti {
    * before it has been stored remotely. Other devices may not see it yet.
    * Use {@link flush} when remote storage confirmation is needed.
    *
+   * An implementation may augment an object's `value` with additional
+   * properties when posted.
+   *
    * @returns Returns the object that has been posted, complete with its
    * assigned {@link GraffitiObjectBase.url | `url`} and
    * {@link GraffitiObjectBase.actor | `actor`}.
@@ -158,8 +161,13 @@ export abstract class Graffiti {
    *
    * @returns Returns the retrieved object.
    *
-   * @throws {@link GraffitiErrorNotFound} if the object is not found, is known to have been deleted, or the actor is not
-   * {@link GraffitiObjectBase.allowed | `allowed`} to access it.
+   * @throws {@link GraffitiErrorNotFound} if:
+   * - The object is not found
+   * - The object is known to have been deleted
+   * - The actor is not {@link GraffitiObjectBase.allowed | `allowed`} to access the object
+   * - The object's {@link sizeOf | size}, after any {@link GraffitiObjectBase.allowed | `allowed`}
+   *   and {@link GraffitiObjectBase.channels | `channels`} masking, exceeds
+   *   {@link GraffitiReadOptions.maxSize | `options.maxSize`}.
    *
    * @throws {@link GraffitiErrorSchemaMismatch} if the retrieved object does not match the provided schema.
    *
@@ -294,6 +302,11 @@ export abstract class Graffiti {
    * The returned cursor can be continued normally to check for changes since
    * the saved result.
    *
+   * By default discovery returns objects of at most size 32 KiB,
+   * as measured by {@link sizeOf | `sizeOf`}, after `channels` and `allowed` masking.
+   * Use {@link GraffitiReadOptions.maxSize | `options.maxSize`} to override the default.
+   * Oversized objects are skipped silently.
+   *
    * @throws {@link GraffitiErrorInvalidSchema} if an invalid schema is provided.
    * Discovery is lazy and will not throw until the iterator is consumed.
    *
@@ -329,6 +342,11 @@ export abstract class Graffiti {
    * `tombstone`. The tombstone contains the original object, masked for the
    * querying actor. Refreshes by default; `{ refresh: false }` may return only
    * changes already obtained locally since the cursor.
+   *
+   * The same per-object 32 KiB default size limit as {@link discover} applies,
+   * including to tombstones. Previously skipped options are not returned in the
+   * continuation, even if they are now under the size limit with a newly
+   * supplied {@link GraffitiReadOptions.maxSize | `options.maxSize`}.
    *
    * @throws {@link GraffitiErrorCursorExpired} upon iteration
    * if the cursor is invalid or expired.

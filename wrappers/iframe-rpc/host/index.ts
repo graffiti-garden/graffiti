@@ -7,6 +7,7 @@ import type {
   GraffitiPostMedia,
   GraffitiSession,
 } from "@graffiti-garden/api";
+import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { cloneGraffitiData } from "@graffiti-garden/api/utilities";
 import { connect as connectRpc, WindowMessenger } from "penpal";
 import { statePrefix } from "../client/session-relay.js";
@@ -29,7 +30,6 @@ type SerializedPostMedia = Omit<GraffitiPostMedia, "data"> & {
 
 const simpleMethods = [
   "post",
-  "get",
   "delete",
   "flush",
   "sizeOf",
@@ -141,6 +141,17 @@ export function serveGraffiti(graffiti: Graffiti) {
         },
         logout(session: GraffitiSession, options?: Parameters<Graffiti["logout"]>[1]) {
           return graffiti.logout(session, scopeState(options));
+        },
+        async get(...args: Parameters<Graffiti["get"]>) {
+          try {
+            return cloneGraffitiData(await graffiti.get<{}>(...args));
+          } catch (error) {
+            // Penpal sends the stack to the caller. Hide where the read failed.
+            if (error instanceof Error && error.name === "GraffitiErrorNotFound") {
+              throw new GraffitiErrorNotFound("Object not found");
+            }
+            throw error;
+          }
         },
         async postMedia(media: SerializedPostMedia, session: GraffitiSession) {
           const data = new Blob([media.data.buffer], { type: media.data.type });

@@ -4,6 +4,7 @@ import {
   looseObject,
   array,
   boolean,
+  literal,
   string,
   url,
   union,
@@ -43,6 +44,7 @@ export const GraffitiOptionalSessionSchema = optional(
 export const GraffitiReadOptionsSchema = looseObject({
   session: GraffitiOptionalSessionSchema,
   refresh: optional(boolean()),
+  maxSize: optional(union([int().check(nonnegative()), literal(Infinity)])),
 });
 
 export const GraffitiJSONSchemaSchema = union([boolean(), looseObject({})]);

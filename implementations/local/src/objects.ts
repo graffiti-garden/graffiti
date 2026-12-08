@@ -31,6 +31,8 @@ import {
   compileGraffitiObjectSchema,
   cloneGraffitiData,
   objectSize,
+  limitObjectSize,
+  fitsMaxSize,
 } from "@graffiti-garden/api/utilities";
 import { base64 } from "multiformats/bases/base64";
 
@@ -165,8 +167,10 @@ export class GraffitiLocalObjects {
     this.options = options ?? {};
   }
 
-  get = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) =>
-    this.getRecord<Schema>("object", ...args);
+  get = async <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) => {
+    const { maxSize } = normalizeGraffitiReadOptions(args[2]);
+    return limitObjectSize(await this.getRecord<Schema>("object", ...args), maxSize);
+  };
 
   async getRecord<Schema extends JSONSchema>(
     kind: "object" | "media",
@@ -180,22 +184,16 @@ export class GraffitiLocalObjects {
     try {
       doc = await (await this.db).get(url);
     } catch (error) {
-      throw new GraffitiErrorNotFound(
-        "The object you are trying to get either does not exist or you are not allowed to see it",
-      );
+      throw new GraffitiErrorNotFound("Object not found");
     }
 
     if (doc.tombstone || doc.kind !== kind) {
-      throw new GraffitiErrorNotFound(
-        "The object you are trying to get either does not exist or you are not allowed to see it",
-      );
+      throw new GraffitiErrorNotFound("Object not found");
     }
 
     const object = await readObject(doc);
     if (!isActorAllowedGraffitiObject(object, session)) {
-      throw new GraffitiErrorNotFound(
-        "The object you are trying to get either does not exist or you are not allowed to see it",
-      );
+      throw new GraffitiErrorNotFound("Object not found");
     }
 
     // Mask out the allowed list and channels
@@ -339,7 +337,7 @@ export class GraffitiLocalObjects {
     }
 
     const [discoverChannels, schema, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
+    const { session, maxSize } = normalizeGraffitiReadOptions(options);
     const validate = await compileGraffitiObjectSchema(schema);
     const startKeySuffix = continueParams
       ? continueParams.ifModifiedSince.toString().padStart(15, "0")
@@ -387,14 +385,8 @@ export class GraffitiLocalObjects {
           session?.actor,
         );
 
-        if (!validate(masked)) continue;
-
-        yield doc.tombstone
-          ? {
-              tombstone: true,
-              object: masked,
-            }
-          : { object: masked };
+        if (!validate(masked) || !(await fitsMaxSize(masked, maxSize))) continue;
+        yield doc.tombstone ? { tombstone: true, object: masked } : { object: masked };
       }
     }
 
@@ -451,13 +443,7 @@ export class GraffitiLocalObjects {
   }
 
   discover: Graffiti["discover"] = (...args) => {
-    const [channels, schema, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
-    const iterator = this.discoverMeta<(typeof args)[1]>([
-      channels,
-      schema,
-      { session },
-    ]);
+    const iterator = this.discoverMeta<(typeof args)[1]>(args);
 
     const this_ = this;
     return (async function* () {
@@ -492,7 +478,7 @@ export class GraffitiLocalObjects {
         })();
       }
       return this.discoverContinue<{}>(
-        [channels, schema, { session }],
+        [channels, schema, options],
         continueParams,
         session,
       );

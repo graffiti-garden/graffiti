@@ -3,6 +3,7 @@ import {
   GraffitiErrorForbidden,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
+  type GraffitiObjectBase,
   type Graffiti,
   type GraffitiObject,
   type GraffitiObjectStream,
@@ -14,19 +15,24 @@ import {
   cloneGraffitiData,
   compileGraffitiObjectSchema,
   maskGraffitiObject,
+  fitsMaxSize,
+  DEFAULT_DISCOVER_MAX_SIZE,
   normalizeGraffitiReadOptions,
   unpackObjectUrl,
 } from "@graffiti-garden/api/utilities";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
-import { Channel, type Change, type GraffitiRealtimeOptions } from "./channel.js";
+import { Channel, type Change, type Notice, type GraffitiRealtimeOptions } from "./channel.js";
 export type { GraffitiRealtimeOptions } from "./channel.js";
 
 const ACTIVE_INTERVAL = 1000;
 const LIVE_WINDOW = 5000;
 const STORAGE_POLL_INTERVAL = 20_000;
 const MAX_LIVE_ENTRIES = 1024;
-type Entry = Change & { sequence: number; received: number };
-type Subscription = { finished: number; pending: number; room?: Channel };
+type Entry = Change<GraffitiObjectBase | Notice> & {
+  sequence: number;
+  received: number;
+};
+type Subscription = { finished: number; pending: number; limits: number[]; lastLimit: number; room?: Channel };
 type View = {
   entries: Map<string, Entry>;
   // A cursor older than this has lost changes from the bounded live window.
@@ -82,7 +88,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   }
 
   post: Graffiti["post"] = async (input, session) => {
-    const activity = this.subscribe(input.channels, session);
+    const activity = this.subscribe(input.channels, { session });
     try {
       const object = await this.graffiti.post(input, session);
       this.send({ object });
@@ -98,7 +104,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     this.deleting++;
     try {
       const object = await this.graffiti.delete(url, session);
-      this.subscribe(object.channels, session, started)?.finish();
+      this.subscribe(object.channels, { session }, started)?.finish();
       this.send({ object, tombstone: true });
       return object;
     } finally {
@@ -109,7 +115,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   get = async <Schema extends JSONSchema>(
     ...[url, schema, options]: Parameters<typeof Graffiti.prototype.get<Schema>>
   ): Promise<GraffitiObject<Schema>> => {
-    const { session, refresh = false } = normalizeGraffitiReadOptions(options);
+    const { session, refresh = false, maxSize } = normalizeGraffitiReadOptions(options);
     if (refresh) return this.graffiti.get<Schema>(url, schema, options);
     const view = this.views.get(session?.actor ?? null);
     const publicView = this.views.get(null);
@@ -120,11 +126,14 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     const publicEntry = publicView?.entries.get(objectUrl);
     const entry = own ?? (publicEntry?.object.actor !== session?.actor ? publicEntry : undefined);
     if (entry) {
-      if (entry.tombstone) throw new GraffitiErrorNotFound("Object has been deleted");
-      const object = maskGraffitiObject(entry.object, [], session?.actor);
-      const validate = await compileGraffitiObjectSchema(schema);
-      if (!validate(object)) throw new GraffitiErrorSchemaMismatch("Object does not match the supplied schema");
-      return structuredClone(object);
+      const object = entry.tombstone ? null : await this.readEntry(entry, [], session?.actor, maxSize ?? Infinity);
+      if (object === null) throw new GraffitiErrorNotFound("Object not found");
+      if (object) {
+        const validate = await compileGraffitiObjectSchema(schema);
+        if (!validate(object)) throw new GraffitiErrorSchemaMismatch("Object does not match the supplied schema");
+        return structuredClone(object);
+      }
+      // If the peer is gone, the object may still be available in storage.
     }
     return this.graffiti.get<Schema>(url, schema, options);
   };
@@ -157,15 +166,19 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     }
   };
 
-  private subscribe(channels: string[], session?: GraffitiSession | null, started = Date.now()) {
+  private subscribe(channels: string[], { session, maxSize }: GraffitiReadOptions, started = Date.now()) {
     if (this.closed || !channels.length || typeof RTCPeerConnection === "undefined") return;
     this.sweep(started);
     const view = this.getView(session?.actor ?? null);
     const subscriptions: Subscription[] = [];
     for (const channel of new Set(channels)) {
       const previous = this.connections.get(channel);
-      const subscription = previous ?? { finished: started, pending: 0 };
+      const subscription = previous ?? { finished: started, pending: 0, limits: [], lastLimit: DEFAULT_DISCOVER_MAX_SIZE };
       this.connections.set(channel, subscription);
+      if (maxSize !== undefined) {
+        subscription.limits.push(maxSize);
+        subscription.lastLimit = maxSize;
+      }
       // Measure idle time after completion, not time awaiting storage. For a
       // delete, `started` can precede another operation's completion.
       if (!subscription.room && previous &&
@@ -178,12 +191,14 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
             },
             this.report,
             this.options,
+            this.localBody,
           );
         } catch (error) {
           // Connection setup must not prevent an underlying write.
           this.report(error);
         }
       }
+      this.updateLimit(subscription);
       if (session) subscription.room?.authenticate(session);
       subscription.pending++;
       subscriptions.push(subscription);
@@ -193,12 +208,28 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
       view,
       finish: () => {
         for (const subscription of subscriptions) {
+          if (maxSize !== undefined) {
+            subscription.limits.splice(subscription.limits.indexOf(maxSize), 1);
+            this.updateLimit(subscription);
+          }
           subscription.pending--;
           subscription.finished = Date.now();
         }
       },
     };
   }
+
+  private updateLimit(subscription: Subscription) {
+    // Between polls, keep receiving at the most recent discovery limit.
+    subscription.room?.setMaxSize(subscription.limits.length
+      ? Math.max(...subscription.limits) : subscription.lastLimit);
+  }
+
+  private localBody = (actor: string, url: string, tombstone?: true) => {
+    const entry = this.views.get(actor)?.entries.get(url);
+    if (entry && entry.received > Date.now() - LIVE_WINDOW &&
+        entry.tombstone === tombstone && "value" in entry.object) return entry.object;
+  };
 
   private trim(view: View, now = Date.now()) {
     // Entries stay ordered by their last change, so pruning stops at the first
@@ -244,19 +275,23 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   }
 
   /** Merge channel views and suppress stale snapshots within the live window. */
-  private remember(view: View, change: Change) {
+  private remember(view: View, change: Change<GraffitiObjectBase | Notice>) {
     this.trim(view);
-    const previous = view.entries.get(change.object.url);
-    const channels = [...new Set([
-      ...(previous?.object.channels ?? []),
-      ...change.object.channels,
-    ])];
+    const { object } = change;
+    const previous = view.entries.get(object.url);
+    if (previous && previous.object.actor !== object.actor) return;
+    // Keep a body once we've received it, even if another room sends only a notice.
+    const source = previous && "value" in previous.object ? previous.object : object;
+    const channels = previous
+      ? [...new Set([...previous.object.channels, ...object.channels])]
+      : object.channels;
     const tombstone = previous?.tombstone || change.tombstone;
-    if (previous && previous.tombstone === tombstone && channels.length === previous.object.channels.length) return;
-    view.entries.delete(change.object.url);
-    view.entries.set(change.object.url, {
-      object: { ...(previous?.object ?? change.object), channels },
-      ...(tombstone ? { tombstone } : {}),
+    if (previous && previous.tombstone === tombstone &&
+        ("value" in previous.object) === ("value" in source) &&
+        channels.length === previous.object.channels.length) return;
+    view.entries.delete(object.url);
+    view.entries.set(object.url, {
+      object: { ...source, channels }, tombstone,
       sequence: ++this.sequence,
       received: Date.now(),
     });
@@ -265,6 +300,18 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     if (view === this.views.get(null)) {
       for (const other of this.views.values()) if (other !== view) this.wake(other);
     }
+  }
+
+  // null means over the limit. An unavailable peer leaves the read to storage.
+  private async readEntry(entry: Entry, channels: string[], actor: string | undefined, maxSize: number) {
+    if ("read" in entry.object) {
+      const notice = entry.object;
+      const object = await notice.read(channels, maxSize, entry.tombstone);
+      if (!object) return object;
+      entry.object = object.actor === actor ? object : { ...object, channels: notice.channels };
+    }
+    const object = maskGraffitiObject(entry.object, channels, actor);
+    return await fitsMaxSize(object, maxSize) ? object : null;
   }
 
   private send(change: Change) {
@@ -310,7 +357,8 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     channels: string[], schema: Schema, options: GraffitiReadOptions, cursor?: Cursor,
   ): GraffitiObjectStream<Schema> {
     const validate = await compileGraffitiObjectSchema(schema);
-    const activity = this.subscribe(channels, options.session);
+    const maxSize = options.maxSize ?? DEFAULT_DISCOVER_MAX_SIZE;
+    const activity = this.subscribe(channels, { session: options.session, maxSize });
     const subscribed = activity?.view;
     const view = channels.some(channel => this.connections.get(channel)?.room) ? subscribed : undefined;
     const publicView = view && this.views.get(null);
@@ -371,10 +419,11 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           yield { error, origin: "graffiti:realtime" };
         }
         for (const entry of this.visibleEntries(view, publicView, options.session?.actor)) {
-          if (entry.sequence <= sequence || entry.sequence > through ||
-              !entry.object.channels.some(channel => channels.includes(channel))) continue;
-          const object = maskGraffitiObject(entry.object, channels, options.session?.actor);
-          if (!validate(object) || alreadySeen(object.url, entry.tombstone === true)) continue;
+          if (entry.sequence <= sequence || entry.sequence > through) continue;
+          const matched = entry.object.channels.filter(channel => channels.includes(channel));
+          if (!matched.length || schema === false) continue;
+          const object = await this.readEntry(entry, matched, options.session?.actor, maxSize);
+          if (!object || !validate(object) || alreadySeen(object.url, entry.tombstone === true)) continue;
           yield entry.tombstone ? { object: structuredClone(object), tombstone: true } : { object: structuredClone(object) };
         }
         sequence = through;
@@ -402,14 +451,15 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
         next = readStorage();
         const entry = result.value;
         if (entry.error) { yield entry; continue; }
-        if (entry.tombstone && view?.entries.has(entry.object.url)) this.remember(view, entry);
-        const publicEntry = publicView?.entries.get(entry.object.url);
-        if (entry.tombstone && publicView && publicEntry) {
-          this.remember(publicView, { object: publicEntry.object, tombstone: true });
+        const url = entry.object.url;
+        const publicEntry = publicView?.entries.get(url);
+        if (entry.tombstone) {
+          if (view?.entries.has(url)) this.remember(view, entry);
+          if (publicView && publicView !== view && publicEntry)
+            this.remember(publicView, { object: publicEntry.object, tombstone: true });
         }
-        const live = view?.entries.get(entry.object.url) ?? publicView?.entries.get(entry.object.url);
-        if (live?.tombstone && !entry.tombstone) continue;
-        if (alreadySeen(entry.object.url, entry.tombstone === true)) continue;
+        if ((view?.entries.get(url) ?? publicEntry)?.tombstone && !entry.tombstone) continue;
+        if (alreadySeen(url, entry.tombstone === true)) continue;
         yield entry;
       }
     } finally {

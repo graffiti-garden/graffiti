@@ -1,6 +1,7 @@
 import { it, expect, describe, assert, beforeAll } from "vitest";
 import type {
   Graffiti,
+  GraffitiObjectBase,
   GraffitiSession,
   JSONSchema,
 } from "@graffiti-garden/api";
@@ -22,7 +23,7 @@ import {
 export const graffitiDiscoverTests = (
   useGraffiti: () => Pick<
     Graffiti,
-    "discover" | "post" | "get" | "delete" | "continueDiscover" | "flush"
+    "discover" | "post" | "get" | "delete" | "continueDiscover" | "flush" | "sizeOf"
   >,
   useSession1: () => GraffitiSession | Promise<GraffitiSession>,
   useSession2: () => GraffitiSession | Promise<GraffitiSession>,
@@ -53,7 +54,7 @@ export const graffitiDiscoverTests = (
       const iterator = graffiti.discover<{}>(queryChannels, {});
       const value = await nextStreamValue<{}>(iterator);
       expect(value.url).toEqual(posted.url);
-      expect(value.value).toEqual(object.value);
+      expect(value.value).toEqual(posted.value);
       expect(value.channels).toEqual([object.channels[0]]);
       expect(value.allowed).toBeUndefined();
       expect(value.actor).toEqual(session.actor);
@@ -144,7 +145,7 @@ export const graffitiDiscoverTests = (
       );
       const value = await nextStreamValue<{}>(iteratorSession1);
       expect(value.url).toEqual(posted.url);
-      expect(value.value).toEqual(object.value);
+      expect(value.value).toEqual(posted.value);
       expect(value.channels).toEqual(object.channels);
       expect(value.allowed).toEqual(object.allowed);
       expect(value.actor).toEqual(session1.actor);
@@ -168,7 +169,7 @@ export const graffitiDiscoverTests = (
       );
       const value = await nextStreamValue<{}>(iteratorSession2);
       expect(value.url).toEqual(posted.url);
-      expect(value.value).toEqual(object.value);
+      expect(value.value).toEqual(posted.value);
       expect(value.allowed).toEqual([session2.actor]);
       expect(value.channels).toEqual(object.channels);
       expect(value.actor).toEqual(session1.actor);
@@ -204,7 +205,7 @@ export const graffitiDiscoverTests = (
       const value = await nextStreamValue<{}>(iterator);
       expect(value.url).toEqual(posted1.url);
       expect(value.url).not.toEqual(posted2.url);
-      expect(value.value).toEqual(object1.value);
+      expect(value.value).toEqual(posted1.value);
       const end = await iterator.next();
       assert(end.done);
 
@@ -223,7 +224,7 @@ export const graffitiDiscoverTests = (
     it("discover schema allowed, as and not as owner", async () => {
       const object = randomPostObject();
       object.allowed = [randomUrl(), session2.actor, randomUrl()];
-      await graffiti.post<{}>(object, session1);
+      const posted = await graffiti.post<{}>(object, session1);
 
       const iteratorSession1 = graffiti.discover<{}>(
         object.channels,
@@ -243,7 +244,7 @@ export const graffitiDiscoverTests = (
         { session: session1 },
       );
       const value = await nextStreamValue<{}>(iteratorSession1);
-      expect(value.value).toEqual(object.value);
+      expect(value.value).toEqual(posted.value);
       await expect(iteratorSession1.next()).resolves.toHaveProperty(
         "done",
         true,
@@ -302,7 +303,7 @@ export const graffitiDiscoverTests = (
       const value2 = await nextStreamValue<{}>(
         iteratorSession2SmallAllowPeekSelf,
       );
-      expect(value2.value).toEqual(object.value);
+      expect(value2.value).toEqual(posted.value);
       await expect(
         iteratorSession2SmallAllowPeekSelf.next(),
       ).resolves.toHaveProperty("done", true);
@@ -311,7 +312,7 @@ export const graffitiDiscoverTests = (
     it("discover schema channels, as and not as owner", async () => {
       const object = randomPostObject();
       object.channels = [randomString(), randomString(), randomString()];
-      await graffiti.post<{}>(object, session1);
+      const posted = await graffiti.post<{}>(object, session1);
 
       const iteratorSession1 = graffiti.discover<{}>(
         [object.channels[0], object.channels[2]],
@@ -331,7 +332,7 @@ export const graffitiDiscoverTests = (
         { session: session1 },
       );
       const value = await nextStreamValue<{}>(iteratorSession1);
-      expect(value.value).toEqual(object.value);
+      expect(value.value).toEqual(posted.value);
       await expect(iteratorSession1.next()).resolves.toHaveProperty(
         "done",
         true,
@@ -390,7 +391,7 @@ export const graffitiDiscoverTests = (
       const value2 = await nextStreamValue<{}>(
         iteratorSession2SmallAllowPeekSelf,
       );
-      expect(value2.value).toEqual(object.value);
+      expect(value2.value).toEqual(posted.value);
       await expect(
         iteratorSession2SmallAllowPeekSelf.next(),
       ).resolves.toHaveProperty("done", true);
@@ -405,14 +406,14 @@ export const graffitiDiscoverTests = (
         },
       } satisfies JSONSchema;
 
-      await graffiti.post<{}>(publicO, session1);
+      const publicPosted = await graffiti.post<{}>(publicO, session1);
       const iterator = graffiti.discover<{}>(
         publicO.channels,
         publicSchema,
         { session: session1 },
       );
       const value = await nextStreamValue<{}>(iterator);
-      expect(value.value).toEqual(publicO.value);
+      expect(value.value).toEqual(publicPosted.value);
       expect(value.allowed).toBeUndefined();
       await expect(iterator.next()).resolves.toHaveProperty("done", true);
 
@@ -430,21 +431,25 @@ export const graffitiDiscoverTests = (
     it("discover query for values", async () => {
       const object1 = randomPostObject();
       object1.value = { test: randomString() };
-      await graffiti.post<{}>(object1, session);
+      const posted1 = await graffiti.post<{}>(object1, session);
 
       const object2 = randomPostObject();
       object2.channels = object1.channels;
       object2.value = { test: randomString(), something: randomString() };
-      await graffiti.post<{}>(object2, session);
+      const posted2 = await graffiti.post<{}>(object2, session);
 
       const object3 = randomPostObject();
       object3.channels = object1.channels;
       object3.value = { other: randomString(), something: randomString() };
-      await graffiti.post<{}>(object3, session);
+      const posted3 = await graffiti.post<{}>(object3, session);
 
-      const counts = new Map<string, number>();
-      for (const property of ["test", "something", "other"] as const) {
-        let count = 0;
+      const posted: GraffitiObjectBase[] = [posted1, posted2, posted3];
+      const properties = new Set(posted.flatMap(object => Object.keys(object.value)));
+      for (const property of properties) {
+        const expected = posted
+          .filter(object => Object.hasOwn(object.value, property))
+          .map(object => object.url);
+        const urls: string[] = [];
         for await (const result of graffiti.discover(object1.channels, {
           properties: {
             value: {
@@ -454,16 +459,10 @@ export const graffitiDiscoverTests = (
         })) {
           assert(!result.error, "result has error");
           assert(!result.tombstone, "result is tombstone");
-          if (property in result.object.value) {
-            count++;
-          }
+          urls.push(result.object.url);
         }
-        counts.set(property, count);
+        expect(urls.sort()).toEqual(expected.sort());
       }
-
-      expect(counts.get("test")).toBe(2);
-      expect(counts.get("something")).toBe(2);
-      expect(counts.get("other")).toBe(1);
     });
 
     it("multi 'device' discover", async () => {
@@ -560,7 +559,7 @@ export const graffitiDiscoverTests = (
 
           const iterator1 = graffiti.discover<{}>(object.channels, {});
           const value1 = await nextStreamValue<{}>(iterator1);
-          expect(value1.value).toEqual(object.value);
+          expect(value1.value).toEqual(posted.value);
           const returnValue = await iterator1.next();
           assert(returnValue.done, "value2 is not done");
 
@@ -775,6 +774,52 @@ export const graffitiDiscoverTests = (
           assert(!result.error);
           expect(result.tombstone).toBe(true);
         }
+      }
+    });
+
+    it("skips objects exceeding maxSize and advances past them", async () => {
+      const channel = randomString();
+      const channels = [channel, randomString()];
+      const allowed = [session.actor, session2.actor];
+      const big = await graffiti.post<{}>({ value: { data: new Blob([new Uint8Array(1024)]) }, channels, allowed }, session);
+      const small = await graffiti.post<{}>({ value: {}, channels, allowed }, session);
+      const options = { session: session2 };
+
+      // The reader sees only the queried channel and their own actor in the allowed list.
+      const visible = { ...big, channels: [channel], allowed: [session2.actor] };
+      const size = await graffiti.sizeOf(visible);
+      try {
+        // Finish publication so no new backend events arrive between pages.
+        await Promise.all([big.url, small.url].map(url => graffiti.flush(url, session)));
+        // One byte below the larger object's visible size, only the smaller object fits.
+        const bounded = graffiti.discover([channel], {}, { ...options, maxSize: size - 1 });
+        expect(await bounded.next()).toMatchObject({ done: false, value: { object: { url: small.url } } });
+        const end = await bounded.next();
+        assert(end.done);
+        const resumed = graffiti.continueDiscover(end.value.cursor, { ...options, maxSize: size });
+        expect((await resumed.next()).done).toBe(true);
+
+        // At the exact visible size, discovery should return the larger object too.
+        const exact = graffiti.discover([channel], {}, { ...options, maxSize: size });
+        const urls = [];
+        let next = await exact.next();
+        while (!next.done) {
+          assert(!next.value.error);
+          urls.push(next.value.object.url);
+          next = await exact.next();
+        }
+        expect(urls).toContain(big.url);
+
+        await graffiti.delete(big, session);
+        await graffiti.flush(big.url, session);
+        // A continuation skips an oversized tombstone and advances its cursor.
+        const continued = graffiti.continueDiscover(next.value.cursor, { ...options, maxSize: 0 });
+        const deletion = await continued.next();
+        assert(deletion.done);
+        const afterDeletion = graffiti.continueDiscover(deletion.value.cursor, { ...options, maxSize: size });
+        expect((await afterDeletion.next()).done).toBe(true);
+      } finally {
+        await graffiti.delete(small, session);
       }
     });
   });

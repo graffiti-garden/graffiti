@@ -4,7 +4,7 @@ import type {
   GraffitiObjectBase,
   GraffitiObjectStream,
 } from "@graffiti-garden/api";
-import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
+import { compileGraffitiObjectSchema, objectSize } from "@graffiti-garden/api/utilities";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { GraffitiSynchronize } from "@graffiti-garden/wrapper-synchronize";
 import * as globals from "../src/globals";
@@ -55,8 +55,8 @@ function discover() {
 }
 
 beforeEach(async () => {
-  // Keep schema compilation outside the controlled delivery/timer sequence.
-  await compileGraffitiObjectSchema({});
+  // Load the schema and size codecs before controlling the delivery timers.
+  await Promise.all([compileGraffitiObjectSchema({}), objectSize(object(1))]);
   vi.useFakeTimers();
   vi.setSystemTime(1_000);
   scope = effectScope();
