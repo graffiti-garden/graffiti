@@ -83,7 +83,7 @@ export function useGraffitiDiscover<Schema extends JSONSchema>(
     [
       toValue(channels),
       toValue(schema),
-      { session: toValue(options_().session), refresh: toValue(options_().refresh) },
+      { session: toValue(options_().session), refresh: toValue(options_().refresh), maxSize: toValue(options_().maxSize) },
     ] as const;
   watch(
     () => `${refresh.value}:${JSON.stringify(args_())}`,

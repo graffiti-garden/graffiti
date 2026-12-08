@@ -101,6 +101,20 @@ test("Nostr peers share public data anonymously and authenticate multiple actors
     }
     await expect(reader.graffiti.get("test:private", {}, { actor: "did:example:bob" })).rejects.toMatchObject({ name: "GraffitiErrorNotFound" });
     await deliver({ ...privateChange, tombstone: true });
+
+    // Both peers know the actor proofs, but only the author has this object's body.
+    const large: Change = { object: { ...publicChange.object, url: "test:large",
+      value: { bytes: new Blob([new Uint8Array(64 * 1024)]) } } };
+    const size = await reader.graffiti.sizeOf({ ...large.object, channels: [channel] });
+    await vi.waitFor(() => {
+      author.room.send(large);
+      expect(reader.notices.at(-1)?.url).toBe(large.object.url);
+    });
+    expect(reader.received.some(entry => entry.change.object.url === large.object.url)).toBe(false);
+    const notice = reader.notices.at(-1)!;
+    expect(await notice.read([channel], size - 1)).toBeNull();
+    const fetched = await notice.read([channel], size);
+    expect((fetched?.value as { bytes: Blob }).bytes.size).toBe(64 * 1024);
     expect(Object.keys(author.transport.getPeers())).toHaveLength(1);
   } finally { await Promise.all(factories.map(factory => factory.close())); }
 });

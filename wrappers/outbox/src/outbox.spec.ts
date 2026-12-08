@@ -391,7 +391,13 @@ describe("Outbox", () => {
       const reopened = create();
       const fresh = await page(reopened.discover(["notes"], {}, session));
       expect(fresh.entries).toEqual([]); // No live object or initial tombstone.
-      expect((await page(reopened.continueDiscover(fresh.cursor, session))).entries).toEqual([]);
+      const options = { session, maxSize: 0 };
+      const discover = vi.spyOn(local, "discover");
+      const resume = vi.spyOn(local, "continueDiscover");
+      expect((await page(reopened.discover(["notes"], {}, options))).entries).toEqual([]);
+      expect((await page(reopened.continueDiscover(fresh.cursor, options))).entries).toEqual([]);
+      expect(discover).toHaveBeenCalledWith(["notes"], {}, options);
+      expect(resume).toHaveBeenCalledWith(expect.any(String), options);
 
       await Promise.all([
         graffiti.flush(object.url, session),
@@ -502,6 +508,17 @@ describe("Outbox", () => {
     expect(
       (await page(restored.continueDiscover(published.cursor, session))).entries,
     ).toEqual([{ object, tombstone: true }]);
+  });
+
+  test("a bounded discovery keeps an oversized queued post out of its results and cursor", async () => {
+    const { graffiti } = setup();
+    const object = await graffiti.post({ value: {}, channels: ["game"], allowed: [] }, session);
+    const options = { session, maxSize: 0 };
+    const initial = await page(graffiti.discover(["game"], {}, options));
+    expect(initial.entries).toEqual([]);
+    expect(initial.cursor).not.toContain(object.url);
+    await graffiti.flush(object.url, session);
+    expect((await page(graffiti.continueDiscover(initial.cursor, options))).entries).toEqual([]);
   });
 
   test("posts published during discovery are not repeated by local replay or continuation", async () => {

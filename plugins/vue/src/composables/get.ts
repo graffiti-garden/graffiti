@@ -66,7 +66,7 @@ export function useGraffitiGet<Schema extends JSONSchema>(
     [
       unpackObjectUrl(toValue(url)),
       toValue(schema),
-      { session: toValue(options_().session), refresh: toValue(options_().refresh) },
+      { session: toValue(options_().session), refresh: toValue(options_().refresh), maxSize: toValue(options_().maxSize) },
     ] as const;
   watch(
     () => JSON.stringify(args_()),

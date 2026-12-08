@@ -14,14 +14,13 @@ import {
   GraffitiErrorCursorExpired,
   GraffitiErrorInvalidSchema,
   type GraffitiObjectStream,
-  type GraffitiObjectStreamError,
-  type GraffitiObjectStreamEntry,
-  type GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
 import {
   graffitiToCBOR,
   normalizeGraffitiReadOptions,
   maskGraffitiObject,
+  limitObjectSize,
+  fitsMaxSize,
   unpackObjectUrl,
   compileGraffitiObjectSchema,
   isMediaAcceptable,
@@ -619,8 +618,10 @@ export class GraffitiDecentralized implements Graffiti {
     }
   }
 
-  get = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) =>
-    this.getRecord<Schema>(RECORD_KIND_OBJECT, ...args);
+  get = async <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) => {
+    const { maxSize } = normalizeGraffitiReadOptions(args[2]);
+    return limitObjectSize(await this.getRecord<Schema>(RECORD_KIND_OBJECT, ...args), maxSize);
+  };
 
   protected async getRecord<Schema extends JSONSchema>(
     kind: RecordKind,
@@ -922,8 +923,7 @@ export class GraffitiDecentralized implements Graffiti {
     cursors: {
       [endpoint: string]: string;
     },
-    session?: GraffitiSession | null,
-    refresh = true,
+    { session, refresh = true, maxSize }: GraffitiReadOptions,
     hints: PendingHint[] = [],
     cursorScope?: string | null,
   ): GraffitiObjectStream<Schema> {
@@ -990,7 +990,7 @@ export class GraffitiDecentralized implements Graffiti {
       },
     );
 
-    const render = (item: SingleEndpointQueryResult<Schema>, origin: string): GraffitiObjectStreamError | GraffitiObjectStreamEntry<Schema> | GraffitiObjectStreamTombstone | undefined => {
+    const render = async (item: SingleEndpointQueryResult<Schema>, origin: string) => {
       if (item.kind === RECORD_KIND_MEDIA) return;
       const { object, tombstone, tags: receivedTags } = item;
       // Inbox announcements can omit channel names, so recover the queried
@@ -1016,10 +1016,9 @@ export class GraffitiDecentralized implements Graffiti {
       // The same inbox item can arrive through multiple inboxes.
       const deleted = tombstone === true;
       if (lastTombstoneState.get(object.url) === deleted) return;
+      if (!(await fitsMaxSize(maskedObject, maxSize))) return;
       lastTombstoneState.set(object.url, deleted);
-      return deleted
-        ? { tombstone: true, object: maskedObject }
-        : { object: maskedObject };
+      return deleted ? { tombstone: true as const, object: maskedObject } : { object: maskedObject };
     };
 
     const indexedIteratorNexts = iterators.map<
@@ -1064,14 +1063,14 @@ export class GraffitiDecentralized implements Graffiti {
             yield { error: item.error, origin: allInboxes[next.index].serviceEndpoint };
             continue;
           }
-          const visible = render(item, allInboxes[next.index].serviceEndpoint);
+          const visible = await render(item, allInboxes[next.index].serviceEndpoint);
           if (visible) yield visible;
         }
       }
       for await (const { item, origin } of this.checkDeletionHints<Schema>(scan, schema)) {
         if ("error" in item) yield { error: item.error, origin };
         else {
-          const visible = render(item, origin);
+          const visible = await render(item, origin);
           if (visible) yield visible;
         }
       }
@@ -1100,14 +1099,12 @@ export class GraffitiDecentralized implements Graffiti {
 
   discover: Graffiti["discover"] = (...args) => {
     const [channels, schema, options] = args;
-    const { session, refresh = true } = normalizeGraffitiReadOptions(options);
-    return this.discoverMeta<(typeof args)[1]>(channels, schema, {}, session, refresh);
+    return this.discoverMeta<(typeof args)[1]>(channels, schema, {}, normalizeGraffitiReadOptions(options));
   };
 
   // @ts-ignore
   continueDiscover: Graffiti["continueDiscover"] = (...args) => {
     const [cursor, options] = args;
-    const { session, refresh = true } = normalizeGraffitiReadOptions(options);
     // Extract the channels from the cursor
     let channels: string[];
     let cursors: { [endpoint: string]: string };
@@ -1127,7 +1124,7 @@ export class GraffitiDecentralized implements Graffiti {
         throw new GraffitiErrorCursorExpired("Invalid cursor");
       })();
     }
-    return this.discoverMeta<JSONSchema>(channels, schema, cursors, session, refresh, hints, scope);
+    return this.discoverMeta<JSONSchema>(channels, schema, cursors, normalizeGraffitiReadOptions(options), hints, scope);
   };
 
   protected tryLogoutIfUnauthorized(

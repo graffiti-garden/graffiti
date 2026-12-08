@@ -3,7 +3,8 @@ import {
   graffitiDiscoverTests,
   graffitiMediaTests,
 } from "@graffiti-garden/api/tests";
-import { afterAll, beforeAll } from "vitest";
+import { GraffitiErrorNotFound } from "@graffiti-garden/api";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { GraffitiRpcClient } from "../client/index.js";
 
 let frame: HTMLIFrameElement;
@@ -31,6 +32,18 @@ const useSession2 = () => ({ actor: "did:example:someoneelse" });
 graffitiCRUDTests(useGraffiti, useSession1, useSession2);
 graffitiDiscoverTests(useGraffiti, useSession1, useSession2);
 graffitiMediaTests(useGraffiti, useSession1, useSession2);
+
+it("gives oversized and missing objects the same error across the iframe", async () => {
+  const session = useSession1();
+  const posted = await graffiti.post<{}>({ value: {}, channels: [] }, session);
+  const read = () => graffiti.get(posted, {}, { maxSize: 0 });
+  const oversized = await read().catch(error => error);
+  await graffiti.delete(posted, session);
+  expect(oversized).toBeInstanceOf(GraffitiErrorNotFound);
+  await expect(read()).rejects.toMatchObject({
+    name: oversized.name, message: oversized.message, stack: oversized.stack,
+  });
+});
 
 function createHostFrame() {
   const iframe = document.createElement("iframe");

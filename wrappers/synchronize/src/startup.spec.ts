@@ -93,3 +93,18 @@ it("removes its early listener when compilation fails", async () => {
   await failure;
   expect(sync.listenerCount).toBe(0);
 });
+
+it("applies the discovery limit to masked live updates", async () => {
+  const sync = new ObservableSynchronize(new GraffitiLocal());
+  const small = { ...object(1), channels: ["visible"] };
+  const maxSize = await sync.sizeOf(small);
+  const stream = sync.synchronizeDiscover(["visible"], {}, { maxSize });
+  const next = stream.next();
+  try {
+    await sync.dispatch({ object: { ...object(2), value: { data: new Blob([new Uint8Array(1024)]) } } });
+    await sync.dispatch({ object: object(1) });
+    await expect(next).resolves.toEqual({ done: false, value: { object: small } });
+  } finally {
+    await stream.return(null);
+  }
+});

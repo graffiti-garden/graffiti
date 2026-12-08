@@ -7,7 +7,7 @@ import type {
   GraffitiReadOptions,
 } from "./2-types.js";
 import { GraffitiBytesJSONSchema } from "./2-types.js";
-import { GraffitiErrorInvalidSchema } from "./3-errors.js";
+import { GraffitiErrorInvalidSchema, GraffitiErrorNotFound } from "./3-errors.js";
 import type { JSONSchema } from "json-schema-to-ts";
 import type Ajv from "ajv";
 
@@ -148,6 +148,26 @@ export async function objectSize(object: GraffitiObjectBase): Promise<number> {
     import("@ipld/dag-cbor"),
   ]);
   return encodedLength(metadata, encodeOptions) + payloadSize;
+}
+
+export const DEFAULT_DISCOVER_MAX_SIZE = 32 * 1024;
+
+/**
+ * Whether the masked object fits the discovery size limit.
+ */
+export async function fitsMaxSize(object: GraffitiObjectBase, maxSize = DEFAULT_DISCOVER_MAX_SIZE): Promise<boolean> {
+  return maxSize === Infinity || await objectSize(object) <= maxSize;
+}
+
+/**
+ * Check the size of a visible object before returning it.
+ */
+export async function limitObjectSize<T extends GraffitiObjectBase>(
+  object: T,
+  maxSize = Infinity,
+): Promise<T> {
+  if (await fitsMaxSize(object, maxSize)) return object;
+  throw new GraffitiErrorNotFound("Object not found");
 }
 
 // A visitor can replace a byte string immediately or after reading a Blob.

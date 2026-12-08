@@ -6,6 +6,8 @@ export interface GraffitiVueReadOptions {
   session?: MaybeRefOrGetter<GraffitiSession | null | undefined>;
   /** Refresh the initial read; explicit polls always refresh. */
   refresh?: MaybeRefOrGetter<boolean | undefined>;
+  /** Limit the visible size of each object returned by get or discovery. */
+  maxSize?: MaybeRefOrGetter<number | undefined>;
 }
 
 /** Reactive options for discovering objects. */

@@ -10,6 +10,7 @@ import {
   type GraffitiObjectBase,
   type GraffitiObjectStream,
   type GraffitiPostObject,
+  type GraffitiReadOptions,
   type GraffitiSession,
   type JSONSchema,
 } from "@graffiti-garden/api";
@@ -18,6 +19,8 @@ import {
   compileGraffitiObjectSchema,
   isActorAllowedGraffitiObject,
   maskGraffitiObject,
+  limitObjectSize,
+  fitsMaxSize,
   normalizeGraffitiReadOptions,
   unpackObjectUrl,
 } from "@graffiti-garden/api/utilities";
@@ -242,7 +245,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     ...args: Parameters<typeof Graffiti.prototype.get<Schema>>
   ): Promise<GraffitiObject<Schema>> => {
     const [url, schema, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
+    const { session, maxSize } = normalizeGraffitiReadOptions(options);
     if (session) await this.resume(session);
     const pending = await this.store.get(unpackObjectUrl(url));
     if (!pending)
@@ -251,11 +254,11 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
       pending.tombstone ||
       !isActorAllowedGraffitiObject(pending.data.object, session)
     )
-      throw new GraffitiErrorNotFound();
+      throw new GraffitiErrorNotFound("Object not found");
     const object = maskGraffitiObject(pending.data.object, [], session?.actor);
     const validate = await compileGraffitiObjectSchema(schema);
     if (!validate(object)) throw new GraffitiErrorSchemaMismatch();
-    return object;
+    return limitObjectSize(object, maxSize);
   };
 
   sizeOf: Graffiti["sizeOf"] = (...args) => this.options.graffiti.sizeOf(...args);
@@ -264,18 +267,18 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     ...args: Parameters<typeof Graffiti.prototype.discover<Schema>>
   ) => {
     const [channels, schema, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
+    const readOptions = normalizeGraffitiReadOptions(options);
     return this.read(
-      this.options.graffiti.discover<Schema>(...args),
+      this.options.graffiti.discover<Schema>(channels, schema, readOptions),
       {
         backend: "",
         cache: this.store.name,
         channels,
         schema,
-        actor: session?.actor ?? null,
+        actor: readOptions.session?.actor ?? null,
         pending: {},
       },
-      session,
+      readOptions,
     );
   };
 
@@ -283,7 +286,7 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     ...args: Parameters<Graffiti["continueDiscover"]>
   ): GraffitiObjectStream<Schema> {
     const [cursor, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
+    const readOptions = normalizeGraffitiReadOptions(options);
     let query: Cursor;
     try {
       query = JSON.parse(cursor);
@@ -309,19 +312,19 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
     } catch {
       throw new GraffitiErrorCursorExpired();
     }
-    if (query.actor !== (session?.actor ?? null))
+    if (query.actor !== (readOptions.session?.actor ?? null))
       throw new GraffitiErrorForbidden();
     return yield* this.read(
-      this.options.graffiti.continueDiscover<Schema>(query.backend, options),
+      this.options.graffiti.continueDiscover<Schema>(query.backend, readOptions),
       query,
-      session,
+      readOptions,
     );
   }
 
   private async *read<Schema extends JSONSchema>(
     backend: GraffitiObjectStream<Schema>,
     query: Cursor,
-    session: GraffitiSession | null | undefined,
+    { session, maxSize }: GraffitiReadOptions,
   ): GraffitiObjectStream<Schema> {
     if (session) await this.resume(session);
     const validate = await compileGraffitiObjectSchema<Schema>(
@@ -380,6 +383,10 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
           session?.actor,
         );
         if (!validate(object)) continue;
+        if (!(await fitsMaxSize(object, maxSize))) {
+          states.delete(object.url);
+          continue;
+        }
         const deleted = entry.tombstone === true;
         const state = deleted
           ? (entry.pending ? "deleting" : "deleted")
@@ -400,16 +407,9 @@ class Outbox<Prepared extends PreparedPost> implements Graffiti {
           break;
         }
         const entry = next.value;
-        if (entry.error) {
+        if (entry.error || accept(entry.object.url, entry.tombstone ? "deleted" : "published", true)) {
           yield entry;
-          continue;
         }
-        if (accept(
-          entry.object.url,
-          entry.tombstone ? "deleted" : "published",
-          true,
-        ))
-          yield entry;
       }
       // Include changes accepted while the backend query was running, so its
       // results cannot race ahead of the cursor's local position.

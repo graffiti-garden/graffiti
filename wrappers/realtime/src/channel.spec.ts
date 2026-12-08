@@ -15,25 +15,31 @@ import type { Change } from "./channel.js";
 type Handler = (...args: any[]) => any;
 function transport() {
   let onJoin: Handler, onLeave: Handler, onMessage: Handler;
-  const identity = { request: vi.fn(async (_urls: string[]) => null), onRequest: vi.fn() };
-  type Message = Change & { recipient: string | null };
+  const identity = { request: vi.fn(async (_sub: { proofs: string[]; maxSize: number | null }) => null), onRequest: vi.fn() };
+  type Message = (Change | { object?: undefined; url: string; actor: string; size: number; tombstone?: true })
+    & { recipient: string | null };
   const changes = { send: vi.fn(async (_data: Message, _options: { target: string }) => {}),
     onMessage: (fn: Handler) => { onMessage = fn; } };
+  const body = { request: vi.fn(), onRequest: vi.fn() };
   return {
-    identity, changes, bindings: [] as string[],
-    makeAction: (name: string) => name === "identities" ? identity : {
+    identity, changes, body, bindings: [] as string[], maxSize: 32768 as number | null,
+    makeAction: (name: string) => name === "body" ? body : name === "subscribe" ? identity : {
       ...changes,
       send: (bytes: Uint8Array, options: { target: string }) => changes.send(decode<Message>(bytes), options),
     },
     getSelf: async () => ({ peerId: "self", userId: "self-key" }),
     onPeerJoin: (fn: Handler) => { onJoin = fn; },
     onPeerLeave: (fn: Handler) => { onLeave = fn; }, onError: vi.fn(), leave: vi.fn(async () => {}),
+    async subscribe(maxSize: number | null) {
+      this.maxSize = maxSize;
+      await identity.onRequest.mock.calls[0][0]({ proofs: this.bindings, maxSize }, { peerId: "peer" });
+    },
     async connect() {
       onJoin({ peerId: "peer", userId: "key" });
       // The remote endpoint retries a failed identity request, like Trystero's caller.
-      try { await identity.onRequest.mock.calls[0][0](this.bindings, { peerId: "peer" }); }
+      try { await this.subscribe(this.maxSize); }
       catch { await new Promise(resolve => setTimeout(resolve, 1000));
-        await identity.onRequest.mock.calls[0][0](this.bindings, { peerId: "peer" }); }
+        await this.subscribe(this.maxSize); }
       await vi.waitFor(() => expect(identity.request).toHaveBeenCalled());
     },
     disconnect: () => onLeave({ peerId: "peer" }),
@@ -69,7 +75,7 @@ async function setup(active = true) {
   const polling = active ? await graffiti.continueDiscover(end.value.cursor, session).next() : end;
   if (!polling.done) throw new Error("Expected an empty continuation");
   const binding = await local.post({ value: {
-    protocol: "graffiti-wrapper-realtime/v3", channel: "game", peerId: "peer", userId: "key",
+    protocol: "graffiti-wrapper-realtime/v4", channel: "game", peerId: "peer", userId: "key",
   }, channels: [] }, peer);
   raw.bindings = [binding.url];
   if (active) await raw.connect();
@@ -90,7 +96,7 @@ test("a new peer receives future changes without replaying recent writes", async
   expect(raw.changes.send).not.toHaveBeenCalled();
   expect(discover).not.toHaveBeenCalled();
   const next = await graffiti.post({ value: { x: 2 }, channels: ["game"] }, session);
-  await vi.waitFor(() => expect(raw.changes.send.mock.calls.map(([change]) => change.object.url)).toEqual([next.url]));
+  await vi.waitFor(() => expect(raw.changes.send.mock.calls.map(([change]) => change.object?.url)).toEqual([next.url]));
 });
 
 test("an already connected peer recovers from a failed identity lookup", async () => {
@@ -116,7 +122,7 @@ test("identity retries coalesce actor changes made during a pending request", as
     pending.reject(new Error("Temporary verification failure"));
     await vi.waitFor(async () => {
       expect(raw.identity.request).toHaveBeenCalledTimes(2);
-      const urls = raw.identity.request.mock.calls[1][0];
+      const urls = raw.identity.request.mock.calls[1][0].proofs;
       expect(urls).toHaveLength(1);
       expect((await local.get(urls[0], {})).actor).toBe(carol.actor);
     }, { timeout: 3000 });
@@ -214,10 +220,10 @@ test("rejects forged actors and sends only the peer's allowed and channel view",
   const object = await graffiti.post({ value: { hello: true }, channels: ["game"], allowed: [peer.actor, "did:example:carol"] }, session);
   await vi.waitFor(() => expect(raw.changes.send).toHaveBeenCalled());
   const sent = raw.changes.send.mock.calls.map(([change]) => change);
-  expect(sent.find(change => change.object.url === object.url)!.object.allowed).toEqual([peer.actor]);
+  expect(sent.find(change => change.object?.url === object.url)?.object?.allowed).toEqual([peer.actor]);
   raw.changes.send.mockClear();
   const secret = await graffiti.post({ value: { secret: true }, channels: ["game"], allowed: [] }, session);
-  expect(raw.changes.send.mock.calls.some(([change]) => change.object.url === secret.url)).toBe(false);
+  expect(raw.changes.send.mock.calls.some(([change]) => change.object?.url === secret.url)).toBe(false);
 });
 
 test("shares channel views without exposing unrequested channels", async () => {
@@ -262,7 +268,9 @@ test("live discovery advances while persistent discovery is waiting", async () =
   const stream = graffiti.discover(["game"], {}, { session, refresh: true });
   const next = stream.next();
   try {
-    await raw.receive({ object: { url: "test:during-poll", actor: peer.actor, channels: ["game"], value: { x: 1 } } });
+    const object = { url: "test:during-poll", actor: peer.actor, channels: ["game"], value: { x: 1 } };
+    raw.body.request.mockResolvedValue(await graffitiToCBOR({ ...object, channels: [] }));
+    await raw.receive({ url: object.url, actor: peer.actor, size: await graffiti.sizeOf(object) });
     await expect(next).resolves.toMatchObject({ value: { object: { url: "test:during-poll" } } });
     // Keep delivering live changes while this single storage request waits.
     for (let frame = 0; frame < 100; frame++) {
@@ -545,8 +553,8 @@ test("synchronous discovery failure also releases its activity", async () => {
 
 test("live cursors and objects expire, and idle rooms close", async () => {
   const { graffiti, local, raw, session, peer, cursor } = await setup();
-  const proof = raw.identity.request.mock.calls.flatMap(([urls]) => urls)[0];
-  expect((await local.get(proof, {}, session)).value.protocol).toBe("graffiti-wrapper-realtime/v3");
+  const proof = raw.identity.request.mock.calls.flatMap(([sub]) => sub.proofs)[0];
+  expect((await local.get(proof, {}, session)).value.protocol).toBe("graffiti-wrapper-realtime/v4");
   const object = { url: "test:temporary", actor: peer.actor, channels: ["game"], value: { x: 1 } };
   await raw.receive({ object });
   vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6000);
@@ -587,7 +595,7 @@ test("a slow peer does not queue every live update", async () => {
   } finally { release.resolve(); }
   await vi.waitFor(async () => {
     await graffiti.post({ value: { latest: true }, channels: ["game"] }, session);
-    expect(raw.changes.send.mock.calls.map(([change]) => change.object.value)).toContainEqual({ latest: true });
+    expect(raw.changes.send.mock.calls.map(([change]) => change.object?.value)).toContainEqual({ latest: true });
   });
 });
 
@@ -634,7 +642,10 @@ test("a storage tombstone does not copy the owner's hidden channels into a publi
   const publicView = (graffiti as any).views.get(null);
   (graffiti as any).remember(publicView, { object: { ...object, channels: ["game"] } });
   await local.delete(object, session);
-  for await (const _ of graffiti.continueDiscover(storageDue(cursor), session)) {}
+  const options = { session, maxSize: await graffiti.sizeOf(object) };
+  const resume = vi.spyOn(local, "continueDiscover");
+  for await (const _ of graffiti.continueDiscover(storageDue(cursor), options)) {}
+  expect(resume).toHaveBeenCalledWith(expect.any(String), options);
   expect(publicView.entries.get(object.url).object.channels).toEqual(["game"]);
   expect(publicView.entries.get(object.url).tombstone).toBe(true);
 });
@@ -643,5 +654,94 @@ test.each([undefined, null])("public allowed=%s is delivered anonymously", async
   const { graffiti, raw, session } = await setup();
   const object = await graffiti.post({ value: { x: 1 }, channels: ["game"], allowed }, session);
   await vi.waitFor(() => expect(raw.changes.send.mock.calls.some(([message]) =>
-    message.object.url === object.url && message.recipient === null)).toBe(true));
+    message.object?.url === object.url && message.recipient === null)).toBe(true));
+});
+
+test("applies read limits to masked live objects before storage sees them", async () => {
+  const { graffiti, raw, session, peer, cursor } = await setup();
+  const object = { url: "test:live-size", actor: peer.actor, channels: ["game", "hidden"], value: {} };
+  await raw.receive({ object });
+  const size = await graffiti.sizeOf({ ...object, channels: ["game"] });
+  await expect(graffiti.get(object, {}, { session, maxSize: 0 })).rejects.toThrow(GraffitiErrorNotFound);
+  const stream = graffiti.continueDiscover(cursor, { session, maxSize: size - 1 });
+  expect((await stream.next()).done).toBe(true);
+});
+
+test("only an authorized peer receives the notice and can request the body at its masked size", async () => {
+  const { graffiti, raw, session, peer } = await setup();
+  await raw.subscribe(0);
+  const value = { bytes: new Blob([new Uint8Array(4096)]) };
+  const object = await graffiti.post({
+    value, channels: ["game", "hidden"], allowed: [peer.actor, "did:example:other"],
+  }, session);
+  const masked = { ...object, channels: ["game"], allowed: [peer.actor] };
+  const size = await graffiti.sizeOf(masked);
+  await vi.waitFor(() => expect(raw.changes.send.mock.calls.map(([packet]) => packet)).toEqual([
+    { url: object.url, actor: session.actor, recipient: peer.actor, size },
+  ]));
+
+  const read = raw.body.onRequest.mock.calls[0][0];
+  const getView = { ...masked, channels: [] };
+  const request = { url: object.url, actor: session.actor, recipient: peer.actor };
+  expect(await read({ ...request, recipient: null }, { peerId: "peer" })).toBeNull();
+  expect(decode(await read(request, { peerId: "peer" }))).toEqual({
+    ...getView, value: { bytes: new Uint8Array(4096) },
+  });
+
+  await raw.subscribe(size);
+  const next = await graffiti.post({ value, channels: object.channels, allowed: object.allowed }, session);
+  await vi.waitFor(() => expect(raw.changes.send.mock.calls.at(-1)?.[0].object?.url).toBe(next.url));
+  await raw.subscribe(0);
+  await graffiti.delete(object.url, session);
+  await vi.waitFor(() => expect(raw.changes.send.mock.calls.at(-1)?.[0]).toEqual({
+    url: object.url, actor: session.actor, recipient: peer.actor, size, tombstone: true,
+  }));
+});
+
+test("a bounded subscription skips a peer-only object and larger reads share one direct request", async () => {
+  const { graffiti, local, raw, session, peer, cursor } = await setup();
+  const options = { session, maxSize: 0 };
+  const end = await graffiti.continueDiscover(cursor, options).next();
+  if (!end.done) throw new Error("Expected an empty page");
+  expect(raw.identity.request.mock.calls.at(-1)?.[0]).toEqual({ proofs: expect.any(Array), maxSize: 0 });
+
+  const object = { actor: peer.actor, url: "test:only-on-peer", channels: ["game"], value: { color: "blue" } };
+  const size = await graffiti.sizeOf(object);
+  await raw.receive({ actor: peer.actor, url: object.url, size });
+  const stream = graffiti.continueDiscover(end.value.cursor, options);
+  expect((await stream.next()).done).toBe(true);
+  const masked = { ...object, channels: [] };
+  const getSize = await graffiti.sizeOf(masked);
+  const storage = vi.spyOn(local, "get");
+  await expect(graffiti.get(object, {}, { session, maxSize: getSize - 1 })).rejects.toThrow(GraffitiErrorNotFound);
+  expect(raw.body.request).not.toHaveBeenCalled();
+  raw.body.request.mockResolvedValue(await graffitiToCBOR(masked));
+  const reads = await Promise.all([
+    graffiti.get(object, {}, { session, maxSize: getSize }),
+    graffiti.get(object, {}, session),
+  ]);
+  expect(reads).toEqual([masked, masked]);
+  expect(await graffiti.get(object, {}, session)).toEqual(masked);
+  expect(raw.body.request).toHaveBeenCalledTimes(1);
+  expect(storage).not.toHaveBeenCalled();
+  const nonmatching = graffiti.discover(["game"], { properties: { value: { required: ["absent"] } } }, session);
+  expect((await nonmatching.next()).done).toBe(true);
+});
+
+test("overlapping discovery calls advertise the largest active limit", async () => {
+  const { graffiti, raw, session } = await setup();
+  const object = await graffiti.post({ value: {}, channels: ["game"] }, session);
+  const maxSize = await graffiti.sizeOf(object);
+  const large = graffiti.discover(["game"], {}, { session, maxSize: Infinity });
+  const small = graffiti.discover(["game"], {}, { session, maxSize });
+  try {
+    expect((await large.next()).done).toBe(false);
+    expect((await small.next()).done).toBe(false);
+    expect(raw.identity.request.mock.calls.at(-1)?.[0].maxSize).toBeNull();
+    await large.return({ cursor: "" });
+    await vi.waitFor(() => expect(raw.identity.request.mock.calls.at(-1)?.[0].maxSize).toBe(maxSize));
+  } finally {
+    await large.return({ cursor: "" });
+    await small.return({ cursor: "" });
+  }
 });
