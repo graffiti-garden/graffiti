@@ -16,7 +16,7 @@ jobs:
       cancel-in-progress: true
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.retry.outputs.page_url || steps.deployment.outputs.page_url }}
     steps:
       - name: Download validated Pages build
         run: |
@@ -38,4 +38,15 @@ jobs:
 
       - name: Deploy Pages artifact
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      # Pages can take time to find a newly uploaded artifact.
+      - name: Wait before retrying Pages
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      - name: Retry Pages deployment
+        if: steps.deployment.outcome == 'failure'
+        id: retry
         uses: actions/deploy-pages@v4
