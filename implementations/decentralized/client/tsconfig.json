@@ -14,5 +14,5 @@
     "declarationDir": "./dist",
   },
   "include": ["src"],
-  "exclude": ["src/**/*.spec.ts", "src/**/*-tests.ts"],
+  "exclude": ["src/**/tests/**", "src/**/*.spec.ts"],
 }
