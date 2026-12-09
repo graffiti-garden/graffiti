@@ -1,5 +1,20 @@
 # @graffiti-garden/wrapper-data-guard
 
+## 0.5.0
+
+### Minor Changes
+
+- c4c8427: Add `graffiti.sizeOf(object, session?)` to measure a visible object or estimate its posted size from a draft. Blob payloads are counted without reading them.
+  
+  Move utility imports from `@graffiti-garden/api` to `@graffiti-garden/api/utilities`. The new standalone `objectSize(object)` function is also available there.
+
+### Patch Changes
+
+- Updated dependencies [c4c8427]
+- Updated dependencies [bc81953]
+  - @graffiti-garden/api@1.9.0
+  - @graffiti-garden/wrapper-iframe-rpc@0.5.0
+
 ## 0.4.0
 
 ### Minor Changes

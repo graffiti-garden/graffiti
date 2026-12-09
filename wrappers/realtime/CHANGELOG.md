@@ -1,5 +1,20 @@
 # @graffiti-garden/wrapper-realtime
 
+## 0.2.0
+
+### Minor Changes
+
+- bc81953: Add a per-object `maxSize` to object reads and discovery. Discovery defaults to 32 KiB and silently skips oversized objects and tombstones. Start a fresh discovery with a larger limit to include previously skipped objects. Direct reads are unlimited by default and throw `GraffitiErrorNotFound` when the object exceeds the requested limit. Both measure the object after masking, exactly as `graffiti.sizeOf` does.
+  
+  Realtime peers advertise their channel size limit and send metadata for oversized updates. A larger read can request the body while the sender still has it. This changes the realtime wire protocol, so peers need the same protocol version for live updates.
+
+### Patch Changes
+
+- Updated dependencies [c4c8427]
+- Updated dependencies [bc81953]
+  - @graffiti-garden/api@1.9.0
+  - @graffiti-garden/wrapper-runtime-types@0.4.0
+
 ## 0.1.1
 
 ### Patch Changes
