@@ -104,7 +104,7 @@ it("uses one policy discovery per site and actor, and writes no policy for ordin
 });
 
 it("loads once despite a partial discovery and synchronizes later rule changes", async () => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.spyOn(console, "error").mockImplementation(() => {});
   const source = {
     key: '["https://example.com","chat"]',
@@ -139,13 +139,11 @@ it("loads once despite a partial discovery and synchronizes later rule changes",
   app.mount({});
 
   try {
-    await vi.dynamicImportSettled();
-    await vi.advanceTimersByTimeAsync(50);
     await loading;
     expect(await store.permissions(source, session.actor, "get")).toEqual([]);
 
     // A different caller using the same Graffiti instance writes the rule.
-    const posting = graffiti.post({
+    await graffiti.post({
       value: {
         action: "Remember permission",
         "confirm with guard": true,
@@ -160,14 +158,14 @@ it("loads once despite a partial discovery and synchronizes later rule changes",
       channels: [`guard:permissions:site:${source.key}`, `guard:permissions:actor:${session.actor}`],
       allowed: [],
     }, session);
-    await vi.advanceTimersByTimeAsync(50);
-    await posting;
-    expect(await store.permissions(source, session.actor, "get")).toHaveLength(1);
+    await vi.waitFor(async () => {
+      expect(await store.permissions(source, session.actor, "get")).toHaveLength(1);
+    });
 
-    const deleting = graffiti.delete("graffiti:permission", session);
-    await vi.advanceTimersByTimeAsync(50);
-    await deleting;
-    expect(await store.permissions(source, session.actor, "get")).toEqual([]);
+    await graffiti.delete("graffiti:permission", session);
+    await vi.waitFor(async () => {
+      expect(await store.permissions(source, session.actor, "get")).toEqual([]);
+    });
     await vi.advanceTimersByTimeAsync(5000);
     expect(discover).toHaveBeenCalledTimes(1);
     expect(discover.mock.calls[0][0]).toEqual([`guard:permissions:site:${source.key}`]);
