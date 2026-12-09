@@ -65,7 +65,7 @@
     "@types/ws": "^8.18.2",
     "@vitest/browser-playwright": "^4.0.17",
     "esbuild": "^0.28.2",
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vitest": "^4.0.17",
