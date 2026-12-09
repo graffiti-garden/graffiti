@@ -16,8 +16,8 @@ describe("Inbox retention", () => {
   const inboxes = new Inboxes();
   const [owner, other] = decentralizedTestUsers;
   const message = (tag = crypto.getRandomValues(new Uint8Array(32))) => ({
-    t: [tag], m: new Uint8Array(),
-    o: { url: `graffiti:${crypto.randomUUID()}`, actor: owner.actor, channels: [], value: {} },
+    tags: [tag], payload: new Uint8Array(),
+    object: { url: `graffiti:${crypto.randomUUID()}`, actor: owner.actor, channels: [], value: {} },
   });
   const request = (endpoint: string, body: unknown, token?: string) => fetch(`${endpoint}/query`, {
     method: "POST", headers: { "Content-Type": "application/cbor", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -56,13 +56,13 @@ describe("Inbox retention", () => {
       await db.prepare("INSERT INTO inboxes (inbox_seq, inbox_id, account_id, created_at) VALUES (1, 'personal', 1, 123)").run();
       for (const [sequence, inbox] of [[7, 0], [42, 1]]) {
         const sending = message();
-        sending.t.push(crypto.getRandomValues(new Uint8Array(32)));
+        sending.tags.push(crypto.getRandomValues(new Uint8Array(32)));
         await db.prepare(`INSERT INTO inbox_messages
             (message_seq, message_id, inbox_seq, hash, tags, object, metadata, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
           .bind(sequence, `message-${sequence}`, inbox, crypto.getRandomValues(new Uint8Array(32)),
-            dagCborEncode(sending.t), JSON.stringify(sending.o), dagCborEncode(sending.m), 1000 + sequence).run();
-        for (const tag of sending.t) {
+            dagCborEncode(sending.tags), JSON.stringify(sending.object), dagCborEncode(sending.payload), 1000 + sequence).run();
+        for (const tag of sending.tags) {
           await db.prepare("INSERT INTO inbox_message_tags (message_seq, inbox_seq, tag) VALUES (?, ?, ?)")
             .bind(sequence, inbox, tag).run();
         }
@@ -96,7 +96,7 @@ describe("Inbox retention", () => {
     const tag = crypto.getRandomValues(new Uint8Array(32));
     const send = (data: object) => {
       const entry = message(tag);
-      entry.o.value = { data };
+      entry.object.value = { data };
       return inboxes.send(owner.inboxEndpoint, entry);
     };
     const emptyRecord = await send({});
@@ -108,18 +108,18 @@ describe("Inbox retention", () => {
       tags: [tag], schema: { properties: { value: { properties: { data } } } },
     }, owner.token);
     const { results } = await matching(GraffitiBytesJSONSchema);
-    expect(results.map(result => result.id)).toEqual([emptyBytes, bytes]);
+    expect(results.map(result => result.messageId)).toEqual([emptyBytes, bytes]);
     let page = await inboxes.export(owner.inboxEndpoint, owner.token);
-    while (page.hasMore && !page.results.some(result => result.id === bytes)) {
+    while (page.hasMore && !page.results.some(result => result.messageId === bytes)) {
       page = await inboxes.export(owner.inboxEndpoint, owner.token, page.cursor);
     }
-    const exported = page.results.find(result => result.id === bytes);
-    for (const blob of [results[1].m.o.value.data, exported?.m.o.value.data]) {
+    const exported = page.results.find(result => result.messageId === bytes);
+    for (const blob of [results[1].body.object.value.data, exported?.body.object.value.data]) {
       assert(blob instanceof Blob);
       expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(255));
     }
     const records = await matching({ not: GraffitiBytesJSONSchema });
-    expect(records.results.map(result => result.id)).toEqual([emptyRecord, record]);
+    expect(records.results.map(result => result.messageId)).toEqual([emptyRecord, record]);
   });
 
   test("expires only old unpinned shared entries; preserves personal and recent entries", async () => {
@@ -144,9 +144,9 @@ describe("Inbox retention", () => {
       .bind(backlogPrefix, ids[0]).run();
     for (const id of ids.slice(0, 3)) await db.prepare("UPDATE inbox_messages SET created_at = ? WHERE message_id = ?")
       .bind(0, id).run();
-    const tags = [...shared.t, ...pinned.t, ...recent.t];
-    expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[1], ids[3]]);
-    expect((await query(owner.inboxEndpoint, { tags: personal.t, schema: {} }, owner.token)).results.map((m) => m.id)).toEqual([ids[2]]);
+    const tags = [...shared.tags, ...pinned.tags, ...recent.tags];
+    expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.messageId)).toEqual([ids[1], ids[3]]);
+    expect((await query(owner.inboxEndpoint, { tags: personal.tags, schema: {} }, owner.token)).results.map((m) => m.messageId)).toEqual([ids[2]]);
     // An expired entry cannot be rescued by a late pin, even before physical GC.
     await expect(inboxes.pin(decentralizedSharedInbox, [ids[0]], owner.token)).rejects.toThrow();
     // Including a live entry must not turn that failure into partial pinning.
@@ -155,9 +155,9 @@ describe("Inbox retention", () => {
         JOIN inbox_messages m ON m.message_seq = p.message_seq WHERE m.message_id = ?`)
       .bind(ids[3]).first()).toBeNull();
     await inboxes.unpin(decentralizedSharedInbox, [ids[1]], owner.token);
-    expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toContain(ids[1]);
+    expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.messageId)).toContain(ids[1]);
     await inboxes.unpin(decentralizedSharedInbox, [ids[1]], other.token);
-    expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.id)).toEqual([ids[3]]);
+    expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.messageId)).toEqual([ids[3]]);
     await environment.collectExpiredMessages();
     expect(await db.prepare("SELECT COUNT(*) AS count FROM inbox_messages WHERE message_id LIKE ?")
       .bind(`${backlogPrefix}%`).first("count")).toBe(0);
@@ -183,12 +183,12 @@ describe("Inbox retention", () => {
     expect(await inboxes.send(decentralizedSharedInbox, sending)).toBe(first);
     expect(await row()).toEqual(before);
     expect(await sequence()).toBe(beforeSequence);
-    const initial = await query(decentralizedSharedInbox, { tags: sending.t, schema: {} });
+    const initial = await query(decentralizedSharedInbox, { tags: sending.tags, schema: {} });
     await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(first).run();
     const replacement = await inboxes.send(decentralizedSharedInbox, sending);
     expect(replacement).not.toBe(first);
     const cursor = encodeCursor({ ...decodeCursor(initial.cursor), waitTil: 0 });
-    expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.id)).toEqual([replacement]);
+    expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.messageId)).toEqual([replacement]);
   });
 
   test("bulk tag indexing handles binary tags and empty sets, and repairs missing rows", async () => {
@@ -198,7 +198,7 @@ describe("Inbox retention", () => {
       ...Array.from({ length: 128 }, () => crypto.getRandomValues(new Uint8Array(32)))];
     const db = await environment.database();
     for (const tags of [[], manyTags]) {
-      const sending = { ...message(), t: tags };
+      const sending = { ...message(), tags };
       const id = await inboxes.send(decentralizedSharedInbox, sending);
       const indexed = async () => (await db.prepare(`
           SELECT lower(hex(t.tag)) AS tag FROM inbox_message_tags t
@@ -227,7 +227,7 @@ describe("Inbox retention", () => {
     const old = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?").bind(id).first<{ message_seq: number }>();
     await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(id).run();
     await environment.collectExpiredMessages();
-    const next = await inboxes.send(decentralizedSharedInbox, message(sending.t[0]));
+    const next = await inboxes.send(decentralizedSharedInbox, message(sending.tags[0]));
     const current = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?").bind(next).first<{ message_seq: number }>();
     expect(current!.message_seq).toBeGreaterThan(old!.message_seq);
   });
@@ -250,21 +250,21 @@ describe("Inbox retention", () => {
 
   test("rolls back the message if inserting its tag index fails", async () => {
     const sending = message();
-    sending.t.push(crypto.getRandomValues(new Uint8Array(32)));
+    sending.tags.push(crypto.getRandomValues(new Uint8Array(32)));
     const db = await environment.database();
     // Fail on the second tag, after the first has already been inserted.
-    const hexTag = Buffer.from(sending.t[1]).toString("hex");
+    const hexTag = Buffer.from(sending.tags[1]).toString("hex");
     await db.prepare(`CREATE TRIGGER reject_test_tag BEFORE INSERT ON inbox_message_tags
         WHEN NEW.tag = X'${hexTag}' BEGIN SELECT RAISE(ABORT, 'Test index failure'); END`).run();
     try {
       await expect(inboxes.send(decentralizedSharedInbox, sending)).rejects.toThrow();
-      expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE object_cbor = ?").bind(dagCborEncode(sending.o)).first()).toBeNull();
+      expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE object_cbor = ?").bind(dagCborEncode(sending.object)).first()).toBeNull();
       expect(await db.prepare("SELECT message_seq FROM inbox_message_tags WHERE tag = ?")
-        .bind(sending.t[0]).first()).toBeNull();
+        .bind(sending.tags[0]).first()).toBeNull();
     } finally {
       await db.prepare("DROP TRIGGER reject_test_tag").run();
     }
     const id = await inboxes.send(decentralizedSharedInbox, sending);
-    expect((await query(decentralizedSharedInbox, { tags: sending.t, schema: {} })).results.map((m) => m.id)).toEqual([id]);
+    expect((await query(decentralizedSharedInbox, { tags: sending.tags, schema: {} })).results.map((m) => m.messageId)).toEqual([id]);
   });
 });

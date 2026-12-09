@@ -1,7 +1,8 @@
 import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { decode } from "@ipld/dag-cbor";
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
-import { InboxMessageBaseSchema, type InboxMessageBase } from "../../../1-services/index.js";
+import { compactMessage, compactInboxMessage, CompactInboxMessageSchema } from "../../../1-services/src/inboxes/compact.js";
+import type { InboxMessage, InboxMessageBody } from "../../../1-services/index.js";
 import { cacheBatch, createCache } from "./cache.js";
 
 // One record per inbox query. Messages live in the separate message cache;
@@ -28,9 +29,9 @@ export type CacheQueryValue = {
 // Callers use announcement identities; message key encoding and tables stay private.
 export type MessageStore = {
   shared: boolean;
-  getMessage(inboxUrl: string, messageId: string): Promise<InboxMessageBase | undefined>;
-  getMessages(inboxUrl: string, messageIds: string[]): Promise<(InboxMessageBase | undefined)[]>;
-  setMessages(inboxUrl: string, messages: InboxMessageBase[]): Promise<void>;
+  getMessage(inboxUrl: string, messageId: string): Promise<InboxMessage | undefined>;
+  getMessages(inboxUrl: string, messageIds: string[]): Promise<(InboxMessage | undefined)[]>;
+  setMessages(inboxUrl: string, messages: InboxMessage[]): Promise<void>;
   deleteMessage(inboxUrl: string, messageId: string): Promise<void>;
   getQuery(key: string): Promise<CacheQueryValue | undefined>;
   setQuery(key: string, query: CacheQueryValue): Promise<void>;
@@ -47,7 +48,7 @@ export async function replayQuery(
   messageIdsCacheKey: string,
   query: CacheQueryValue,
   numSeen = 0,
-): Promise<InboxMessageBase[]> {
+): Promise<InboxMessage[]> {
   const messages = await store.getMessages(
     inboxUrl,
     query.messageIds.slice(numSeen),
@@ -59,7 +60,7 @@ export async function replayQuery(
     } catch {}
     throw new GraffitiErrorCursorExpired("Cache out of sync - restart discovery");
   }
-  return messages as InboxMessageBase[];
+  return messages as InboxMessage[];
 }
 
 export async function storeQueryPage(
@@ -68,7 +69,7 @@ export async function storeQueryPage(
   messageIdsCacheKey: string,
   previous: CacheQueryValue | undefined,
   page: {
-    results: InboxMessageBase[];
+    results: InboxMessage[];
     cursor: string;
     hasMore: boolean;
     waitTil?: number;
@@ -82,7 +83,7 @@ export async function storeQueryPage(
     version: previous?.version ?? crypto.randomUUID(),
     messageIds: [
       ...(previous?.messageIds ?? []),
-      ...page.results.map(message => message.id),
+      ...page.results.map(message => message.messageId),
     ],
     generation: crypto.randomUUID(),
     hasMore: page.hasMore,
@@ -93,19 +94,24 @@ export async function storeQueryPage(
   return query;
 }
 
+// Existing verification records hash the compact body, including its original field names.
+export function encodeMessageBody(body: InboxMessageBody) {
+  return graffitiToCBOR(compactMessage(body));
+}
+
 // Announcement bodies are immutable, even across queries.
-async function checkPayload(previous: InboxMessageBase, next: InboxMessageBase) {
-  const original = await graffitiToCBOR(previous.m);
-  const received = await graffitiToCBOR(next.m);
-  if (previous.id !== next.id || original.length !== received.length || !original.every((byte, i) => byte === received[i])) {
+async function checkPayload(previous: InboxMessage, next: InboxMessage) {
+  const original = await encodeMessageBody(previous.body);
+  const received = await encodeMessageBody(next.body);
+  if (previous.messageId !== next.messageId || original.length !== received.length || !original.every((byte, i) => byte === received[i])) {
     throw new Error("Inbox changed an existing announcement");
   }
 }
 
 export async function createMessageStore(): Promise<MessageStore> {
-  const messages = await createCache<InboxMessageBase>("graffiti-inbox-messages-v3", {
-    encode: graffitiToCBOR,
-    decode: bytes => InboxMessageBaseSchema.parse(decode(bytes)),
+  const messages = await createCache<InboxMessage>("graffiti-inbox-messages-v3", {
+    encode: entry => graffitiToCBOR(compactInboxMessage(entry)),
+    decode: bytes => CompactInboxMessageSchema.parse(decode(bytes)),
   });
   const queries = await createCache<CacheQueryValue>("graffiti-inbox-queries-v3");
 
@@ -121,16 +127,16 @@ export async function createMessageStore(): Promise<MessageStore> {
     async setMessages(inboxUrl, entries) {
       if (!entries.length) return;
       await messages.lock(async () => {
-        const cached = await cacheBatch(entries, ({ id }) => getMessage(inboxUrl, id));
-        const missing = new Map<string, InboxMessageBase>();
+        const cached = await cacheBatch(entries, ({ messageId }) => getMessage(inboxUrl, messageId));
+        const missing = new Map<string, InboxMessage>();
         for (const [i, entry] of entries.entries()) {
-          const previous = cached[i] ?? missing.get(entry.id);
+          const previous = cached[i] ?? missing.get(entry.messageId);
           if (previous) await checkPayload(previous, entry);
-          else missing.set(entry.id, entry);
+          else missing.set(entry.messageId, entry);
         }
         // Pin hints belong to the current account. Only the ID and body are shared.
-        await cacheBatch([...missing.values()], ({ id, m }) =>
-          messages.set(getMessageCacheKey(inboxUrl, id), { id, m }));
+        await cacheBatch([...missing.values()], ({ messageId, body }) =>
+          messages.set(getMessageCacheKey(inboxUrl, messageId), { messageId, body }));
       });
     },
     deleteMessage: (inboxUrl, messageId) => messages.lock(() => messages.delete(getMessageCacheKey(inboxUrl, messageId))),

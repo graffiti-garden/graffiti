@@ -3,7 +3,6 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { decode as dagCborDecode, encode as dagCborEncode } from "@ipld/dag-cbor";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { Inboxes } from "../../1-services/src/inboxes/custom-cloudflare/index.js";
-import { PINNED_BY_ME_KEY } from "../../1-services/index.js";
 import { decentralizedSharedInbox, decentralizedTestUsers } from "../../1-services/src/common/custom-cloudflare/tests/environment.js";
 import { ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, inboxEndpoint, actor, channel } from "./discovery-fixture.js";
 
@@ -14,7 +13,7 @@ describe("Deleted announcement cleanup", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("missing");
-    original.message[PINNED_BY_ME_KEY] = true;
+    original.message.pinnedByMe = true;
     serveMessages(graffiti, [original.message]);
     mockSession(graffiti);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockRejectedValue(new GraffitiErrorNotFound("Gone"));
@@ -31,15 +30,15 @@ describe("Deleted announcement cleanup", () => {
     clock.mockReturnValue(Date.now() + 60_000);
     expect((await collectDiscovery(graffiti.continueDiscover(missing.cursor, { actor }))).entries).toEqual([]);
     expect((await collectDiscovery(graffiti.discover([channel], {}, { session: { actor }, refresh: false }))).entries).toEqual([]);
-    expect(unpin).toHaveBeenCalledExactlyOnceWith(inboxEndpoint, [original.message.id], "session-token");
+    expect(unpin).toHaveBeenCalledExactlyOnceWith(inboxEndpoint, [original.message.messageId], "session-token");
     expect(read).toHaveBeenCalledTimes(1);
   });
 
   test.each(["unpinned", "anonymous", "invalid"])("does not unpin an %s announcement", async mode => {
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement(mode);
-    original.message[PINNED_BY_ME_KEY] = mode !== "unpinned";
-    if (mode === "invalid") original.message.m.o.value = { forged: true };
+    original.message.pinnedByMe = mode !== "unpinned";
+    if (mode === "invalid") original.message.body.object.value = { forged: true };
     serveMessages(graffiti, [original.message]);
     if (mode !== "anonymous") mockSession(graffiti);
     const read = vi.spyOn(graffiti.services.buckets, "get");
@@ -56,21 +55,21 @@ describe("Deleted announcement cleanup", () => {
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("original");
     // The inbox service handles HTTP batching for all the known originals.
-    const originals = Array.from({ length: 101 }, (_, index) => ({ ...original.message, id: `original-${index}` }));
+    const originals = Array.from({ length: 101 }, (_, index) => ({ ...original.message, messageId: `original-${index}` }));
     serveMessages(graffiti, originals);
     mockSession(graffiti);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const unpin = vi.spyOn(graffiti.inboxService, "unpin").mockRejectedValueOnce(new TypeError("Offline"));
     const first = await collectDiscovery(graffiti.discover([channel], {}, { actor }));
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([
-      { id: "hint", m: { ...original.message.m, m: dagCborEncode({ d: true }) } },
+      { messageId: "hint", body: { ...original.message.body, payload: dagCborEncode({ d: true }) } },
     ]));
     read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
     const deleted = await collectDiscovery(graffiti.continueDiscover(first.cursor, { actor }));
-    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.body.object }]);
     expect(JSON.parse(deleted.cursor).hints).toEqual([]);
     expect(unpin).toHaveBeenCalledExactlyOnceWith(inboxEndpoint, expect.any(Array), "session-token");
-    expect(unpin.mock.calls[0][1].sort()).toEqual(originals.map(message => message.id).sort());
+    expect(unpin.mock.calls[0][1].sort()).toEqual(originals.map(message => message.messageId).sort());
     clock.mockReturnValue(Date.now() + 1000);
     read.mockClear();
     unpin.mockResolvedValue();
@@ -79,7 +78,7 @@ describe("Deleted announcement cleanup", () => {
     // Restarting discovery replays cached tombstones, not cleanup work.
     for (const refresh of [false, true]) {
       const replay = await collectDiscovery(graffiti.discover([channel], {}, { session: { actor }, refresh }));
-      expect(replay.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+      expect(replay.entries).toEqual([{ tombstone: true, object: original.message.body.object }]);
     }
     expect(unpin).toHaveBeenCalledTimes(1);
     expect(read).not.toHaveBeenCalled();
@@ -94,10 +93,10 @@ describe("Deleted announcement cleanup", () => {
     const unpin = vi.spyOn(graffiti.inboxService, "unpin").mockResolvedValue();
     await collectDiscovery(graffiti.discover([channel], {}, { actor }));
     read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
-    await expect(graffiti.get(original.message.m.o.url, {}, { session: { actor }, refresh: true }))
+    await expect(graffiti.get(original.message.body.object.url, {}, { session: { actor }, refresh: true }))
       .rejects.toBeInstanceOf(GraffitiErrorNotFound);
     await collectDiscovery(graffiti.discover([channel], {}, { actor }));
-    expect(unpin).toHaveBeenCalledExactlyOnceWith(inboxEndpoint, [original.message.id], "session-token");
+    expect(unpin).toHaveBeenCalledExactlyOnceWith(inboxEndpoint, [original.message.messageId], "session-token");
   });
 });
 

@@ -1,25 +1,27 @@
 import { afterEach, assert, beforeEach, describe, expect, test, vi } from "vitest";
+import { encode } from "@ipld/dag-cbor";
 import { mockCacheStorage } from "./mock-cache-storage.js";
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import {
   createMessageStore,
+  encodeMessageBody,
   replayQuery,
   storeQueryPage,
   type MessageStore,
   type CacheQueryValue,
 } from "../../src/discovery/message-store.js";
-import { PINNED_BY_ME_KEY, type InboxMessageBase } from "../../../1-services/index.js";
+import type { InboxMessage } from "../../../1-services/index.js";
 
 const inboxUrl = "https://example.test/inbox";
 const queryKey = "test-query";
 
-function message(index: number): InboxMessageBase {
+function message(index: number): InboxMessage {
   return {
-    id: `message-${index}`,
-    m: {
-      t: [new Uint8Array([index % 256])],
-      m: new Uint8Array([1, 2, 3]),
-      o: {
+    messageId: `message-${index}`,
+    body: {
+      tags: [new Uint8Array([index % 256])],
+      payload: new Uint8Array([1, 2, 3]),
+      object: {
         url: `https://example.test/object/${index}`,
         actor: "did:example:test",
         channels: ["test"],
@@ -54,7 +56,7 @@ describe("Inbox cache replay", () => {
     query.messageIds = ["message-299", ...query.messageIds, "message-128"];
 
     const result = await replayQuery(store, inboxUrl, queryKey, query, 1);
-    expect(result.map((entry) => entry.id)).toEqual(query.messageIds.slice(1));
+    expect(result.map((entry) => entry.messageId)).toEqual(query.messageIds.slice(1));
     expect(result[128]).not.toBe(result[300]);
     expect(await replayQuery(store, inboxUrl, queryKey, query, 302)).toEqual([]);
     expect(await replayQuery(store, inboxUrl, queryKey, query, 301)).toEqual([
@@ -73,18 +75,35 @@ describe("Inbox cache replay", () => {
     await expect(replayQuery(store, inboxUrl, queryKey, query)).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
   });
 
+  test("preserves v3 message records and the bytes used for verification", async () => {
+    const store = await createMessageStore();
+    const cache = caches("graffiti-inbox-messages-v3");
+    const entry = message(1);
+    const { tags, object, payload } = entry.body;
+    const legacyBody = { t: tags, o: object, m: payload };
+    const legacyBytes = encode({ id: entry.messageId, m: legacyBody }).slice();
+
+    await store.setMessages(inboxUrl, [{ ...entry, pinnedByMe: true }]);
+    const [[key, written]] = cache.put.mock.calls;
+    expect(new Uint8Array(await written.arrayBuffer())).toEqual(legacyBytes);
+    expect(await encodeMessageBody(entry.body)).toEqual(encode(legacyBody));
+
+    await cache.put(key, new Response(legacyBytes));
+    expect(await store.getMessage(inboxUrl, entry.messageId)).toEqual(entry);
+  });
+
   test("does not retain account-specific pin state in the shared message cache", async () => {
     const store = await createMessageStore();
     const original = message(0);
-    const pinned = { ...original, [PINNED_BY_ME_KEY]: true };
+    const pinned = { ...original, pinnedByMe: true };
     const query = await storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [pinned], cursor: "server-cursor", hasMore: false,
     });
     // Another account can replay these bodies, but must not inherit this pin.
     expect(await replayQuery(store, inboxUrl, queryKey, query)).toEqual([original]);
-    expect(pinned[PINNED_BY_ME_KEY]).toBe(true);
-    await store.setMessages(inboxUrl, [{ ...original, [PINNED_BY_ME_KEY]: false }]);
-    expect(await store.getMessage(inboxUrl, original.id)).toEqual(original);
+    expect(pinned.pinnedByMe).toBe(true);
+    await store.setMessages(inboxUrl, [{ ...original, pinnedByMe: false }]);
+    expect(await store.getMessage(inboxUrl, original.messageId)).toEqual(original);
   });
 
   test.each(["cache", "memory"])("mutating returned messages cannot change later replays (%s)", async storage => {
@@ -92,8 +111,8 @@ describe("Inbox cache replay", () => {
     const store = await createMessageStore();
     const query = await seed(store, 129);
     const result = await replayQuery(store, inboxUrl, queryKey, query);
-    result[128].m.m[0] = 99;
-    result[128].m.o.value.index = -1;
+    result[128].body.payload[0] = 99;
+    result[128].body.object.value.index = -1;
     expect((await replayQuery(store, inboxUrl, queryKey, query))[128]).toEqual(
       message(128),
     );
@@ -103,35 +122,35 @@ describe("Inbox cache replay", () => {
     if (storage === "memory") vi.stubGlobal("caches", undefined);
     const store = await createMessageStore();
     const original = message(0);
-    original.m.o.value.data = new Blob([Uint8Array.of(1)]);
+    original.body.object.value.data = new Blob([Uint8Array.of(1)]);
     await storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [original], cursor: "server-cursor", hasMore: false,
     });
     // Expiring a query must not erase a message still referenced by Graffiti.
     await store.deleteQuery(queryKey);
-    const cached = await store.getMessage(inboxUrl, original.id);
-    const blob = cached?.m.o.value.data;
+    const cached = await store.getMessage(inboxUrl, original.messageId);
+    const blob = cached?.body.object.value.data;
     assert(blob instanceof Blob);
     expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(1));
     // Repeating the same immutable announcement is harmless.
     await store.setMessages(inboxUrl, [structuredClone(original)]);
     const changed = message(0);
-    changed.m.o.value.data = new Blob([Uint8Array.of(2)]);
+    changed.body.object.value.data = new Blob([Uint8Array.of(2)]);
     await expect(storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [changed], cursor: "changed-body", hasMore: false,
     })).rejects.toThrow("Inbox changed an existing announcement");
     expect(await store.getQuery(queryKey)).toBeUndefined();
-    expect(await store.getMessage(inboxUrl, original.id)).toEqual(original);
+    expect(await store.getMessage(inboxUrl, original.messageId)).toEqual(original);
   });
 
   test("rejects conflicting copies of a new ID in the same page", async () => {
     const store = await createMessageStore();
     const first = message(0);
-    const second = { ...message(1), id: first.id };
+    const second = { ...message(1), messageId: first.messageId };
     await expect(storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [first, second], cursor: "server-cursor", hasMore: false,
     })).rejects.toThrow("Inbox changed an existing announcement");
-    expect(await store.getMessage(inboxUrl, first.id)).toBeUndefined();
+    expect(await store.getMessage(inboxUrl, first.messageId)).toBeUndefined();
     expect(await store.getQuery(queryKey)).toBeUndefined();
   });
 
@@ -188,7 +207,7 @@ describe("Inbox cache replay", () => {
     const store = await createMessageStore();
     const query = await seed(store, 300);
     const result = await replayQuery(store, inboxUrl, queryKey, query, 128);
-    expect(result.map((entry) => entry.id)).toEqual(query.messageIds.slice(128));
+    expect(result.map((entry) => entry.messageId)).toEqual(query.messageIds.slice(128));
     await store.deleteMessage(inboxUrl, "message-299");
     await expect(replayQuery(store, inboxUrl, queryKey, query)).rejects.toThrow(
       "Cache out of sync",

@@ -1,22 +1,24 @@
 import { expect } from "vitest";
-import { PINNED_BY_ME_KEY, type Message, type PersonalInbox } from "../index.js";
+import type { InboxMessageBody, PersonalInbox } from "../index.js";
 
 export async function expectPersonalInboxPins(
-  inbox: PersonalInbox, endpoint: string, token: string, message: Message<{}>,
+  inbox: PersonalInbox, endpoint: string, token: string, body: InboxMessageBody,
 ) {
-  const id = await inbox.send(endpoint, message);
-  const reportedPins = async () => {
-    const query = await inbox.query(endpoint, { tags: message.t, schema: {} }, token);
+  const messageId = await inbox.send(endpoint, body);
+  const expectPin = async (pinnedByMe: boolean) => {
+    const query = await inbox.query(endpoint, { tags: body.tags, schema: {} }, token);
     let exported = await inbox.export(endpoint, token);
-    while (exported.hasMore && !exported.results.some(message => message.id === id)) {
+    while (exported.hasMore && !exported.results.some(message => message.messageId === messageId)) {
       exported = await inbox.export(endpoint, token, exported.cursor);
     }
-    return [query, exported].map(page => page.results.find(message => message.id === id)?.[PINNED_BY_ME_KEY]);
+    for (const page of [query, exported]) {
+      expect(page.results.find(message => message.messageId === messageId)).toMatchObject({ messageId, body, pinnedByMe });
+    }
   };
 
-  expect(await reportedPins()).toEqual([false, false]);
-  await inbox.pin(endpoint, [id], token);
-  expect(await reportedPins()).toEqual([true, true]);
-  await inbox.unpin(endpoint, [id], token);
-  expect(await reportedPins()).toEqual([false, false]);
+  await expectPin(false);
+  await inbox.pin(endpoint, [messageId], token);
+  await expectPin(true);
+  await inbox.unpin(endpoint, [messageId], token);
+  await expectPin(false);
 }

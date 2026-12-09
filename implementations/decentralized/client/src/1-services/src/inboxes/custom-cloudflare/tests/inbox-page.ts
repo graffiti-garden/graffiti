@@ -1,18 +1,19 @@
+import { compactInboxMessage } from "../../compact.js";
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
-import type { InboxMessageBase } from "../../../../index.js";
+import type { InboxMessage } from "../../../../index.js";
 
 export const inboxUrl = "https://example.test/inbox";
 export const message = {
-  id: "message-1",
-  m: {
-    t: [new Uint8Array([1])],
-    o: {
+  messageId: "message-1",
+  body: {
+    tags: [new Uint8Array([1])],
+    object: {
       url: "https://example.test/object",
       actor: "did:example:author",
       channels: ["test"],
       value: {},
     },
-    m: new Uint8Array([2]),
+    payload: new Uint8Array([2]),
   },
 };
 
@@ -22,6 +23,6 @@ export function cborResponse(value: unknown) {
   });
 }
 
-export function queryPage<T extends InboxMessageBase>(results: T[], cursor: string, hasMore = false) {
-  return cborResponse({ results, hasMore, cursor });
+export function queryPage(results: InboxMessage[], cursor: string, hasMore = false) {
+  return cborResponse({ results: results.map(compactInboxMessage), hasMore, cursor });
 }

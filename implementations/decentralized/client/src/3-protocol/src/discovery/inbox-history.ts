@@ -1,7 +1,6 @@
 import type { JSONSchema } from "@graffiti-garden/api";
 import { createInboxAdapters } from "../../../1-services/src/index.js";
 import {
-  PINNED_BY_ME_KEY,
   type InboxMessage,
   type InboxPage,
   type InboxQuery,
@@ -223,14 +222,14 @@ export class InboxHistory {
               batch = await requestPage(undefined, signal);
             }
 
-            if (!batch.results.every(({ m }) => validator(m.o))) {
+            if (!batch.results.every(({ body }) => validator(body.object))) {
               throw new Error("Server returned data that does not match schema");
             }
 
             query = await storeQueryPage(store, inboxUrl, messageIdsCacheKey, query, batch);
             const pinnedByMe = new Map<string, boolean>();
-            for (const { id, [PINNED_BY_ME_KEY]: pinned } of batch.results) {
-              if (pinned !== undefined) pinnedByMe.set(id, pinned);
+            for (const { messageId, pinnedByMe: pinned } of batch.results) {
+              if (pinned !== undefined) pinnedByMe.set(messageId, pinned);
             }
             return { query, pinnedByMe };
           },
@@ -285,10 +284,14 @@ export class InboxHistory {
       let consumedPage = false;
       try {
         for (const message of messages) {
-          const pinned = result.pinnedByMe?.get(message.id);
-          yield (pinned === undefined
-            ? message
-            : { ...message, [PINNED_BY_ME_KEY]: pinned }) as InboxMessage<Schema>;
+          const object = message.body.object;
+          if (!validator(object)) throw new GraffitiErrorCursorExpired("Cached message no longer matches discovery");
+          const pinned = result.pinnedByMe?.get(message.messageId);
+          yield {
+            ...message,
+            body: { ...message.body, object },
+            ...(pinned === undefined ? {} : { pinnedByMe: pinned }),
+          };
         }
         consumedPage = true;
       } finally {

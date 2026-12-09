@@ -5,7 +5,7 @@ import { ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, inboxEn
 import type { InboxMessage } from "../../1-services/index.js";
 
 function hint(message: InboxMessage<{}>): InboxMessage<{}> {
-  return { id: "hint", m: { ...message.m, m: dagCborEncode({ d: true }), o: { ...message.m.o, value: { forged: true } } } };
+  return { messageId: "hint", body: { ...message.body, payload: dagCborEncode({ d: true }), object: { ...message.body.object, value: { forged: true } } } };
 }
 
 describe("Verified deletion hints", () => {
@@ -19,7 +19,7 @@ describe("Verified deletion hints", () => {
     const original = await graffiti.announcement("original");
     // The migration removed these fields. An old announcement must no longer
     // be accepted as either an ordinary object or a deletion hint.
-    original.message.m.m = dagCborEncode({ k: "original", ...metadata });
+    original.message.body.payload = dagCborEncode({ k: "original", ...metadata });
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get");
     expect((await collectDiscovery(graffiti.discover([channel], {}))).entries)
@@ -43,15 +43,15 @@ describe("Verified deletion hints", () => {
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const first = await collectDiscovery(graffiti.discover([channel], {}));
     const forged = structuredClone(original.message);
-    forged.id = "forged";
-    forged.m.o.actor = "did:web:attacker.test";
+    forged.messageId = "forged";
+    forged.body.object.actor = "did:web:attacker.test";
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([forged]));
     read.mockRejectedValueOnce(new GraffitiErrorNotFound("Not here"));
     expect((await collectDiscovery(graffiti.continueDiscover(first.cursor))).entries).toEqual([]);
     // The claimed URL/key is insufficient: the new announcement was never verified.
-    expect((await graffiti.services.verification.read(original.message.m.o.url))
-      .find(entry => entry.id === original.message.id)?.status).toBe("verified");
-    expect(await graffiti.get(original.message.m.o.url, {})).toEqual(original.message.m.o);
+    expect((await graffiti.services.verification.read(original.message.body.object.url))
+      .find(entry => entry.id === original.message.messageId)?.status).toBe("verified");
+    expect(await graffiti.get(original.message.body.object.url, {})).toEqual(original.message.body.object);
   });
 
   test("a failed replacement read does not block a confirmed deletion and can recover later", async () => {
@@ -61,7 +61,7 @@ describe("Verified deletion hints", () => {
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const first = await collectDiscovery(graffiti.discover([channel], {}));
-    const rotated = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
+    const rotated = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message), rotated]));
     read.mockImplementation(async (_endpoint, key) => {
       if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
@@ -70,7 +70,7 @@ describe("Verified deletion hints", () => {
     const failed = await collectDiscovery(graffiti.continueDiscover(first.cursor));
     // The old key is gone. An unverified replacement cannot overrule that
     // observation; its ordinary read retry can deliver the object later.
-    expect(failed.entries).toContainEqual({ tombstone: true, object: original.message.m.o });
+    expect(failed.entries).toContainEqual({ tombstone: true, object: original.message.body.object });
     expect(failed.entries.some(entry => entry.error)).toBe(true);
     expect(JSON.parse(failed.cursor).hints).toEqual([]);
     clock.mockReturnValue(Date.now() + 1000);
@@ -79,7 +79,7 @@ describe("Verified deletion hints", () => {
       return original.bytes;
     });
     expect((await collectDiscovery(graffiti.continueDiscover(failed.cursor))).entries)
-      .toEqual([{ object: original.message.m.o }]);
+      .toEqual([{ object: original.message.body.object }]);
   });
 
   test("a false hint cannot delete an existing verified object", async () => {
@@ -90,7 +90,7 @@ describe("Verified deletion hints", () => {
     const initial = await collectDiscovery(graffiti.discover([channel], {}));
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message)]));
     expect((await collectDiscovery(graffiti.continueDiscover(initial.cursor))).entries).toEqual([]);
-    expect((await collectDiscovery(graffiti.discover([channel], {}))).entries).toEqual([{ object: original.message.m.o }]);
+    expect((await collectDiscovery(graffiti.discover([channel], {}))).entries).toEqual([{ object: original.message.body.object }]);
   });
 
   test("an unrelated inbox failure does not block a confirmed deletion", async () => {
@@ -107,7 +107,7 @@ describe("Verified deletion hints", () => {
     });
     read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
     const next = await collectDiscovery(graffiti.continueDiscover(first.cursor));
-    expect(next.entries).toContainEqual({ tombstone: true, object: original.message.m.o });
+    expect(next.entries).toContainEqual({ tombstone: true, object: original.message.body.object });
     expect(next.entries.some(entry => entry.error)).toBe(true);
     expect(JSON.parse(next.cursor).hints).toEqual([]);
   }, 10_000); // Includes the inbox history's existing five-second failure throttle.
@@ -133,10 +133,10 @@ describe("Verified deletion hints", () => {
 
     read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
     const deleted = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
-    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.body.object }]);
     // A raw cached page cannot resurrect the verified missing location.
     expect((await collectDiscovery(graffiti.discover([channel], {}, { refresh: false }))).entries)
-      .toEqual([{ tombstone: true, object: original.message.m.o }]);
+      .toEqual([{ tombstone: true, object: original.message.body.object }]);
     // Losing evidence while a check is pending must expire the cursor,
     // not silently discard the deletion that this consumer still needs.
     vi.spyOn(graffiti.services.verification, "read").mockResolvedValue([]);
@@ -147,8 +147,8 @@ describe("Verified deletion hints", () => {
   test("uses a matching original when an earlier verified copy omits channels", async () => {
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("original");
-    const masked = { ...original.message, id: "masked", m: {
-      ...original.message.m, o: { ...original.message.m.o, channels: [] },
+    const masked = { ...original.message, messageId: "masked", body: {
+      ...original.message.body, object: { ...original.message.body.object, channels: [] },
     } };
     // Learn a masked copy first, as a shared inbox would provide.
     serveMessages(graffiti, [masked]);
@@ -159,13 +159,13 @@ describe("Verified deletion hints", () => {
     const schema = { properties: { channels: { contains: { const: channel } } } } as const;
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([original.message]));
     const first = await collectDiscovery(graffiti.discover([channel], schema));
-    expect(first.entries).toEqual([{ object: original.message.m.o }]);
+    expect(first.entries).toEqual([{ object: original.message.body.object }]);
 
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message)]));
     read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
     const deleted = await collectDiscovery(graffiti.continueDiscover(first.cursor));
     // The earlier masked copy must not suppress this query's tombstone.
-    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.body.object }]);
   });
 
   test("bounds deferred deletion checks without replaying healthy announcements", async () => {
@@ -174,9 +174,9 @@ describe("Verified deletion hints", () => {
     const originals = await Promise.all(Array.from({ length: 34 }, (_, i) => graffiti.announcement(`object-${i}`)));
     serveMessages(graffiti, originals.map(original => original.message));
     const read = vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_endpoint, key) =>
-      originals.find(original => original.message.id === key)!.bytes);
+      originals.find(original => original.message.messageId === key)!.bytes);
     const initial = await collectDiscovery(graffiti.discover([channel], {}));
-    vi.mocked(fetch).mockResolvedValueOnce(inboxPage(originals.map(({ message }) => ({ ...hint(message), id: `hint-${message.id}` }))));
+    vi.mocked(fetch).mockResolvedValueOnce(inboxPage(originals.map(({ message }) => ({ ...hint(message), messageId: `hint-${message.messageId}` }))));
     read.mockRejectedValue(new TypeError("Offline"));
     const failed = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
     expect(JSON.parse(failed.cursor).hints).toHaveLength(34);
@@ -197,25 +197,25 @@ describe("Verified deletion hints", () => {
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const initial = await collectDiscovery(graffiti.discover([channel], {}));
-    const rotated: InboxMessage<{}> = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
+    const rotated: InboxMessage<{}> = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message), rotated]));
     read.mockImplementation(async (_endpoint, key) => {
       if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
       return original.bytes;
     });
     const moved = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
-    expect(moved.entries).toEqual([{ object: original.message.m.o }]);
+    expect(moved.entries).toEqual([{ object: original.message.body.object }]);
     expect((await collectDiscovery(graffiti.discover([channel], {}, { refresh: false }))).entries)
-      .toEqual([{ object: original.message.m.o }]);
+      .toEqual([{ object: original.message.body.object }]);
   });
 
   test.each([false, true])("refresh keeps a live rotated key when the old key is gone (reverse order: %s)", async (reverse) => {
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("original");
-    const rotated = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
+    const rotated = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
     serveMessages(graffiti, reverse ? [rotated, original.message] : [original.message, rotated]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
-    await graffiti.get<{}>(original.message.m.o.url, {});
+    await graffiti.get<{}>(original.message.body.object.url, {});
 
     // Both announcements were verified. Only the old key disappears, with
     // no deletion hint. Its 404 must not hide the still-available copy.
@@ -223,9 +223,9 @@ describe("Verified deletion hints", () => {
       if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
       return original.bytes;
     });
-    expect(await graffiti.get<{}>(original.message.m.o.url, {}, { refresh: true }))
-      .toEqual(original.message.m.o);
-    expect(await graffiti.get<{}>(original.message.m.o.url, {})).toEqual(original.message.m.o);
+    expect(await graffiti.get<{}>(original.message.body.object.url, {}, { refresh: true }))
+      .toEqual(original.message.body.object);
+    expect(await graffiti.get<{}>(original.message.body.object.url, {})).toEqual(original.message.body.object);
   });
 
   test("an unverified 404 is final without manufacturing a tombstone", async () => {
@@ -250,7 +250,7 @@ describe("Verified deletion hints", () => {
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const initial = await collectDiscovery(graffiti.discover([channel], {}));
-    const rotated: InboxMessage<{}> = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
+    const rotated: InboxMessage<{}> = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
 
     // One discovery starts checking the old key. A different query learns
     // and verifies the replacement while that storage response is pending.
@@ -265,7 +265,7 @@ describe("Verified deletion hints", () => {
     await vi.waitFor(() => expect(finishOldRead).toBeDefined());
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([rotated]));
     expect((await collectDiscovery(graffiti.discover<{}>([channel], { required: ["value"] }))).entries)
-      .toEqual([{ object: original.message.m.o }]);
+      .toEqual([{ object: original.message.body.object }]);
 
     // The old 404 is authoritative for its key, but cannot remove the live URL.
     finishOldRead();
@@ -278,7 +278,7 @@ describe("Verified deletion hints", () => {
     const original = await graffiti.announcement("original");
     serveMessages(graffiti, [original.message]);
     let rotating = false;
-    const rotated: InboxMessage<{}> = { ...original.message, id: "rotated", m: { ...original.message.m, m: dagCborEncode({ k: "rotated" }) } };
+    const rotated: InboxMessage<{}> = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
     vi.mocked(fetch).mockImplementation(async (url) => inboxPage(String(url) === `${inboxEndpoint}/query`
       ? [rotating ? hint(original.message) : original.message] : rotating ? [rotated] : []));
     let release!: (bytes: Uint8Array) => void;
@@ -294,7 +294,7 @@ describe("Verified deletion hints", () => {
     const pending = collectDiscovery(graffiti.continueDiscover(first.cursor));
     await vi.waitFor(() => expect(release).toBeDefined());
     release(original.bytes);
-    expect((await pending).entries).toEqual([{ object: original.message.m.o }]);
+    expect((await pending).entries).toEqual([{ object: original.message.body.object }]);
   });
 
 });

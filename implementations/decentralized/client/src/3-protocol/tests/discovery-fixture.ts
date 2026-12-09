@@ -1,3 +1,4 @@
+import { compactInboxMessage } from "../../1-services/src/inboxes/compact.js";
 import type { GraffitiObjectStream } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { vi } from "vitest";
@@ -22,8 +23,8 @@ export class ValidationGraffiti extends CursorGraffiti {
   async announcement(id: string, kind?: RecordKind) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { text: id }, channels: [channel] }, actor, kind);
     const message: InboxMessage<{}> = {
-      id,
-      m: { o: encoded.object, t: encoded.tags, m: dagCborEncode({
+      messageId: id,
+      body: { object: encoded.object, tags: encoded.tags, payload: dagCborEncode({
         k: id, ...(kind === undefined ? {} : { [RECORD_KIND_KEY]: kind }),
       }) },
     };
@@ -33,7 +34,7 @@ export class ValidationGraffiti extends CursorGraffiti {
 
 export function inboxPage(messages: InboxMessage<{}>[]) {
   return new Response(new Uint8Array(dagCborEncode({
-    results: messages, cursor: "after-messages", hasMore: false,
+    results: messages.map(compactInboxMessage), cursor: "after-messages", hasMore: false,
   })));
 }
 

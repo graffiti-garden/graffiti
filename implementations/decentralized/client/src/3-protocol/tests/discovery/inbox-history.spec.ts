@@ -4,7 +4,7 @@ import { afterEach, assert, describe, expect, test, vi } from "vitest";
 import { InboxHistory } from "../../src/discovery/inbox-history.js";
 import { createMessageStore } from "../../src/discovery/message-store.js";
 import { Inboxes } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
-import { GraffitiErrorUnauthorized, PINNED_BY_ME_KEY } from "../../../1-services/index.js";
+import { GraffitiErrorUnauthorized } from "../../../1-services/index.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { GraffitiErrorCursorExpired, type GraffitiObjectBase } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
@@ -31,9 +31,9 @@ describe("InboxHistory", async () => {
     };
 
     const sending = {
-      m: metadata,
-      o: object,
-      t: tags,
+      payload: metadata,
+      object,
+      tags,
     };
     const messageId = await http.send(inboxEndpoint, sending);
 
@@ -42,9 +42,9 @@ describe("InboxHistory", async () => {
     const result = await iterator.next();
     assert(!result.done);
 
-    expect(result.value.m.t).toEqual(tags);
-    expect(result.value.m.o).toEqual(object);
-    expect(result.value.id).toEqual(messageId);
+    expect(result.value.body.tags).toEqual(tags);
+    expect(result.value.body.object).toEqual(object);
+    expect(result.value.messageId).toEqual(messageId);
 
     const endResult = await iterator.next();
     expect(endResult.done).toBe(true);
@@ -62,7 +62,7 @@ describe("InboxHistory", async () => {
     const metadata = randomBytes();
 
     const messageId = await http.send(inboxEndpoint, {
-      o: {
+      object: {
         url: "url:example",
         actor: "did:example",
         channels: ["example", "something"],
@@ -73,15 +73,15 @@ describe("InboxHistory", async () => {
         },
         allowed: ["did:example2"],
       },
-      t: [randomBytes(), tags[0]],
-      m: metadata,
+      tags: [randomBytes(), tags[0]],
+      payload: metadata,
     });
 
     const result = await inboxes
       .continueQuery(inboxEndpoint, cursor, { role: "personal", token: inboxToken })
       .next();
     assert(!result.done);
-    expect(result.value.id).toEqual(messageId);
+    expect(result.value.messageId).toEqual(messageId);
   });
 
   test("unauthorized access", async () => {
@@ -102,9 +102,9 @@ describe("InboxHistory", async () => {
     const sentIds = new Set<string>();
     for (let i = 0; i < numSends; i++) {
       sentIds.add(await http.send(inboxEndpoint, {
-        t: tags,
-        m: randomBytes(),
-        o: {
+        tags,
+        payload: randomBytes(),
+        object: {
           url: "url:example",
           actor: "did:example",
           channels: ["example", "something"],
@@ -185,7 +185,7 @@ describe("InboxHistory", async () => {
     };
     try {
       for await (const result of inboxes.export(inboxEndpoint, inboxToken)) {
-        if (sentIds.has(result.id)) exportedIds.add(result.id);
+        if (sentIds.has(result.messageId)) exportedIds.add(result.messageId);
       }
     } finally {
       globalThis.fetch = fetchOriginal;
@@ -227,9 +227,26 @@ describe("InboxHistory unit", () => {
     vi.restoreAllMocks();
   });
 
+  test("rejects a cached object that no longer matches the query schema", async () => {
+    const store = await createMessageStore();
+    const history = new InboxHistory(undefined, async () => store);
+    const fetch = vi.fn(async () => queryPage([message], "next"));
+    vi.stubGlobal("fetch", fetch);
+    const schema = { properties: { actor: { const: message.body.object.actor } } } as const;
+    const read = () => history.query(inboxUrl, message.body.tags, schema, undefined, { refresh: false });
+    const first = read();
+    expect((await first.next()).value).toEqual(message);
+    await first.return("");
+
+    const object = { ...message.body.object, actor: "did:example:other" };
+    vi.spyOn(store, "getMessages").mockResolvedValueOnce([{ ...message, body: { ...message.body, object } }]);
+    await expect(read().next()).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   test.each(["query", "export"] as const)("%s passes fresh pin hints through without caching them", async kind => {
-    const first = { ...message, [PINNED_BY_ME_KEY]: true };
-    const second = { ...message, id: "message-2", [PINNED_BY_ME_KEY]: false };
+    const first = { ...message, pinnedByMe: true };
+    const second = { ...message, messageId: "message-2", pinnedByMe: false };
     const fetch = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(queryPage([first], "first", true))
       .mockResolvedValueOnce(queryPage([second], "second"))
@@ -237,7 +254,7 @@ describe("InboxHistory unit", () => {
     vi.stubGlobal("fetch", fetch);
     const history = new InboxHistory();
     const stream = () => kind === "query"
-      ? history.query(inboxUrl, message.m.t, {}, { role: "shared", token: "token" })
+      ? history.query(inboxUrl, message.body.tags, {}, { role: "shared", token: "token" })
       : history.export(inboxUrl, "token");
     const fresh = [];
     for await (const item of stream()) fresh.push(item);
@@ -245,7 +262,7 @@ describe("InboxHistory unit", () => {
     // A later replay retains both bodies, but neither account-specific hint.
     const replayed = [];
     for await (const item of stream()) replayed.push(item);
-    expect(replayed).toEqual([message, { ...message, id: "message-2" }]);
+    expect(replayed).toEqual([message, { ...message, messageId: "message-2" }]);
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
@@ -338,7 +355,7 @@ describe("InboxHistory unit", () => {
       const read = async () => {
         const messages = [];
         const stream = kind === "query"
-          ? history.query(inboxUrl, message.m.t, {}, { role: "shared", token: "token" })
+          ? history.query(inboxUrl, message.body.tags, {}, { role: "shared", token: "token" })
           : history.export(inboxUrl, "token");
         for await (const item of stream) messages.push(item);
         return messages;
@@ -564,7 +581,7 @@ describe("InboxHistory unit", () => {
           release();
         }
       }));
-      const nextMessage = { ...message, id: "message-2" };
+      const nextMessage = { ...message, messageId: "message-2" };
       const fetch = vi.fn(async () => {
         await ready;
         return fetch.mock.calls.length === 1

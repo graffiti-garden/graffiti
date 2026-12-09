@@ -1,8 +1,9 @@
+import { compactInboxMessage } from "../../1-services/src/inboxes/compact.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectStream } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiDecentralized } from "../src/graffiti.js";
-import { PINNED_BY_ME_KEY, type InboxMessage } from "../../1-services/index.js";
+import type { InboxMessage } from "../../1-services/index.js";
 import { mockCacheStorage } from "./discovery/mock-cache-storage.js";
 
 const actor = "did:web:recipient.test";
@@ -21,8 +22,8 @@ class PersonalPinGraffiti extends GraffitiDecentralized {
   override querySingleEndpoint = super.querySingleEndpoint;
   async announcement(id: string, pinned = false) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { id }, channels: [channel] }, author);
-    const message: InboxMessage<{}> = { id, [PINNED_BY_ME_KEY]: pinned,
-      m: { o: encoded.object, t: encoded.tags, m: dagCborEncode({ k: id }) } };
+    const message: InboxMessage<{}> = { messageId: id, pinnedByMe: pinned,
+      body: { object: encoded.object, tags: encoded.tags, payload: dagCborEncode({ k: id }) } };
     return { message, bytes: encoded.objectBytes };
   }
 }
@@ -38,7 +39,7 @@ function setup(graffiti: PersonalPinGraffiti, announcements: Awaited<ReturnType<
   vi.spyOn(graffiti.services.dids, "resolve").mockResolvedValue({ id: author,
     service: [{ id: "#graffitiStorageBucket", type: "GraffitiStorageBucket", serviceEndpoint: bucket }] });
   const read = vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_endpoint, key) => {
-    const stored = announcements.find(item => item.message.id === key);
+    const stored = announcements.find(item => item.message.messageId === key);
     if (!stored) throw new GraffitiErrorNotFound("Missing object");
     return stored.bytes;
   });
@@ -47,7 +48,7 @@ function setup(graffiti: PersonalPinGraffiti, announcements: Awaited<ReturnType<
   const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
     const body = dagCborDecode(new Uint8Array(await new Response(init?.body).arrayBuffer()));
     return new Response(dagCborEncode({ cursor: "after-page", hasMore: false,
-      results: body && typeof body === "object" && "cursor" in body ? [] : announcements.map(item => item.message),
+      results: body && typeof body === "object" && "cursor" in body ? [] : announcements.map(item => compactInboxMessage(item.message)),
     }).slice());
   });
   vi.stubGlobal("fetch", fetch);
@@ -74,12 +75,12 @@ describe("Personal inbox pins", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-  test("pins only validated personal messages and treats p only as a pin hint", async () => {
+  test("pins only validated personal messages and treats the pin flag only as a hint", async () => {
     const graffiti = new PersonalPinGraffiti();
     const fresh = await graffiti.announcement("fresh");
     const pinned = await graffiti.announcement("pinned", true);
     const forged = await graffiti.announcement("forged", true);
-    forged.message.m.o.value = { forged: true };
+    forged.message.body.object.value = { forged: true };
     const missing = await graffiti.announcement("missing");
     const { read, pin } = setup(graffiti, [fresh, pinned, forged, missing]);
     read.mockImplementation(async (_endpoint, key) => {
@@ -88,9 +89,9 @@ describe("Personal inbox pins", () => {
     });
     const result = await collect(graffiti.discover<{}>([channel], {}, { actor }));
     expect(result.entries.filter(item => !item.error)).toEqual([
-      { object: fresh.message.m.o }, { object: pinned.message.m.o },
+      { object: fresh.message.body.object }, { object: pinned.message.body.object },
     ]);
-    // Even p:true cannot make forged content valid. Shared copies are never sponsored.
+    // Even a pin hint cannot make forged content valid. Shared copies are never sponsored.
     expect(result.entries.filter(item => item.error)).toHaveLength(2);
     expect(pin.mock.calls).toEqual([[personal, ["fresh"], "token"]]);
   });
@@ -99,7 +100,7 @@ describe("Personal inbox pins", () => {
     const graffiti = new PersonalPinGraffiti();
     const item = await graffiti.announcement("anonymous");
     const { pin } = setup(graffiti, [item]);
-    expect((await collect(graffiti.discover<{}>([channel], {}))).entries).toEqual([{ object: item.message.m.o }]);
+    expect((await collect(graffiti.discover<{}>([channel], {}))).entries).toEqual([{ object: item.message.body.object }]);
     expect(pin).not.toHaveBeenCalled();
   });
 
@@ -110,11 +111,11 @@ describe("Personal inbox pins", () => {
     const failure = new TypeError("Pin offline");
     pin.mockRejectedValueOnce(failure);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const read = () => graffiti.get<{}>(item.message.m.o.url, {}, { session: { actor } });
-    await expect(read()).resolves.toEqual(item.message.m.o);
+    const read = () => graffiti.get<{}>(item.message.body.object.url, {}, { session: { actor } });
+    await expect(read()).resolves.toEqual(item.message.body.object);
     expect(warn).toHaveBeenCalledWith("Could not pin retrieved inbox messages:", expect.objectContaining({ cause: failure }));
     // get() has no continuation cursor; cached reads do not run pin retries.
-    await expect(read()).resolves.toEqual(item.message.m.o);
+    await expect(read()).resolves.toEqual(item.message.body.object);
     expect(pin).toHaveBeenCalledOnce();
     await collect(graffiti.discover<{}>([channel], {}, { actor }));
     expect(pin).toHaveBeenCalledTimes(2);
@@ -126,7 +127,7 @@ describe("Personal inbox pins", () => {
     const { read, pin } = setup(graffiti, [item]);
     const failure = new TypeError("Storage offline");
     read.mockRejectedValue(failure);
-    await expect(graffiti.get<{}>(item.message.m.o.url, {}, { session: { actor } }))
+    await expect(graffiti.get<{}>(item.message.body.object.url, {}, { session: { actor } }))
       .rejects.toMatchObject({ cause: failure });
     expect(pin).not.toHaveBeenCalled();
   });
@@ -139,14 +140,14 @@ describe("Personal inbox pins", () => {
     expect(pin).toHaveBeenCalledOnce();
     pin.mockClear();
     const tombstone = structuredClone(original.message);
-    tombstone.id = "deleted";
-    tombstone.m.m = dagCborEncode({ d: true });
+    tombstone.messageId = "deleted";
+    tombstone.body.payload = dagCborEncode({ d: true });
     read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
     fetch.mockImplementation(async () => new Response(dagCborEncode({
-      results: [tombstone], cursor: "after-deletion", hasMore: false,
+      results: [compactInboxMessage(tombstone)], cursor: "after-deletion", hasMore: false,
     }).slice()));
     const deleted = await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }));
-    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.m.o }]);
+    expect(deleted.entries).toEqual([{ tombstone: true, object: original.message.body.object }]);
     // Deletion announcements remain unpinned for the retention policy to expire.
     expect(pin).not.toHaveBeenCalled();
   });
@@ -159,11 +160,11 @@ describe("Personal inbox pins", () => {
     pin.mockRejectedValueOnce(failure);
     const initial = await collect(graffiti.discover<{}>([channel], {}, { actor }));
     expect(initial.entries).toEqual([
-      { object: item.message.m.o }, { error: expect.objectContaining({ cause: failure }), origin: personal },
+      { object: item.message.body.object }, { error: expect.objectContaining({ cause: failure }), origin: personal },
     ]);
     expect(JSON.parse(checkpoint(initial.cursor).cursor).numSeen).toBe(1);
     expect(checkpoint(initial.cursor).pending).toEqual([{
-      id: "retry", url: item.message.m.o.url, pin: true, delay: 1000, retryAt: now + 1000,
+      id: "retry", url: item.message.body.object.url, pin: true, delay: 1000, retryAt: now + 1000,
     }]);
 
     // Reload with only persisted protocol state and the caller's cursor.
@@ -195,9 +196,9 @@ describe("Personal inbox pins", () => {
     read.mockResolvedValue(item.bytes);
     now += 1000;
     expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries)
-      .toEqual([{ object: item.message.m.o }]);
-    // The old p:true was deliberately not cached. Repeating a pin is safe.
-    expect(pin.mock.calls).toEqual([[personal, [item.message.id], "token"]]);
+      .toEqual([{ object: item.message.body.object }]);
+    // The pin hint was deliberately not cached. Repeating a pin is safe.
+    expect(pin.mock.calls).toEqual([[personal, [item.message.messageId], "token"]]);
   });
 
   test("pins new arrivals while an earlier failure is waiting for retry", async () => {
@@ -210,12 +211,12 @@ describe("Personal inbox pins", () => {
     const next = await graffiti.announcement("next");
     messages.push(next);
     fetch.mockImplementation(async input => new Response(dagCborEncode({
-      results: String(input) === `${personal}/query` ? [next.message] : [],
+      results: String(input) === `${personal}/query` ? [compactInboxMessage(next.message)] : [],
       cursor: "after-next", hasMore: false,
     }).slice()));
     const continued = await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }));
     expect(continued.entries).toEqual([
-      { object: next.message.m.o }, { error: expect.any(Error), origin: personal },
+      { object: next.message.body.object }, { error: expect.any(Error), origin: personal },
     ]);
     expect(pin.mock.calls).toEqual([[personal, ["first"], "token"], [personal, ["next"], "token"]]);
     expect(checkpoint(continued.cursor).pending).toEqual(checkpoint(initial.cursor).pending);
@@ -289,9 +290,9 @@ describe("Personal inbox pins", () => {
     const initial = await collect(graffiti.discover<{}>([channel], {}, { actor }));
     now += 1000;
     if (change === "deleted") {
-      await graffiti.services.verification.deleted(item.message.m.o.url, item.message.id);
+      await graffiti.services.verification.deleted(item.message.body.object.url, item.message.messageId);
       expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries)
-        .toEqual([{ tombstone: true, object: item.message.m.o }]);
+        .toEqual([{ tombstone: true, object: item.message.body.object }]);
     } else {
       if (change === "evicted") cache("graffiti-inbox-messages-v3").entries.clear();
       await expect(collect(graffiti.continueDiscover<{}>(initial.cursor,
@@ -316,10 +317,10 @@ describe("Personal inbox pins", () => {
       ids.forEach(id => serverPins.delete(id));
     });
     const stream = graffiti.querySingleEndpoint<{}>(personal,
-      { tags: removed.message.m.t, objectSchema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
+      { tags: removed.message.body.tags, objectSchema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
     // Both objects have been delivered, but their pins have not been flushed.
     for (const item of [removed, kept]) {
-      expect((await stream.next()).value).toMatchObject({ object: item.message.m.o });
+      expect((await stream.next()).value).toMatchObject({ object: item.message.body.object });
     }
     expect(pin).not.toHaveBeenCalled();
     const closing = stage === "in flight" ? stream.return("") : undefined;
@@ -327,20 +328,20 @@ describe("Personal inbox pins", () => {
     try {
       // Another operation confirms deletion and removes the old pin before
       // this stream's delayed pin finishes.
-      await graffiti.services.verification.deleted(removed.message.m.o.url, removed.message.id);
-      await graffiti.services.inboxes.unpin(personal, [removed.message.id], "token");
+      await graffiti.services.verification.deleted(removed.message.body.object.url, removed.message.messageId);
+      await graffiti.services.inboxes.unpin(personal, [removed.message.messageId], "token");
     } finally { finishPin?.(); }
     await (closing ?? stream.return(""));
     // Best-effort cleanup allows the late pin to remain; no compensating
     // request or retry state is needed. It cannot make a deleted object live.
-    expect([...serverPins]).toEqual([removed.message.id, kept.message.id]);
+    expect([...serverPins]).toEqual([removed.message.messageId, kept.message.messageId]);
     expect(unpin).toHaveBeenCalledTimes(1);
     pin.mockResolvedValue();
     read.mockImplementation(async (_endpoint, key) => {
-      if (key === removed.message.id) throw new GraffitiErrorNotFound("Gone");
+      if (key === removed.message.messageId) throw new GraffitiErrorNotFound("Gone");
       return kept.bytes;
     });
-    await expect(graffiti.get<{}>(removed.message.m.o.url, {}, { session: { actor } }))
+    await expect(graffiti.get<{}>(removed.message.body.object.url, {}, { session: { actor } }))
       .rejects.toBeInstanceOf(GraffitiErrorNotFound);
   });
 
@@ -351,8 +352,8 @@ describe("Personal inbox pins", () => {
     pin.mockRejectedValueOnce(new TypeError("Offline"));
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const stream = graffiti.querySingleEndpoint<{}>(personal,
-      { tags: item.message.m.t, objectSchema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
-    expect((await stream.next()).value).toMatchObject({ object: item.message.m.o });
+      { tags: item.message.body.tags, objectSchema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
+    expect((await stream.next()).value).toMatchObject({ object: item.message.body.object });
     await stream.return("");
     expect(pin).toHaveBeenCalledOnce();
     expect(error).toHaveBeenCalledOnce();

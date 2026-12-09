@@ -48,12 +48,12 @@ describe("Discovery validation queue", () => {
   afterEach(() => vi.restoreAllMocks());
 
   const message = {
-    id: "announcement",
+    messageId: "announcement",
 
-    m: { o: object, t: [], m: new Uint8Array() },
+    body: { object, tags: [], payload: new Uint8Array() },
   };
   const processed = {
-    messageId: message.id,
+    messageId: message.messageId,
     object,
     storageBucketKey: "key",
     tags: [],

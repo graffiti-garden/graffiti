@@ -43,7 +43,7 @@ describe("Discovery object errors", () => {
       vi.mocked(fetch).mockResolvedValueOnce(inboxPage([first.message, second.message]));
     }
     const failure = new TypeError("Connection lost");
-    const available = new Map([[second.message.id, second.bytes], [third.message.id, third.bytes]]);
+    const available = new Map([[second.message.messageId, second.bytes], [third.message.messageId, third.bytes]]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_, key) => {
       const bytes = available.get(key);
       if (!bytes) throw failure;
@@ -56,29 +56,29 @@ describe("Discovery object errors", () => {
     // Report the failed object in place, then continue the same inbox.
     expect(result.entries).toEqual([
       { error: expect.objectContaining({ cause: failure }), origin: inboxEndpoint },
-      { object: second.message.m.o },
+      { object: second.message.body.object },
     ]);
     expect(read).toHaveBeenCalledTimes(2); // No retry during this discovery.
     expect(JSON.parse(checkpoint(result.cursor).cursor).numSeen).toBe(2);
     expect(checkpoint(result.cursor).pending).toEqual([
-      { id: first.message.id, url: first.message.m.o.url, delay: 1000, retryAt: now + 1000 },
+      { id: first.message.messageId, url: first.message.body.object.url, delay: 1000, retryAt: now + 1000 },
     ]);
     // A poll before the retry is due still returns new objects and completes
     // without waiting or replaying the already delivered second object.
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([third.message]));
     const deferred = await collectDiscovery(graffiti.continueDiscover<{}>(result.cursor));
     expect(deferred.entries).toEqual([
-      { object: third.message.m.o },
+      { object: third.message.body.object },
       { error: expect.any(Error), origin: inboxEndpoint },
     ]);
     expect(checkpoint(deferred.cursor).pending).toEqual(checkpoint(result.cursor).pending);
     expect(read).toHaveBeenCalledTimes(3);
 
     // Only the failed message is replayed when a later poll finds it due.
-    available.set(first.message.id, first.bytes);
+    available.set(first.message.messageId, first.bytes);
     now += 1000;
     const recovered = await collectDiscovery(graffiti.continueDiscover<{}>(deferred.cursor));
-    expect(recovered.entries).toEqual([{ object: first.message.m.o }]);
+    expect(recovered.entries).toEqual([{ object: first.message.body.object }]);
     expect(checkpoint(recovered.cursor).pending).toEqual([]);
     expect(read).toHaveBeenCalledTimes(4);
   });
@@ -92,7 +92,7 @@ describe("Discovery object errors", () => {
 
     for (const delay of [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]) {
       const pending = checkpoint(cursor).pending;
-      expect(pending).toEqual([{ id: message.id, url: message.m.o.url, delay, retryAt: now + delay }]);
+      expect(pending).toEqual([{ id: message.messageId, url: message.body.object.url, delay, retryAt: now + delay }]);
       const attempts = read.mock.calls.length;
       // Skipped polls neither wait for the deadline nor increase the backoff.
       now += delay - 1;
@@ -108,7 +108,7 @@ describe("Discovery object errors", () => {
     read.mockResolvedValue(bytes);
     now += 60000;
     const recovered = await collectDiscovery(graffiti.continueDiscover<{}>(cursor));
-    expect(recovered.entries).toEqual([{ object: message.m.o }]);
+    expect(recovered.entries).toEqual([{ object: message.body.object }]);
     expect(checkpoint(recovered.cursor).pending).toEqual([]);
   });
 
@@ -147,12 +147,12 @@ describe("Discovery object errors", () => {
     expect(secondRead).not.toHaveBeenCalled();
     now += 1000;
     expect((await collectDiscovery(reloaded.continueDiscover<{}>(deferred))).entries)
-      .toEqual([{ object: message.m.o }]);
+      .toEqual([{ object: message.body.object }]);
 
     // The first consumer still receives the recovered object through its
     // own cursor, reusing verification performed by the other consumer.
     expect((await collectDiscovery(first.continueDiscover<{}>(cursor))).entries)
-      .toEqual([{ object: message.m.o }]);
+      .toEqual([{ object: message.body.object }]);
     expect(firstRead).toHaveBeenCalledTimes(1);
     expect(secondRead).toHaveBeenCalledTimes(1);
 
@@ -170,11 +170,11 @@ describe("Discovery object errors", () => {
     serveMessages(graffiti, [message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
     expect((await collectDiscovery(graffiti.discover<{}>([channel], {}))).entries)
-      .toEqual([{ object: message.m.o }]);
-    const state = await graffiti.services.verification.read(message.m.o.url);
+      .toEqual([{ object: message.body.object }]);
+    const state = await graffiti.services.verification.read(message.body.object.url);
     expect(state).toEqual([{
-      scope: null, inbox: inboxEndpoint, id: message.id,
-      digest: expect.any(String), storageKey: message.id, status: "verified", verified: true,
+      scope: null, inbox: inboxEndpoint, id: message.messageId,
+      digest: expect.any(String), storageKey: message.messageId, status: "verified", verified: true,
     }]);
     const cache = caches("graffiti-inbox-messages-v3");
     expect(cache.entries.size).toBe(1);
@@ -182,14 +182,14 @@ describe("Discovery object errors", () => {
     // bound to its original body, even if a server later reuses the ID.
     cache.entries.clear();
     const forged = structuredClone(message);
-    forged.m.o.value = { forged: true };
+    forged.body.object.value = { forged: true };
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([forged]));
     const result = await collectDiscovery(graffiti.discover<{}>([channel], {}));
     expect(result.entries.length).toBeGreaterThan(0);
     expect(result.entries.every(entry => entry.error?.message === "Inbox changed an existing announcement")).toBe(true);
     // The cached getter checks the same fingerprint rather than trusting
     // the old verified flag and returning the replacement body.
-    await expect(graffiti.get<{}>(message.m.o.url, {})).rejects.toThrow("Inbox changed an existing announcement");
+    await expect(graffiti.get<{}>(message.body.object.url, {})).rejects.toThrow("Inbox changed an existing announcement");
     expect(read).toHaveBeenCalledTimes(1);
   });
 
@@ -207,7 +207,7 @@ describe("Discovery object errors", () => {
     // Without a durable retry reference it is unsafe to advance this inbox.
     expect(JSON.parse(failed.cursor).cursors).toEqual({});
     expect((await collectDiscovery(graffiti.continueDiscover<{}>(failed.cursor))).entries)
-      .toEqual([{ object: message.m.o }]);
+      .toEqual([{ object: message.body.object }]);
     expect(read).toHaveBeenCalledTimes(2);
   });
 
@@ -229,7 +229,7 @@ describe("Discovery object errors", () => {
     const second = await graffiti.announcement("cached");
     serveMessages(graffiti, [second.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(second.bytes);
-    await graffiti.get<{}>(second.message.m.o.url, {});
+    await graffiti.get<{}>(second.message.body.object.url, {});
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([first.message, second.message]));
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
@@ -237,14 +237,14 @@ describe("Discovery object errors", () => {
     const cached = vi.spyOn(graffiti.services.verification, "read");
     const discovery = collectDiscovery(graffiti.discover<{}>([channel], {}));
     try {
-      await vi.waitFor(() => expect(cached).toHaveBeenCalledWith(second.message.m.o.url));
+      await vi.waitFor(() => expect(cached).toHaveBeenCalledWith(second.message.body.object.url));
       // Its verification has already completed, but the earlier slow read
       // prevents delivery. A deletion learned meanwhile must still win.
-      await graffiti.services.verification.deleted(second.message.m.o.url, second.message.id);
+      await graffiti.services.verification.deleted(second.message.body.object.url, second.message.messageId);
       release();
       expect((await discovery).entries).toEqual([
-        { object: first.message.m.o },
-        { tombstone: true, object: second.message.m.o },
+        { object: first.message.body.object },
+        { tombstone: true, object: second.message.body.object },
       ]);
     } finally { release(); }
   });
@@ -265,7 +265,7 @@ describe("Discovery object errors", () => {
     const initial = await collectDiscovery(graffiti.discover<{}>([channel], {}));
     expect(initial.entries).toEqual([
       { error: expect.any(Error), origin: inboxEndpoint },
-      { object: good.message.m.o },
+      { object: good.message.body.object },
     ]);
     // Once validated, the media record stays outside ordinary discovery.
     now += 1000;
@@ -288,7 +288,7 @@ describe("Discovery object errors", () => {
     expect(initial.entries).toEqual([{ error: expect.any(Error), origin: inboxEndpoint }]);
     now += 1000;
     expect((await collectDiscovery(graffiti.continueDiscover<{}>(initial.cursor))).entries)
-      .toEqual([{ object: message.m.o }]);
+      .toEqual([{ object: message.body.object }]);
   });
 
   test("reports each object affected by a failed batch body and retries next poll", async () => {
@@ -319,7 +319,7 @@ describe("Discovery object errors", () => {
     expect(reads).toBe(1);
     now += 1000;
     expect((await collectDiscovery(graffiti.continueDiscover<{}>(initial.cursor))).entries)
-      .toEqual([{ object: first.message.m.o }, { object: second.message.m.o }]);
+      .toEqual([{ object: first.message.body.object }, { object: second.message.body.object }]);
     expect(reads).toBe(2);
   });
 
@@ -327,8 +327,8 @@ describe("Discovery object errors", () => {
     const graffiti = new ValidationGraffiti();
     const bad = await graffiti.announcement("bad");
     const good = await graffiti.announcement("good");
-    if (invalid === "contents") bad.message.m.o.value = { forged: true };
-    else bad.message.m.m = dagCborEncode({});
+    if (invalid === "contents") bad.message.body.object.value = { forged: true };
+    else bad.message.body.payload = dagCborEncode({});
     serveMessages(graffiti, [bad.message, good.message]);
     vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_endpoint, key) =>
       key === "bad" ? bad.bytes : good.bytes);
@@ -336,7 +336,7 @@ describe("Discovery object errors", () => {
     const result = await collectDiscovery(graffiti.discover<{}>([channel], {}));
     expect(result.entries).toEqual([
       { error: expect.any(Error), origin: inboxEndpoint },
-      { object: good.message.m.o },
+      { object: good.message.body.object },
     ]);
     // A proven-invalid message is complete, so it must not keep replaying
     // on every poll and prevent the inbox checkpoint from advancing.
@@ -354,8 +354,8 @@ describe("Discovery object errors", () => {
     const remove = vi.spyOn(graffiti.services.buckets, "delete").mockResolvedValue();
 
     await expect(method === "get"
-      ? graffiti.get<{}>(message.m.o.url, {}, { actor })
-      : graffiti.delete(message.m.o.url, { actor }))
+      ? graffiti.get<{}>(message.body.object.url, {}, { actor })
+      : graffiti.delete(message.body.object.url, { actor }))
       .rejects.toMatchObject({ message: "Could not read object from storage bucket", cause: failure });
     expect(remove).not.toHaveBeenCalled();
   });
@@ -377,7 +377,7 @@ describe("Discovery object errors", () => {
     expect(initial.entries).toEqual([{ error: expect.any(Error), origin: inboxEndpoint }]);
     now += 1000;
     expect((await collectDiscovery(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries)
-      .toEqual([{ object: message.m.o }]);
+      .toEqual([{ object: message.body.object }]);
     expect(forget).not.toHaveBeenCalled();
   });
 

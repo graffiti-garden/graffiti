@@ -55,7 +55,7 @@ test("encodes the record kind in announcement metadata", async () => {
     messages.push(message);
   }
   expect(messages).toHaveLength(1);
-  const metadata = dagCborDecode(messages[0].m.m);
+  const metadata = dagCborDecode(messages[0].body.payload);
   expect(metadata).toHaveProperty("r", 0);
   expect(metadata).not.toHaveProperty("kind");
   const read = createGraffiti().get(object.url, {}, { session });

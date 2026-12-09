@@ -1,28 +1,28 @@
 import { expect } from "vitest";
-import { PINNED_BY_ME_KEY, type Message, type SharedInbox } from "../index.js";
+import type { InboxMessageBody, SharedInbox } from "../index.js";
 
 export async function expectSharedInboxPins(
-  inbox: SharedInbox, endpoint: string, ownerToken: string, otherToken: string, message: Message<{}>,
+  inbox: SharedInbox, endpoint: string, ownerToken: string, otherToken: string, body: InboxMessageBody,
 ) {
-  const id = await inbox.send(endpoint, message);
-  const reportedPins = async (token?: string) => {
-    const page = await inbox.query(endpoint, { tags: message.t, schema: {} }, token);
-    return page.results.map(message => ({ id: message.id, p: message[PINNED_BY_ME_KEY] }));
+  const messageId = await inbox.send(endpoint, body);
+  const expectPin = async (pinnedByMe: boolean, token?: string) => {
+    const page = await inbox.query(endpoint, { tags: body.tags, schema: {} }, token);
+    expect(page.results).toMatchObject([{ messageId, body, pinnedByMe }]);
   };
 
-  expect(await reportedPins(ownerToken)).toEqual([{ id, p: false }]);
-  await inbox.pin(endpoint, [id], ownerToken);
-  expect(await reportedPins(ownerToken)).toEqual([{ id, p: true }]);
-  expect(await reportedPins(otherToken)).toEqual([{ id, p: false }]);
-  expect(await reportedPins()).toEqual([{ id, p: false }]);
+  await expectPin(false, ownerToken);
+  await inbox.pin(endpoint, [messageId], ownerToken);
+  await expectPin(true, ownerToken);
+  await expectPin(false, otherToken);
+  await expectPin(false);
 
   for (const token of [ownerToken, otherToken]) {
-    await inbox.pin(endpoint, [id, id], token);
+    await inbox.pin(endpoint, [messageId, messageId], token);
   }
-  expect(await reportedPins(otherToken)).toEqual([{ id, p: true }]);
+  await expectPin(true, otherToken);
   for (let i = 0; i < 2; i++) {
-    await inbox.unpin(endpoint, [id, "missing"], ownerToken);
+    await inbox.unpin(endpoint, [messageId, "missing"], ownerToken);
   }
-  expect(await reportedPins(ownerToken)).toEqual([{ id, p: false }]);
-  expect(await reportedPins(otherToken)).toEqual([{ id, p: true }]);
+  await expectPin(false, ownerToken);
+  await expectPin(true, otherToken);
 }
