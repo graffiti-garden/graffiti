@@ -1,14 +1,19 @@
 import { encode, decode } from "@ipld/dag-cbor";
 
+// Discovery cursors depend on these stores. Bump them together when their format changes.
+export const DISCOVERY_CACHE_VERSION = 8;
+export const discoveryCacheName = (store: string) => `graffiti-discovery-v${DISCOVERY_CACHE_VERSION}-${store}`;
+
 // Safari can discard iframe IndexedDB on exit; its partitioned Cache API persists.
 // Each store stays on this origin and is separate for each embedding website.
 export async function createCache<T>(
-  name: string,
+  store: string,
   codec: {
     encode(value: T): Uint8Array | Promise<Uint8Array>;
     decode(bytes: ArrayBuffer): T;
   } = { encode, decode },
 ) {
+  const name = discoveryCacheName(store);
   const locks = globalThis.navigator?.locks;
   let cache: Cache | undefined;
   if (globalThis.caches && locks) {

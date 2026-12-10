@@ -1,3 +1,4 @@
+import { createInboxAdapters } from "../../../1-services/src/index.js";
 import { decentralizedTestUsers, useCloudflareTestEnvironment } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
 import { inboxUrl, message, cborResponse, queryPage } from "../../../1-services/src/inboxes/custom-cloudflare/tests/inbox-page.js";
 import { afterEach, assert, describe, expect, test, vi } from "vitest";
@@ -12,8 +13,9 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 describe("InboxHistory", async () => {
   useCloudflareTestEnvironment();
   const { inboxEndpoint, token: inboxToken } = decentralizedTestUsers[0];
-  const inboxes = new InboxHistory();
+  const inboxes = new InboxHistory(createInboxAdapters());
   const http = new Inboxes();
+  const send = (endpoint: string, { object, ...body }: { object: GraffitiObjectBase; tags: Uint8Array[]; payload: Uint8Array }) => http.send(endpoint, object, body);
 
   test("send and query", async () => {
     const tags = [randomBytes(), randomBytes()];
@@ -35,15 +37,15 @@ describe("InboxHistory", async () => {
       object,
       tags,
     };
-    const messageId = await http.send(inboxEndpoint, sending);
+    const messageId = await send(inboxEndpoint, sending);
 
-    const iterator = inboxes.query<{}>(inboxEndpoint, tags, {}, { role: "personal", token: inboxToken });
+    const iterator = inboxes.query(inboxEndpoint, tags, {}, { role: "personal", token: inboxToken });
 
     const result = await iterator.next();
     assert(!result.done);
 
     expect(result.value.body.tags).toEqual(tags);
-    expect(result.value.body.object).toEqual(object);
+    expect(result.value.body).toEqual({ tags, payload: metadata });
     expect(result.value.messageId).toEqual(messageId);
 
     const endResult = await iterator.next();
@@ -54,14 +56,14 @@ describe("InboxHistory", async () => {
     const tags = [randomBytes(), randomBytes()];
 
     const nullResult = await inboxes
-      .query<{}>(inboxEndpoint, tags, {}, { role: "personal", token: inboxToken })
+      .query(inboxEndpoint, tags, {}, { role: "personal", token: inboxToken })
       .next();
     assert(nullResult.done);
     const cursor = nullResult.value;
 
     const metadata = randomBytes();
 
-    const messageId = await http.send(inboxEndpoint, {
+    const messageId = await send(inboxEndpoint, {
       object: {
         url: "url:example",
         actor: "did:example",
@@ -101,7 +103,7 @@ describe("InboxHistory", async () => {
     const numSends = 211;
     const sentIds = new Set<string>();
     for (let i = 0; i < numSends; i++) {
-      sentIds.add(await http.send(inboxEndpoint, {
+      sentIds.add(await send(inboxEndpoint, {
         tags,
         payload: randomBytes(),
         object: {
@@ -204,7 +206,7 @@ describe("InboxHistory", async () => {
 class TestInboxHistory extends InboxHistory {
   constructor() {
     // Exercise query locking with a local store standing in for shared storage.
-    super(undefined, async () => ({ ...await createMessageStore(), shared: true }));
+    super(createInboxAdapters(), async () => ({ ...await createMessageStore(), shared: true }));
   }
 
   async prepareCache() {
@@ -227,23 +229,6 @@ describe("InboxHistory unit", () => {
     vi.restoreAllMocks();
   });
 
-  test("rejects a cached object that no longer matches the query schema", async () => {
-    const store = await createMessageStore();
-    const history = new InboxHistory(undefined, async () => store);
-    const fetch = vi.fn(async () => queryPage([message], "next"));
-    vi.stubGlobal("fetch", fetch);
-    const schema = { properties: { actor: { const: message.body.object.actor } } } as const;
-    const read = () => history.query(inboxUrl, message.body.tags, schema, undefined, { refresh: false });
-    const first = read();
-    expect((await first.next()).value).toEqual(message);
-    await first.return("");
-
-    const object = { ...message.body.object, actor: "did:example:other" };
-    vi.spyOn(store, "getMessages").mockResolvedValueOnce([{ ...message, body: { ...message.body, object } }]);
-    await expect(read().next()).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
-    expect(fetch).toHaveBeenCalledTimes(1);
-  });
-
   test.each(["query", "export"] as const)("%s passes fresh pin hints through without caching them", async kind => {
     const first = { ...message, pinnedByMe: true };
     const second = { ...message, messageId: "message-2", pinnedByMe: false };
@@ -252,7 +237,7 @@ describe("InboxHistory unit", () => {
       .mockResolvedValueOnce(queryPage([second], "second"))
       .mockResolvedValueOnce(queryPage([], "third"));
     vi.stubGlobal("fetch", fetch);
-    const history = new InboxHistory();
+    const history = new InboxHistory(createInboxAdapters());
     const stream = () => kind === "query"
       ? history.query(inboxUrl, message.body.tags, {}, { role: "shared", token: "token" })
       : history.export(inboxUrl, "token");
@@ -291,7 +276,7 @@ describe("InboxHistory unit", () => {
           )) as typeof setTimeout,
       );
 
-      const inboxes = new InboxHistory();
+      const inboxes = new InboxHistory(createInboxAdapters());
       const next = inboxes.query(inboxUrl, [], {}).next();
       await expect(next).rejects.toBeInstanceOf(Error);
       if (stage === "request" || stage === "body") await expect(next).rejects.toBe(failure);
@@ -351,7 +336,7 @@ describe("InboxHistory unit", () => {
         .mockResolvedValueOnce(new Response("Cursor expired", { status: 410 }))
         .mockResolvedValueOnce(queryPage([], "after-cleanup"));
       vi.stubGlobal("fetch", fetch);
-      const history = new InboxHistory();
+      const history = new InboxHistory(createInboxAdapters());
       const read = async () => {
         const messages = [];
         const stream = kind === "query"
@@ -369,7 +354,7 @@ describe("InboxHistory unit", () => {
     test("reuses completed queries, including empty results, unless refreshed", async () => {
       const fetch = vi.fn(async () => queryPage([message], "cursor"));
       vi.stubGlobal("fetch", fetch);
-      const inboxes = new InboxHistory();
+      const inboxes = new InboxHistory(createInboxAdapters());
       const read = { refresh: false };
       async function collect(options = read, token = "owner", tags: Uint8Array[] = []) {
         const results = [];
@@ -439,7 +424,7 @@ describe("InboxHistory unit", () => {
         .mockResolvedValueOnce(new Response("stale", { status: 410 }));
       vi.stubGlobal("fetch", fetch);
 
-      const iterator = new InboxHistory().query(inboxUrl, [new Uint8Array([1])], {});
+      const iterator = new InboxHistory(createInboxAdapters()).query(inboxUrl, [new Uint8Array([1])], {});
       expect((await iterator.next()).value).toEqual(message);
       await expect(iterator.next()).rejects.toBeInstanceOf(
         GraffitiErrorCursorExpired,
@@ -489,7 +474,7 @@ describe("InboxHistory unit", () => {
         .mockResolvedValueOnce(queryPage([message], "cursor-1"))
         .mockResolvedValueOnce(queryPage([], "cursor-2"));
       vi.stubGlobal("fetch", fetch);
-      const inboxes = new InboxHistory();
+      const inboxes = new InboxHistory(createInboxAdapters());
       const tags = [new Uint8Array([1])];
 
       const first = inboxes.query(inboxUrl, tags, {});

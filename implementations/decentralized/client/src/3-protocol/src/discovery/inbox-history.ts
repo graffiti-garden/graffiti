@@ -1,23 +1,18 @@
-import type { JSONSchema } from "@graffiti-garden/api";
-import { createInboxAdapters } from "../../../1-services/src/index.js";
+import { GraffitiErrorCursorExpired, type JSONSchema } from "@graffiti-garden/api";
 import {
   type InboxMessage,
   type InboxPage,
   type InboxQuery,
   type PersonalInbox,
 } from "../../../1-services/index.js";
-import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
-import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
+import type { InboxAdapters } from "../../../1-services/src/index.js";
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import {
   type infer as infer_,
   string,
-  strictObject,
-  looseObject,
+  object,
   nonnegative,
   int,
-  boolean,
-  union,
 } from "zod/mini";
 import {
   createMessageStore,
@@ -37,12 +32,12 @@ export interface InboxReadOptions {
 export type InboxAccess = { role: "shared"; token?: string | null } | { role: "personal"; token: string };
 type ReadPage = (query: InboxQuery, signal?: AbortSignal) => Promise<InboxPage>;
 
-type StreamSource<Schema extends JSONSchema> = { options?: InboxReadOptions } & (
+type StreamSource = { options?: InboxReadOptions } & (
   | {
       kind: "query";
       inboxUrl: string;
       tags: Uint8Array[];
-      schema: Schema;
+      schema: JSONSchema;
       inboxToken?: string | null;
       readPage: ReadPage;
     }
@@ -62,7 +57,7 @@ type StreamSource<Schema extends JSONSchema> = { options?: InboxReadOptions } & 
 
 export class InboxHistory {
   constructor(
-    protected readonly inboxes = createInboxAdapters(),
+    protected readonly inboxes: InboxAdapters,
     private readonly openStore: () => Promise<MessageStore> = createMessageStore,
   ) {}
   protected store_: Promise<MessageStore> | null = null;
@@ -107,19 +102,9 @@ export class InboxHistory {
     }
   }
 
-  protected async *messageStreamer<Schema extends JSONSchema>(
-    source: StreamSource<Schema>,
-  ): MessageStream<Schema> {
+  protected async *messageStreamer(source: StreamSource): MessageStream {
     const { inboxUrl, inboxToken } = source;
     const type = source.kind === "export" ? "export" : "query";
-    // Continuations carry their validated schema in the cursor; export uses
-    // the empty schema.
-    const objectSchema = (
-      source.kind === "query"
-        ? source.schema
-        : source.kind === "continue" ? source.cursor.objectSchema : {}
-    ) as Schema;
-    const validator = await compileGraffitiObjectSchema(objectSchema);
     const body = source.kind === "query"
       ? new Uint8Array(dagCborEncode({ tags: source.tags, schema: source.schema }))
       : undefined;
@@ -222,10 +207,6 @@ export class InboxHistory {
               batch = await requestPage(undefined, signal);
             }
 
-            if (!batch.results.every(({ body }) => validator(body.object))) {
-              throw new Error("Server returned data that does not match schema");
-            }
-
             query = await storeQueryPage(store, inboxUrl, messageIdsCacheKey, query, batch);
             const pinnedByMe = new Map<string, boolean>();
             for (const { messageId, pinnedByMe: pinned } of batch.results) {
@@ -284,12 +265,9 @@ export class InboxHistory {
       let consumedPage = false;
       try {
         for (const message of messages) {
-          const object = message.body.object;
-          if (!validator(object)) throw new GraffitiErrorCursorExpired("Cached message no longer matches discovery");
           const pinned = result.pinnedByMe?.get(message.messageId);
           yield {
             ...message,
-            body: { ...message.body, object },
             ...(pinned === undefined ? {} : { pinnedByMe: pinned }),
           };
         }
@@ -303,7 +281,6 @@ export class InboxHistory {
           numSeen,
           version: query.version,
           messageIdsCacheKey,
-          objectSchema,
         };
         return JSON.stringify(outputCursor);
       }
@@ -319,36 +296,36 @@ export class InboxHistory {
     return (query, signal) => inbox.query(endpoint, query, access.token, signal);
   }
 
-  query<Schema extends JSONSchema>(
+  query(
     inboxUrl: string,
     tags: Uint8Array[],
-    objectSchema: Schema,
+    schema: JSONSchema,
     access: InboxAccess = { role: "shared" },
     options?: InboxReadOptions,
-  ): MessageStream<Schema> {
+  ): MessageStream {
     const readPage = this.queryReader(inboxUrl, access);
     // Snapshot the filters so the cache key and the later HTTP request agree.
-    return this.messageStreamer<Schema>({
+    return this.messageStreamer({
       kind: "query",
       inboxUrl,
-      ...structuredClone({ tags, schema: objectSchema }),
+      ...structuredClone({ tags, schema }),
       inboxToken: access.token,
       readPage,
       options,
     });
   }
 
-  continueQuery<Schema extends JSONSchema = {}>(
+  continueQuery(
     inboxUrl: string,
     cursor: string,
     access: InboxAccess = { role: "shared" },
     options?: InboxReadOptions,
-  ): MessageStream<Schema> {
+  ): MessageStream {
     const readPage = this.queryReader(inboxUrl, access);
 
     const decodedCursor = JSON.parse(cursor);
     const parsedCursor = CursorSchema.parse(decodedCursor);
-    return this.messageStreamer<Schema>({
+    return this.messageStreamer({
       kind: "continue",
       inboxUrl,
       cursor: parsedCursor,
@@ -358,9 +335,9 @@ export class InboxHistory {
     });
   }
 
-  export(inboxUrl: string, inboxToken: string): MessageStream<{}> {
+  export(inboxUrl: string, inboxToken: string): MessageStream {
     const inbox = this.inboxes.personal(inboxUrl);
-    return this.messageStreamer<{}>({
+    return this.messageStreamer({
       kind: "export",
       inbox,
       inboxUrl,
@@ -369,16 +346,13 @@ export class InboxHistory {
   }
 }
 
-const CursorSchema = strictObject({
+const CursorSchema = object({
   messageIdsCacheKey: string(),
   version: string(),
   numSeen: int().check(nonnegative()),
-  objectSchema: union([looseObject({}), boolean()]),
 });
 
-export interface MessageStream<
-  Schema extends JSONSchema,
-> extends AsyncGenerator<InboxMessage<Schema>, string> {}
+export type MessageStream = AsyncGenerator<InboxMessage, string>;
 
 async function waitFor(waitTil?: number) {
   if (waitTil !== undefined) {

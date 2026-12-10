@@ -1,6 +1,9 @@
 import type * as API from "../index.js";
 import * as adapters from "../src/index.js";
 
+// Include multi-code-point Unicode in actor and channel fixtures.
+export const randomString = () => `${crypto.randomUUID()}👩🏽‍❤️‍💋‍👩🏻🫱🏼‍🫲🏿`;
+
 interface Fixture<T> {
   create(): T;
   methods: string[];

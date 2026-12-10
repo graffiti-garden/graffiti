@@ -1,10 +1,11 @@
 import { createGraffiti, useProtocolTestEnvironment } from "./environment.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { decode as dagCborDecode, encode as dagCborEncode } from "@ipld/dag-cbor";
+import { readReference } from "../src/inbox-reference.js";
+import { decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { Inboxes } from "../../1-services/src/inboxes/custom-cloudflare/index.js";
 import { decentralizedSharedInbox, decentralizedTestUsers } from "../../1-services/src/common/custom-cloudflare/tests/environment.js";
-import { ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, inboxEndpoint, actor, channel } from "./discovery-fixture.js";
+import { inboxPayload, ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, inboxEndpoint, actor, channel } from "./discovery-fixture.js";
 
 describe("Deleted announcement cleanup", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -38,7 +39,7 @@ describe("Deleted announcement cleanup", () => {
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement(mode);
     original.message.pinnedByMe = mode !== "unpinned";
-    if (mode === "invalid") original.message.body.object.value = { forged: true };
+    if (mode === "invalid") original.bytes[original.bytes.length - 1] ^= 1;
     serveMessages(graffiti, [original.message]);
     if (mode !== "anonymous") mockSession(graffiti);
     const read = vi.spyOn(graffiti.services.buckets, "get");
@@ -62,7 +63,7 @@ describe("Deleted announcement cleanup", () => {
     const unpin = vi.spyOn(graffiti.inboxService, "unpin").mockRejectedValueOnce(new TypeError("Offline"));
     const first = await collectDiscovery(graffiti.discover([channel], {}, { actor }));
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([
-      { messageId: "hint", body: { ...original.message.body, payload: dagCborEncode({ d: true }) } },
+      { messageId: "hint", body: { ...original.message.body, payload: inboxPayload(original.message.body.object, { d: true }) } },
     ]));
     read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
     const deleted = await collectDiscovery(graffiti.continueDiscover(first.cursor, { actor }));
@@ -170,7 +171,7 @@ describe("Deleted announcement cleanup with server", () => {
     // Both new deletion hints remain unpinned; neither refers to an old entry ID.
     const hints = after.filter(row => {
       const bytes = dagCborDecode<Uint8Array>(new Uint8Array(row.metadata));
-      return dagCborDecode<Record<string, unknown>>(bytes).d === true;
+      return dagCborDecode<Record<string, unknown>>(readReference(bytes).metadata).d === true;
     });
     expect(hints).toHaveLength(2);
     expect(hints.every(row => row.sponsor === null)).toBe(true);

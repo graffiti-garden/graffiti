@@ -19,6 +19,7 @@ describe("Inbox retention", () => {
     tags: [tag], payload: new Uint8Array(),
     object: { url: `graffiti:${crypto.randomUUID()}`, actor: owner.actor, channels: [], value: {} },
   });
+  const sendMessage = (endpoint: string, { object, ...body }: ReturnType<typeof message>) => inboxes.send(endpoint, object, body);
   const request = (endpoint: string, body: unknown, token?: string) => fetch(`${endpoint}/query`, {
     method: "POST", headers: { "Content-Type": "application/cbor", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: dagCborEncode(body).slice(),
@@ -92,12 +93,12 @@ describe("Inbox retention", () => {
     }
   });
 
-  test("distinguishes byte strings from JSON records and preserves them in exports", async () => {
+  test("distinguishes indexed byte strings from JSON records and exports the opaque payload", async () => {
     const tag = crypto.getRandomValues(new Uint8Array(32));
     const send = (data: object) => {
       const entry = message(tag);
       entry.object.value = { data };
-      return inboxes.send(owner.inboxEndpoint, entry);
+      return sendMessage(owner.inboxEndpoint, entry);
     };
     const emptyRecord = await send({});
     const record = await send({ "0": 255, size: 1 });
@@ -114,9 +115,9 @@ describe("Inbox retention", () => {
       page = await inboxes.export(owner.inboxEndpoint, owner.token, page.cursor);
     }
     const exported = page.results.find(result => result.messageId === bytes);
-    for (const blob of [results[1].body.object.value.data, exported?.body.object.value.data]) {
-      assert(blob instanceof Blob);
-      expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(255));
+    for (const entry of [results[1], exported]) {
+      assert(entry);
+      expect(entry.body).toEqual({ tags: [tag], payload: new Uint8Array() });
     }
     const records = await matching({ not: GraffitiBytesJSONSchema });
     expect(records.results.map(result => result.messageId)).toEqual([emptyRecord, record]);
@@ -128,8 +129,8 @@ describe("Inbox retention", () => {
     const personal = message();
     const recent = message();
     const ids = await Promise.all([
-      inboxes.send(decentralizedSharedInbox, shared), inboxes.send(decentralizedSharedInbox, pinned),
-      inboxes.send(owner.inboxEndpoint, personal), inboxes.send(decentralizedSharedInbox, recent),
+      sendMessage(decentralizedSharedInbox, shared), sendMessage(decentralizedSharedInbox, pinned),
+      sendMessage(owner.inboxEndpoint, personal), sendMessage(decentralizedSharedInbox, recent),
     ]);
     await inboxes.pin(decentralizedSharedInbox, [ids[1]], owner.token);
     await inboxes.pin(decentralizedSharedInbox, [ids[1]], other.token);
@@ -171,7 +172,7 @@ describe("Inbox retention", () => {
 
   test("a live duplicate retains its arrival deadline; an expired resend receives a new ID and position", async () => {
     const sending = message();
-    const first = await inboxes.send(decentralizedSharedInbox, sending);
+    const first = await sendMessage(decentralizedSharedInbox, sending);
     const db = await environment.database();
     const row = () => db.prepare("SELECT message_seq, created_at FROM inbox_messages WHERE message_id = ?")
       .bind(first).first<{ message_seq: number; created_at: number }>();
@@ -180,12 +181,12 @@ describe("Inbox retention", () => {
     // A duplicate should not advance AUTOINCREMENT just to discard the insert.
     const sequence = () => db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'inbox_messages'").first<number>("seq");
     const beforeSequence = await sequence();
-    expect(await inboxes.send(decentralizedSharedInbox, sending)).toBe(first);
+    expect(await sendMessage(decentralizedSharedInbox, sending)).toBe(first);
     expect(await row()).toEqual(before);
     expect(await sequence()).toBe(beforeSequence);
     const initial = await query(decentralizedSharedInbox, { tags: sending.tags, schema: {} });
     await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(first).run();
-    const replacement = await inboxes.send(decentralizedSharedInbox, sending);
+    const replacement = await sendMessage(decentralizedSharedInbox, sending);
     expect(replacement).not.toBe(first);
     const cursor = encodeCursor({ ...decodeCursor(initial.cursor), waitTil: 0 });
     expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.messageId)).toEqual([replacement]);
@@ -199,7 +200,7 @@ describe("Inbox retention", () => {
     const db = await environment.database();
     for (const tags of [[], manyTags]) {
       const sending = { ...message(), tags };
-      const id = await inboxes.send(decentralizedSharedInbox, sending);
+      const id = await sendMessage(decentralizedSharedInbox, sending);
       const indexed = async () => (await db.prepare(`
           SELECT lower(hex(t.tag)) AS tag FROM inbox_message_tags t
           JOIN inbox_messages m ON m.message_seq = t.message_seq
@@ -215,26 +216,26 @@ describe("Inbox retention", () => {
           .bind(tags[0], id).run();
         expect(await indexed()).toHaveLength(tags.length - 1);
       }
-      expect(await inboxes.send(decentralizedSharedInbox, sending)).toBe(id);
+      expect(await sendMessage(decentralizedSharedInbox, sending)).toBe(id);
       expect(await indexed()).toEqual(expected);
     }
   });
 
   test("garbage collection cannot reuse the highest cursor position", async () => {
     const sending = message();
-    const id = await inboxes.send(decentralizedSharedInbox, sending);
+    const id = await sendMessage(decentralizedSharedInbox, sending);
     const db = await environment.database();
     const old = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?").bind(id).first<{ message_seq: number }>();
     await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(id).run();
     await environment.collectExpiredMessages();
-    const next = await inboxes.send(decentralizedSharedInbox, message(sending.tags[0]));
+    const next = await sendMessage(decentralizedSharedInbox, message(sending.tags[0]));
     const current = await db.prepare("SELECT message_seq FROM inbox_messages WHERE message_id = ?").bind(next).first<{ message_seq: number }>();
     expect(current!.message_seq).toBeGreaterThan(old!.message_seq);
   });
 
   test("renews the cursor only when a paged scan catches up", async () => {
     const tag = crypto.getRandomValues(new Uint8Array(32));
-    await Promise.all(Array.from({ length: 112 }, () => inboxes.send(decentralizedSharedInbox, message(tag))));
+    await Promise.all(Array.from({ length: 112 }, () => sendMessage(decentralizedSharedInbox, message(tag))));
     const first = await query(decentralizedSharedInbox, { tags: [tag], schema: {} });
     expect(first.hasMore).toBe(true);
     const oldAnchor = Date.now() - 24 * 60 * 60 * 1000;
@@ -257,14 +258,14 @@ describe("Inbox retention", () => {
     await db.prepare(`CREATE TRIGGER reject_test_tag BEFORE INSERT ON inbox_message_tags
         WHEN NEW.tag = X'${hexTag}' BEGIN SELECT RAISE(ABORT, 'Test index failure'); END`).run();
     try {
-      await expect(inboxes.send(decentralizedSharedInbox, sending)).rejects.toThrow();
+      await expect(sendMessage(decentralizedSharedInbox, sending)).rejects.toThrow();
       expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE object_cbor = ?").bind(dagCborEncode(sending.object)).first()).toBeNull();
       expect(await db.prepare("SELECT message_seq FROM inbox_message_tags WHERE tag = ?")
         .bind(sending.tags[0]).first()).toBeNull();
     } finally {
       await db.prepare("DROP TRIGGER reject_test_tag").run();
     }
-    const id = await inboxes.send(decentralizedSharedInbox, sending);
+    const id = await sendMessage(decentralizedSharedInbox, sending);
     expect((await query(decentralizedSharedInbox, { tags: sending.tags, schema: {} })).results.map((m) => m.messageId)).toEqual([id]);
   });
 });

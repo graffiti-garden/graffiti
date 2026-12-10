@@ -17,9 +17,9 @@ describe("Read caching", () => {
     const cached = await reader.get<{}>(posted, {});
 
     const originalSend = Inboxes.prototype.send;
-    const send = vi.spyOn(Inboxes.prototype, "send").mockImplementation(async function (this: Inboxes, endpoint, message) {
+    const send = vi.spyOn(Inboxes.prototype, "send").mockImplementation(async function (this: Inboxes, endpoint, index, message) {
       if (endpoint === decentralizedSharedInbox) throw new TypeError("Deletion announcement offline");
-      return originalSend.call(this, endpoint, message);
+      return originalSend.call(this, endpoint, index, message);
     });
     try {
       // Storage is deleted. Only the author's own inbox receives the hint;
@@ -156,7 +156,7 @@ describe("Read caching", () => {
       await writer.getMedia(url, {}, { session: owner });
       // Dropping query history must leave shared payloads available to
       // verified getters, even in another instance.
-      caches("graffiti-inbox-queries-v3").entries.clear();
+      caches("protocol-queries").entries.clear();
       const calls: { url: string; cache?: RequestCache }[] = [];
       globalThis.fetch = (input, init) => {
         calls.push({ url: String(input), cache: init?.cache });

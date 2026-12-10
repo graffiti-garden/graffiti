@@ -4,10 +4,6 @@ import {
   ChannelAttestations,
   CHANNEL_ATTESTATION_METHOD_SHA256_ED25519 as method,
 } from "../index.js";
-import { ObjectEncoding } from "../../../../../3-protocol/src/object-encoding.js";
-import { StringEncoder } from "../../../string-encoding/base64url/index.js";
-import { ContentAddresses } from "../../../content-addresses/sha256/index.js";
-import { AllowedAttestations } from "../../../allowed-attestations/hmac-sha256/index.js";
 
 // Copy the real ESM exports so these tests can spy on verification.
 vi.mock("@noble/ed25519", async (importOriginal) => ({
@@ -37,6 +33,8 @@ describe("Channel Attestation Cache Tests", () => {
         ),
       ),
     ).toEqual(Array(30).fill(true));
+    const again = await attestations.attest(method, actor, "fixture-channel");
+    expect(await attestations.validate(again.attestation, actor, again.channelPublicId)).toBe(true);
     expect(ed25519.verifyAsync).toHaveBeenCalledTimes(1);
     for (const [s, a, k] of [
       [sig, actor + "-other", key],
@@ -170,67 +168,5 @@ describe("Channel Attestation Cache Tests", () => {
       await attestations.validate(x.attestation, actor, x.channelPublicId),
     ).toBe(true);
     expect(ed25519.verifyAsync).toHaveBeenCalledTimes(1026);
-  });
-
-  test("still validates current object bytes, value, channels and private recipients", async () => {
-    const attestations = new ChannelAttestations();
-    const encoding = new ObjectEncoding({
-      channelAttestations: attestations,
-      stringEncoder: new StringEncoder(),
-      contentAddresses: new ContentAddresses(),
-      allowedAttestations: new AllowedAttestations(),
-    });
-    const result = await encoding.encode(
-      {
-        value: { text: "fixture" },
-        channels: ["fixture"],
-        allowed: ["did:example:recipient"],
-      },
-      actor,
-    );
-    const privateInfo = {
-      recipient: "did:example:recipient",
-      allowedTicket: result.allowedTickets![0],
-      allowedIndex: 0,
-    };
-    const validate = (
-      object = result.object,
-      bytes = result.objectBytes,
-      info = privateInfo,
-    ) => encoding.validate(object, result.tags, bytes, info);
-    await validate();
-    await validate();
-    expect(ed25519.verifyAsync).toHaveBeenCalledTimes(1);
-    await expect(
-      validate({ ...result.object, value: { text: "changed" } }),
-    ).rejects.toThrow("Object value does not match storage value");
-    const altered = new Uint8Array(result.objectBytes);
-    altered[altered.length - 1] ^= 1;
-    await expect(validate(result.object, altered)).rejects.toThrow(
-      "Content address is invalid",
-    );
-    await expect(
-      validate({ ...result.object, channels: ["stale-or-renamed-channel"] }),
-    ).rejects.toThrow("Channel public id does not match expected");
-    await expect(
-      validate(result.object, result.objectBytes, {
-        ...privateInfo,
-        recipient: "did:example:other",
-      }),
-    ).rejects.toThrow();
-    const badTicket = new Uint8Array(privateInfo.allowedTicket);
-    badTicket[0] ^= 1;
-    await expect(
-      validate(result.object, result.objectBytes, {
-        ...privateInfo,
-        allowedTicket: badTicket,
-      }),
-    ).rejects.toThrow();
-    const next = await encoding.encode(
-      { value: { text: "new current value" }, channels: ["fixture"] },
-      actor,
-    );
-    await encoding.validate(next.object, next.tags, next.objectBytes);
-    expect(ed25519.verifyAsync).toHaveBeenCalledTimes(1);
   });
 });

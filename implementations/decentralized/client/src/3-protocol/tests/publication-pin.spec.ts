@@ -1,5 +1,6 @@
 import { createGraffiti, useProtocolTestEnvironment } from "./environment.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { decode } from "@ipld/dag-cbor";
 import { GraffitiDecentralized } from "../src/graffiti.js";
 import { Inboxes } from "../../1-services/src/inboxes/custom-cloudflare/index.js";
 import { decentralizedTestUsers } from "../../1-services/src/common/custom-cloudflare/tests/environment.js";
@@ -34,6 +35,17 @@ function setup() {
 
 describe("Publication pins", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  test("sends the object URL and stored byte length to each inbox", async () => {
+    const { graffiti, send, put } = setup();
+    const object = await graffiti.post<{}>({ value: {}, channels: [] }, { actor });
+    expect(send.mock.calls.map(([endpoint]) => endpoint).sort()).toEqual([personal, shared].sort());
+    const size = put.mock.calls[0][2].byteLength;
+    for (const [, , body] of send.mock.calls) {
+      expect(body).not.toHaveProperty("objectUrl");
+      expect(decode(body.payload)).toMatchObject({ objectUrl: object.url, size });
+    }
+  });
 
   test("waits for both shared and personal pins before publishing", async () => {
     const { graffiti, pin, unpin, remove } = setup();
@@ -111,7 +123,7 @@ describe("Publication pins", () => {
     });
     vi.spyOn(console, "error").mockImplementation(() => {});
     await expect(graffiti.post({ value: {}, channels: [], allowed: [recipient] }, { actor })).resolves.toMatchObject({ actor });
-    expect(send).toHaveBeenCalledWith(inbox, expect.any(Object));
+    expect(send).toHaveBeenCalledWith(inbox, expect.objectContaining({ channels: [], allowed: [recipient] }), expect.any(Object));
     expect(pin.mock.calls).toEqual([[personal, [personal], "token"]]);
   });
 });

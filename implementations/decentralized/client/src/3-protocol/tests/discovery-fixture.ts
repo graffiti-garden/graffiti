@@ -1,15 +1,19 @@
-import { compactInboxMessage } from "../../1-services/src/inboxes/compact.js";
-import type { GraffitiObjectStream } from "@graffiti-garden/api";
+import type { GraffitiObjectBase, GraffitiObjectStream } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { vi } from "vitest";
-import type { InboxMessage } from "../../1-services/index.js";
+import { compactInboxMessage, type IndexedInboxMessage } from "../../1-services/src/inboxes/custom-cloudflare/tests/inbox-page.js";
 import { GraffitiDecentralized } from "../src/graffiti.js";
+import { referencePayload } from "../src/inbox-reference.js";
 import { RECORD_KIND_KEY, type RecordKind } from "../src/object-encoding.js";
 
 export const inboxEndpoint = "https://example.test/inbox";
 export const channel = "discovery-errors";
 export const bucketEndpoint = "https://example.test/bucket";
 export const actor = "did:web:example.test";
+export function inboxPayload(object: GraffitiObjectBase, metadata: object) {
+  return referencePayload(object, dagCborEncode(metadata));
+}
+
 class CursorGraffiti extends GraffitiDecentralized {
   get inboxService() { return this.inboxes.personal(inboxEndpoint); }
   get history() { return this.inboxHistory; }
@@ -22,9 +26,9 @@ export class ValidationGraffiti extends CursorGraffiti {
   }
   async announcement(id: string, kind?: RecordKind) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { text: id }, channels: [channel] }, actor, kind);
-    const message: InboxMessage<{}> = {
+    const message: IndexedInboxMessage = {
       messageId: id,
-      body: { object: encoded.object, tags: encoded.tags, payload: dagCborEncode({
+      body: { object: encoded.object, tags: encoded.tags, payload: inboxPayload(encoded.object, {
         k: id, ...(kind === undefined ? {} : { [RECORD_KIND_KEY]: kind }),
       }) },
     };
@@ -32,13 +36,13 @@ export class ValidationGraffiti extends CursorGraffiti {
   }
 }
 
-export function inboxPage(messages: InboxMessage<{}>[]) {
+export function inboxPage(messages: IndexedInboxMessage[]) {
   return new Response(new Uint8Array(dagCborEncode({
     results: messages.map(compactInboxMessage), cursor: "after-messages", hasMore: false,
   })));
 }
 
-export function serveMessages(graffiti: ValidationGraffiti, messages: InboxMessage<{}>[]) {
+export function serveMessages(graffiti: ValidationGraffiti, messages: IndexedInboxMessage[]) {
   vi.spyOn(graffiti.services.dids, "resolve").mockResolvedValue({
     id: actor,
     service: [{ id: "#graffitiStorageBucket", type: "GraffitiStorageBucket", serviceEndpoint: bucketEndpoint }],

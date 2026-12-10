@@ -6,11 +6,6 @@ import { verifyHTTPSEndpoint } from "./common/custom-cloudflare/http.js";
 export { Authorization } from "./auth/oauth2/index.js";
 export { DecentralizedIdentifiers } from "./dids/did-web-plc/index.js";
 
-export interface InboxAdapters {
-  shared(endpoint: string): SharedInbox;
-  personal(endpoint: string): PersonalInbox;
-}
-
 function httpsAdapter<T>(adapter: T): (endpoint: string) => T {
   return endpoint => {
     verifyHTTPSEndpoint(endpoint);
@@ -20,6 +15,11 @@ function httpsAdapter<T>(adapter: T): (endpoint: string) => T {
 
 export function createStorageBucketAdapter(): (endpoint: string) => StorageBuckets {
   return httpsAdapter(new CloudflareStorageBuckets());
+}
+
+export interface InboxAdapters {
+  shared(endpoint: string): SharedInbox;
+  personal(endpoint: string): PersonalInbox;
 }
 
 export function createInboxAdapters(): InboxAdapters {

@@ -1,6 +1,5 @@
-import { channelAttestationsFixtures } from "./fixtures.js";
+import { channelAttestationsFixtures, randomString } from "./fixtures.js";
 import { describe, expect, test } from "vitest";
-import { randomString } from "@graffiti-garden/api/tests";
 
 describe.each(channelAttestationsFixtures)("Channel Attestation Tests ($methods)", ({ create, methods }) => {
   const channelAttestations = create();

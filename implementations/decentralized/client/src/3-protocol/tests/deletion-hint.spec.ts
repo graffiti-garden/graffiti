@@ -1,11 +1,10 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound } from "@graffiti-garden/api";
-import { ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, inboxEndpoint, channel } from "./discovery-fixture.js";
-import type { InboxMessage } from "../../1-services/index.js";
+import { inboxPayload, ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, inboxEndpoint, channel } from "./discovery-fixture.js";
+import type { IndexedInboxMessage } from "../../1-services/src/inboxes/custom-cloudflare/tests/inbox-page.js";
 
-function hint(message: InboxMessage<{}>): InboxMessage<{}> {
-  return { messageId: "hint", body: { ...message.body, payload: dagCborEncode({ d: true }), object: { ...message.body.object, value: { forged: true } } } };
+function hint(message: IndexedInboxMessage): IndexedInboxMessage {
+  return { messageId: "hint", body: { ...message.body, payload: inboxPayload(message.body.object, { d: true }), object: { ...message.body.object, value: { forged: true } } } };
 }
 
 describe("Verified deletion hints", () => {
@@ -19,7 +18,7 @@ describe("Verified deletion hints", () => {
     const original = await graffiti.announcement("original");
     // The migration removed these fields. An old announcement must no longer
     // be accepted as either an ordinary object or a deletion hint.
-    original.message.body.payload = dagCborEncode({ k: "original", ...metadata });
+    original.message.body.payload = inboxPayload(original.message.body.object, { k: "original", ...metadata });
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get");
     expect((await collectDiscovery(graffiti.discover([channel], {}))).entries)
@@ -44,7 +43,6 @@ describe("Verified deletion hints", () => {
     const first = await collectDiscovery(graffiti.discover([channel], {}));
     const forged = structuredClone(original.message);
     forged.messageId = "forged";
-    forged.body.object.actor = "did:web:attacker.test";
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([forged]));
     read.mockRejectedValueOnce(new GraffitiErrorNotFound("Not here"));
     expect((await collectDiscovery(graffiti.continueDiscover(first.cursor))).entries).toEqual([]);
@@ -61,7 +59,7 @@ describe("Verified deletion hints", () => {
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const first = await collectDiscovery(graffiti.discover([channel], {}));
-    const rotated = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
+    const rotated = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: inboxPayload(original.message.body.object, { k: "rotated" }) } };
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message), rotated]));
     read.mockImplementation(async (_endpoint, key) => {
       if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
@@ -147,8 +145,9 @@ describe("Verified deletion hints", () => {
   test("uses a matching original when an earlier verified copy omits channels", async () => {
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("original");
+    const maskedObject = { ...original.message.body.object, channels: [] };
     const masked = { ...original.message, messageId: "masked", body: {
-      ...original.message.body, object: { ...original.message.body.object, channels: [] },
+      ...original.message.body, object: maskedObject, payload: inboxPayload(maskedObject, { k: "original" }),
     } };
     // Learn a masked copy first, as a shared inbox would provide.
     serveMessages(graffiti, [masked]);
@@ -197,7 +196,7 @@ describe("Verified deletion hints", () => {
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const initial = await collectDiscovery(graffiti.discover([channel], {}));
-    const rotated: InboxMessage<{}> = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
+    const rotated: IndexedInboxMessage = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: inboxPayload(original.message.body.object, { k: "rotated" }) } };
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([hint(original.message), rotated]));
     read.mockImplementation(async (_endpoint, key) => {
       if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
@@ -212,7 +211,7 @@ describe("Verified deletion hints", () => {
   test.each([false, true])("refresh keeps a live rotated key when the old key is gone (reverse order: %s)", async (reverse) => {
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("original");
-    const rotated = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
+    const rotated = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: inboxPayload(original.message.body.object, { k: "rotated" }) } };
     serveMessages(graffiti, reverse ? [rotated, original.message] : [original.message, rotated]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     await graffiti.get<{}>(original.message.body.object.url, {});
@@ -250,7 +249,7 @@ describe("Verified deletion hints", () => {
     serveMessages(graffiti, [original.message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(original.bytes);
     const initial = await collectDiscovery(graffiti.discover([channel], {}));
-    const rotated: InboxMessage<{}> = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
+    const rotated: IndexedInboxMessage = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: inboxPayload(original.message.body.object, { k: "rotated" }) } };
 
     // One discovery starts checking the old key. A different query learns
     // and verifies the replacement while that storage response is pending.
@@ -278,7 +277,7 @@ describe("Verified deletion hints", () => {
     const original = await graffiti.announcement("original");
     serveMessages(graffiti, [original.message]);
     let rotating = false;
-    const rotated: InboxMessage<{}> = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: dagCborEncode({ k: "rotated" }) } };
+    const rotated: IndexedInboxMessage = { ...original.message, messageId: "rotated", body: { ...original.message.body, payload: inboxPayload(original.message.body.object, { k: "rotated" }) } };
     vi.mocked(fetch).mockImplementation(async (url) => inboxPage(String(url) === `${inboxEndpoint}/query`
       ? [rotating ? hint(original.message) : original.message] : rotating ? [rotated] : []));
     let release!: (bytes: Uint8Array) => void;

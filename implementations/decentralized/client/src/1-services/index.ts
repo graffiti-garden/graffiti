@@ -1,4 +1,4 @@
-import type { GraffitiObject, JSONSchema } from "@graffiti-garden/api";
+import type { GraffitiObject, GraffitiObjectBase, JSONSchema } from "@graffiti-garden/api";
 import type { DIDDocument } from "did-resolver";
 import {
   type infer as infer_,
@@ -69,13 +69,12 @@ export type InboxQuery = { tags: Uint8Array[]; schema: JSONSchema } | { cursor: 
 
 export interface InboxMessageBody {
   tags: Uint8Array[];
-  object: GraffitiObject<{}>;
   payload: Uint8Array;
 }
 
-export interface InboxMessage<Schema extends JSONSchema = {}> {
+export interface InboxMessage {
   messageId: string;
-  body: InboxMessageBody & { object: GraffitiObject<Schema> };
+  body: InboxMessageBody;
   /** Whether the querying account has pinned this message, when known. */
   pinnedByMe?: boolean;
 }
@@ -89,7 +88,7 @@ export interface InboxPage {
 
 interface Inbox {
   getAuthorizationEndpoint(endpoint: string): Promise<string>;
-  send(endpoint: string, message: InboxMessageBody): Promise<string>;
+  send(endpoint: string, index: GraffitiObjectBase, message: InboxMessageBody): Promise<string>;
   pin(endpoint: string, ids: string[], token: string): Promise<void>;
   unpin(endpoint: string, ids: string[], token: string): Promise<void>;
 }

@@ -5,17 +5,14 @@ import type {
   GraffitiObjectBase,
   GraffitiPostObject,
 } from "@graffiti-garden/api";
-import { isPostedObject, graffitiToCBOR, cloneGraffitiData, objectSize } from "@graffiti-garden/api/utilities";
+import { byteArraysToBlobs, isPostedObject, graffitiToCBOR, cloneGraffitiData, objectSize } from "@graffiti-garden/api/utilities";
 import type { AllowedAttestations, ChannelAttestations, ContentAddresses, StringEncoder } from "../../2-primitives/index.js";
 import {
   ALLOWED_ATTESTATION_METHOD_HMAC_SHA256, CHANNEL_ATTESTATION_METHOD_SHA256_ED25519,
   CONTENT_ADDRESS_METHOD_SHA256, STRING_ENCODER_METHOD_BASE64URL,
 } from "../../2-primitives/src/index.js";
 import { randomBytes } from "@noble/hashes/utils.js";
-import {
-  encode as dagCborEncode,
-  decode as dagCborDecode,
-} from "@ipld/dag-cbor";
+import { decode as dagCborDecode } from "@ipld/dag-cbor";
 import {
   type infer as infer_,
   array,
@@ -154,8 +151,8 @@ export class ObjectEncoding {
     };
   }
 
-  async validate(
-    object: GraffitiObjectBase,
+  async decode(
+    object: Omit<GraffitiObjectBase, "value">,
     tags: Uint8Array[],
     objectBytes: Uint8Array,
     privateObjectInfo?:
@@ -168,7 +165,7 @@ export class ObjectEncoding {
           allowedTickets: Uint8Array[];
         },
     kind?: RecordKind,
-  ): Promise<void> {
+  ): Promise<GraffitiObject<{}>> {
     if (objectBytes.byteLength > MAX_OBJECT_SIZE_BYTES) {
       throw new Error("Object is too big");
     }
@@ -207,23 +204,13 @@ export class ObjectEncoding {
     // back to a javascript object
     const objectDataUnknown = dagCborDecode(objectBytes);
     const objectData = ObjectDataSchema.parse(objectDataUnknown);
-    // The inbox copy must agree with the stored record, just like its value.
+    // The announcement and stored record must agree on the kind.
     if (objectData[RECORD_KIND_KEY] !== kind) throw new Error("Record kind does not match storage value");
 
     // And extract the values
     const value = objectData[VALUE_PROPERTY];
     const channelAttestations = objectData[CHANNEL_ATTESTATIONS_PROPERTY];
     const allowedAttestations = objectData[ALLOWED_ATTESTATIONS_PROPERTY];
-
-    // Validate that the object's value matches
-    const valueBytes = dagCborEncode(value);
-    const expectedValueBytes = await graffitiToCBOR(object.value, { maxBytes: MAX_OBJECT_SIZE_BYTES });
-    if (
-      valueBytes.length !== expectedValueBytes.length ||
-      !valueBytes.every((b, i) => b === expectedValueBytes[i])
-    ) {
-      throw new Error("Object value does not match storage value");
-    }
 
     // Validate the object's channels
     if (channelAttestations.length !== channelPublicIds.length) {
@@ -324,6 +311,7 @@ export class ObjectEncoding {
     } else if (allowedAttestations) {
       throw new Error("Object is private but no recipient info provided");
     }
+    return { ...object, value: byteArraysToBlobs(value) };
   }
 
   sizeOf: Graffiti["sizeOf"] = async (object, session) => {

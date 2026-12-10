@@ -17,17 +17,17 @@ async function finishDiscovery(stream: GraffitiObjectStream<{}>) {
 describe("Discovery cursors", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  test.each(["discovery", "inbox checkpoint"])("expires a pre-migration %s cursor", async (level) => {
+  test.each(["discovery", "inbox checkpoint"])("expires a %s cursor from the previous cache version", async (level) => {
     const graffiti = new CursorGraffiti({ defaultInboxEndpoints: [inboxEndpoint] });
     const query = vi.spyOn(graffiti.inboxService, "query")
       .mockImplementation(async function* () { return "completed"; });
     const continueQuery = vi.spyOn(graffiti.inboxService, "continueQuery");
     const cursor = JSON.parse(await finishDiscovery(graffiti.discover([channel], {})));
-    // Both layers can retain progress tied to the old announcement IDs.
-    if (level === "discovery") cursor.protocol = 4;
+    // Both layers refer to progress saved in the previous cache.
+    if (level === "discovery") cursor.protocol = 5;
     else {
       const checkpoint = JSON.parse(cursor.cursors[inboxEndpoint]);
-      cursor.cursors[inboxEndpoint] = JSON.stringify({ ...checkpoint, version: 4 });
+      cursor.cursors[inboxEndpoint] = JSON.stringify({ ...checkpoint, version: 5 });
     }
     query.mockClear();
     await expect(finishDiscovery(graffiti.continueDiscover(JSON.stringify(cursor), { refresh: false })))

@@ -1,10 +1,10 @@
-import { afterEach, assert, beforeEach, describe, expect, test, vi } from "vitest";
-import { encode } from "@ipld/dag-cbor";
+import { decode } from "@ipld/dag-cbor";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
 import { mockCacheStorage } from "./mock-cache-storage.js";
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import {
   createMessageStore,
-  encodeMessageBody,
   replayQuery,
   storeQueryPage,
   type MessageStore,
@@ -21,12 +21,6 @@ function message(index: number): InboxMessage {
     body: {
       tags: [new Uint8Array([index % 256])],
       payload: new Uint8Array([1, 2, 3]),
-      object: {
-        url: `https://example.test/object/${index}`,
-        actor: "did:example:test",
-        channels: ["test"],
-        value: { index },
-      },
     },
   };
 }
@@ -75,21 +69,13 @@ describe("Inbox cache replay", () => {
     await expect(replayQuery(store, inboxUrl, queryKey, query)).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
   });
 
-  test("preserves v3 message records and the bytes used for verification", async () => {
+  test("persists only the reference and opaque payload", async () => {
     const store = await createMessageStore();
-    const cache = caches("graffiti-inbox-messages-v3");
     const entry = message(1);
-    const { tags, object, payload } = entry.body;
-    const legacyBody = { t: tags, o: object, m: payload };
-    const legacyBytes = encode({ id: entry.messageId, m: legacyBody }).slice();
-
-    await store.setMessages(inboxUrl, [{ ...entry, pinnedByMe: true }]);
-    const [[key, written]] = cache.put.mock.calls;
-    expect(new Uint8Array(await written.arrayBuffer())).toEqual(legacyBytes);
-    expect(await encodeMessageBody(entry.body)).toEqual(encode(legacyBody));
-
-    await cache.put(key, new Response(legacyBytes));
+    await store.setMessages(inboxUrl, [entry]);
     expect(await store.getMessage(inboxUrl, entry.messageId)).toEqual(entry);
+    const [written] = caches("protocol-messages").entries.values();
+    expect(decode(await written.arrayBuffer())).toEqual(entry);
   });
 
   test("does not retain account-specific pin state in the shared message cache", async () => {
@@ -112,7 +98,7 @@ describe("Inbox cache replay", () => {
     const query = await seed(store, 129);
     const result = await replayQuery(store, inboxUrl, queryKey, query);
     result[128].body.payload[0] = 99;
-    result[128].body.object.value.index = -1;
+    result[128].body.tags[0][0] = 99;
     expect((await replayQuery(store, inboxUrl, queryKey, query))[128]).toEqual(
       message(128),
     );
@@ -122,20 +108,18 @@ describe("Inbox cache replay", () => {
     if (storage === "memory") vi.stubGlobal("caches", undefined);
     const store = await createMessageStore();
     const original = message(0);
-    original.body.object.value.data = new Blob([Uint8Array.of(1)]);
+    original.body.payload = Uint8Array.of(1);
     await storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [original], cursor: "server-cursor", hasMore: false,
     });
     // Expiring a query must not erase a message still referenced by Graffiti.
     await store.deleteQuery(queryKey);
     const cached = await store.getMessage(inboxUrl, original.messageId);
-    const blob = cached?.body.object.value.data;
-    assert(blob instanceof Blob);
-    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(1));
+    expect(cached?.body.payload).toEqual(Uint8Array.of(1));
     // Repeating the same immutable announcement is harmless.
     await store.setMessages(inboxUrl, [structuredClone(original)]);
     const changed = message(0);
-    changed.body.object.value.data = new Blob([Uint8Array.of(2)]);
+    changed.body.payload = Uint8Array.of(2);
     await expect(storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [changed], cursor: "changed-body", hasMore: false,
     })).rejects.toThrow("Inbox changed an existing announcement");
@@ -170,7 +154,7 @@ describe("Inbox cache replay", () => {
   test("rejects failed reads without partial results", async () => {
     const store = await createMessageStore();
     const query = await seed(store, 129);
-    caches("graffiti-inbox-messages-v3").match.mockRejectedValueOnce(new DOMException("Read failed", "AbortError"));
+    caches("protocol-messages").match.mockRejectedValueOnce(new DOMException("Read failed", "AbortError"));
 
     await expect(replayQuery(store, inboxUrl, queryKey, query)).rejects.toMatchObject({
       name: "AbortError",
@@ -182,7 +166,7 @@ describe("Inbox cache replay", () => {
     const store = await createMessageStore();
     const previous = await seed(store, 1);
     const page = { results: [message(1), message(2)], cursor: "next-page", hasMore: false };
-    const cache = caches("graffiti-inbox-messages-v3");
+    const cache = caches("protocol-messages");
     cache.put.mockRejectedValueOnce(
       new DOMException("Cache full", "QuotaExceededError"),
     );

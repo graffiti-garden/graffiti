@@ -1,4 +1,5 @@
 import { vi } from "vitest";
+import { discoveryCacheName } from "../../src/discovery/cache.js";
 
 // Only the Cache methods used by discovery are needed here. The tests use
 // Node's native Web Locks; browser checks exercise the real Cache API too.
@@ -19,5 +20,5 @@ export function mockCacheStorage() {
     return cache;
   };
   vi.stubGlobal("caches", { open: vi.fn(async (name: string) => store(name)) });
-  return store;
+  return (name: string) => store(discoveryCacheName(name));
 }

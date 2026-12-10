@@ -3,7 +3,7 @@ import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { decode as dagCborDecode } from "@ipld/dag-cbor";
 import { expect, test } from "vitest";
 import { decentralizedSharedInbox } from "../../1-services/src/common/custom-cloudflare/tests/environment.js";
-import { InboxHistory } from "../src/discovery/inbox-history.js";
+import { createInboxAdapters } from "../../1-services/src/index.js";
 import { GraffitiDecentralized } from "../src/graffiti.js";
 import type { RecordKind } from "../src/object-encoding.js";
 import { createGraffiti, useProtocolTestEnvironment } from "./environment.js";
@@ -48,14 +48,15 @@ test("encodes the record kind in announcement metadata", async () => {
   const session = fixture.sessions[0];
   const object = await writer.post({ value: { text: "rollout check" }, channels: [], allowed: [] }, session);
   const { personalInbox } = fixture.sessionMethods.resolveSession(session);
-  const inboxes = new InboxHistory();
-  const messages = [];
-  for await (const message of inboxes.query(personalInbox.serviceEndpoint,
-    [new TextEncoder().encode(object.url)], {}, { role: "personal", token: personalInbox.token })) {
-    messages.push(message);
-  }
+  const endpoint = personalInbox.serviceEndpoint;
+  const { results: messages } = await createInboxAdapters().personal(endpoint).query(
+    endpoint, { tags: [new TextEncoder().encode(object.url)], schema: {} }, personalInbox.token,
+  );
   expect(messages).toHaveLength(1);
-  const metadata = dagCborDecode(messages[0].body.payload);
+  const reference = dagCborDecode<{ objectUrl: string; size: number; metadata: Uint8Array }>(messages[0].body.payload);
+  expect(reference.objectUrl).toBe(object.url);
+  expect(reference.size).toBeGreaterThan(0);
+  const metadata = dagCborDecode(reference.metadata);
   expect(metadata).toHaveProperty("r", 0);
   expect(metadata).not.toHaveProperty("kind");
   const read = createGraffiti().get(object.url, {}, { session });
@@ -74,7 +75,7 @@ test("keeps new media records separate from ordinary objects", async () => {
 });
 
 test("accepts legacy records but cannot turn a new post into an alias of old media", async () => {
-  // Produce the pre-kind wire format, including its original inbox metadata.
+  // Omit the record kind from both the stored record and its announcement metadata.
   class LegacyWriter extends GraffitiDecentralized {
     protected override postRecord<Schema extends JSONSchema>(
       _kind: RecordKind | undefined,

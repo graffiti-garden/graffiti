@@ -1,6 +1,5 @@
-import { allowedAttestationsFixtures } from "./fixtures.js";
+import { allowedAttestationsFixtures, randomString } from "./fixtures.js";
 import { describe, expect, test } from "vitest";
-import { randomString } from "@graffiti-garden/api/tests";
 
 describe.each(allowedAttestationsFixtures)("Allowed Attestation Tests ($methods)", ({ create, methods }) => {
   const allowedAttestations = create();

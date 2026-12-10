@@ -1,3 +1,5 @@
+import { graffitiToCBOR, byteArraysToBlobs } from "@graffiti-garden/api/utilities";
+import { decode } from "@ipld/dag-cbor";
 import { createCache } from "./cache.js";
 
 export type MessageState = {
@@ -11,10 +13,24 @@ export type MessageState = {
   verified?: true;
 };
 
-// Only Graffiti assigns verification/deletion state. Payloads live in the
-// shared message store; these reader-scoped records contain references only.
+// Only Graffiti assigns reader-scoped verification and deletion state.
 export class VerificationState {
-  private store = createCache<MessageState[]>("graffiti-verification-state-v4");
+  private store = createCache<MessageState[]>("verification-state");
+
+  // Only cryptographically verified storage values are saved. Names and tickets
+  // remain in the per-announcement reference, so a cached read retains its mask.
+  private values = createCache<Record<string, unknown>>("verified-values", {
+    encode: graffitiToCBOR,
+    decode: bytes => byteArraysToBlobs(decode(bytes)),
+  });
+
+  async getValue(url: string, scope: string | null) {
+    return (await this.values).get(JSON.stringify([scope, url]));
+  }
+
+  async setValue(url: string, scope: string | null, value: Record<string, unknown>) {
+    await (await this.values).set(JSON.stringify([scope, url]), value);
+  }
 
   async read(url: string): Promise<MessageState[]> {
     return (await (await this.store).get(url)) ?? [];

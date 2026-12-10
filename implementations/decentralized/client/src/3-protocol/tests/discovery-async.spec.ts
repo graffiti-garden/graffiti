@@ -50,7 +50,7 @@ describe("Discovery validation queue", () => {
   const message = {
     messageId: "announcement",
 
-    body: { object, tags: [], payload: new Uint8Array() },
+    body: { tags: [], payload: new Uint8Array() },
   };
   const processed = {
     messageId: message.messageId,

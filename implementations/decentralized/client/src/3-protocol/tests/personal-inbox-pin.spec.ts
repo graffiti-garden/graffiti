@@ -1,9 +1,9 @@
-import { compactInboxMessage } from "../../1-services/src/inboxes/compact.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound, type GraffitiObjectStream } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiDecentralized } from "../src/graffiti.js";
-import type { InboxMessage } from "../../1-services/index.js";
+import { compactInboxMessage, type IndexedInboxMessage } from "../../1-services/src/inboxes/custom-cloudflare/tests/inbox-page.js";
+import { inboxPayload } from "./discovery-fixture.js";
 import { mockCacheStorage } from "./discovery/mock-cache-storage.js";
 
 const actor = "did:web:recipient.test";
@@ -22,8 +22,8 @@ class PersonalPinGraffiti extends GraffitiDecentralized {
   override querySingleEndpoint = super.querySingleEndpoint;
   async announcement(id: string, pinned = false) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { id }, channels: [channel] }, author);
-    const message: InboxMessage<{}> = { messageId: id, pinnedByMe: pinned,
-      body: { object: encoded.object, tags: encoded.tags, payload: dagCborEncode({ k: id }) } };
+    const message: IndexedInboxMessage = { messageId: id, pinnedByMe: pinned,
+      body: { object: encoded.object, tags: encoded.tags, payload: inboxPayload(encoded.object, { k: id }) } };
     return { message, bytes: encoded.objectBytes };
   }
 }
@@ -80,7 +80,7 @@ describe("Personal inbox pins", () => {
     const fresh = await graffiti.announcement("fresh");
     const pinned = await graffiti.announcement("pinned", true);
     const forged = await graffiti.announcement("forged", true);
-    forged.message.body.object.value = { forged: true };
+    forged.bytes[forged.bytes.length - 1] ^= 1;
     const missing = await graffiti.announcement("missing");
     const { read, pin } = setup(graffiti, [fresh, pinned, forged, missing]);
     read.mockImplementation(async (_endpoint, key) => {
@@ -141,7 +141,7 @@ describe("Personal inbox pins", () => {
     pin.mockClear();
     const tombstone = structuredClone(original.message);
     tombstone.messageId = "deleted";
-    tombstone.body.payload = dagCborEncode({ d: true });
+    tombstone.body.payload = inboxPayload(tombstone.body.object, { d: true });
     read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
     fetch.mockImplementation(async () => new Response(dagCborEncode({
       results: [compactInboxMessage(tombstone)], cursor: "after-deletion", hasMore: false,
@@ -294,7 +294,7 @@ describe("Personal inbox pins", () => {
       expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries)
         .toEqual([{ tombstone: true, object: item.message.body.object }]);
     } else {
-      if (change === "evicted") cache("graffiti-inbox-messages-v3").entries.clear();
+      if (change === "evicted") cache("protocol-messages").entries.clear();
       await expect(collect(graffiti.continueDiscover<{}>(initial.cursor,
         change === "reader changed" ? { actor: "did:web:other.test" } : { actor })))
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);

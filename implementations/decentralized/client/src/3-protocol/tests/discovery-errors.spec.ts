@@ -4,7 +4,7 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 import { GraffitiErrorUnauthorized } from "../../1-services/index.js";
 import { RECORD_KIND_MEDIA } from "../src/object-encoding.js";
 import { mockCacheStorage } from "./discovery/mock-cache-storage.js";
-import { ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, inboxEndpoint, actor, channel, bucketEndpoint } from "./discovery-fixture.js";
+import { inboxPayload, ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, inboxEndpoint, actor, channel, bucketEndpoint } from "./discovery-fixture.js";
 
 function checkpoint(cursor: string) {
   return JSON.parse(JSON.parse(cursor).cursors[inboxEndpoint]);
@@ -27,6 +27,26 @@ describe("Discovery object errors", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  test("continued discovery rejects a schema mismatch and delivers the next matching object", async () => {
+    const graffiti = new ValidationGraffiti();
+    const other = await graffiti.announcement("other");
+    const match = await graffiti.announcement("match");
+    serveMessages(graffiti, []);
+    vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_, key) =>
+      key === "other" ? other.bytes : match.bytes);
+    const schema = { properties: { value: { const: { text: "match" } } } } as const;
+    const cursor = await finishDiscovery(graffiti.discover([channel], schema));
+    expect(JSON.parse(cursor).schema).toEqual(schema);
+    expect(JSON.parse(checkpoint(cursor).cursor)).not.toHaveProperty("objectSchema");
+
+    vi.mocked(fetch).mockResolvedValueOnce(inboxPage([other.message, match.message]));
+    const { entries } = await collectDiscovery(graffiti.continueDiscover<{}>(cursor));
+    expect(entries).toEqual([
+      { error: expect.objectContaining({ message: "Inbox returned an object that does not match the query schema" }), origin: inboxEndpoint },
+      { object: match.message.body.object },
+    ]);
   });
 
   test.each(["initial", "continued"])("retries a temporary object failure after %s discovery", async (start) => {
@@ -158,7 +178,7 @@ describe("Discovery object errors", () => {
 
     // Either half being lost must expire the cursor, rather than silently
     // dropping a retry or applying verification to unknown content.
-    caches(missing === "payload" ? "graffiti-inbox-messages-v3" : "graffiti-verification-state-v4").entries.clear();
+    caches(missing === "payload" ? "protocol-messages" : "verification-state").entries.clear();
     await expect(finishDiscovery(new ValidationGraffiti().continueDiscover<{}>(cursor)))
       .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
   });
@@ -176,13 +196,13 @@ describe("Discovery object errors", () => {
       scope: null, inbox: inboxEndpoint, id: message.messageId,
       digest: expect.any(String), storageKey: message.messageId, status: "verified", verified: true,
     }]);
-    const cache = caches("graffiti-inbox-messages-v3");
+    const cache = caches("protocol-messages");
     expect(cache.entries.size).toBe(1);
     // Only the payload is lost. The surviving verification must remain
     // bound to its original body, even if a server later reuses the ID.
     cache.entries.clear();
     const forged = structuredClone(message);
-    forged.body.object.value = { forged: true };
+    forged.body.payload = inboxPayload(forged.body.object, { k: "replacement-key" });
     vi.mocked(fetch).mockResolvedValueOnce(inboxPage([forged]));
     const result = await collectDiscovery(graffiti.discover<{}>([channel], {}));
     expect(result.entries.length).toBeGreaterThan(0);
@@ -199,7 +219,7 @@ describe("Discovery object errors", () => {
     const { message, bytes } = await graffiti.announcement("failed-write");
     serveMessages(graffiti, [message]);
     const read = vi.spyOn(graffiti.services.buckets, "get").mockRejectedValueOnce(new TypeError("Offline")).mockResolvedValue(bytes);
-    const write = caches("graffiti-verification-state-v4").put;
+    const write = caches("verification-state").put;
     write.mockRejectedValueOnce(new DOMException("Write failed", "QuotaExceededError"));
     const failed = await collectDiscovery(graffiti.discover<{}>([channel], {}));
     expect(write).toHaveBeenCalled();
@@ -327,8 +347,8 @@ describe("Discovery object errors", () => {
     const graffiti = new ValidationGraffiti();
     const bad = await graffiti.announcement("bad");
     const good = await graffiti.announcement("good");
-    if (invalid === "contents") bad.message.body.object.value = { forged: true };
-    else bad.message.body.payload = dagCborEncode({});
+    if (invalid === "contents") bad.bytes[bad.bytes.length - 1] ^= 1;
+    else bad.message.body.payload = inboxPayload(bad.message.body.object, {});
     serveMessages(graffiti, [bad.message, good.message]);
     vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_endpoint, key) =>
       key === "bad" ? bad.bytes : good.bytes);
