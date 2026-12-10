@@ -1,4 +1,3 @@
-import { encode } from "@ipld/dag-cbor";
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import type { InboxMessage } from "../../../1-services/index.js";
 import { cacheBatch, createCache } from "./cache.js";
@@ -94,8 +93,8 @@ export async function storeQueryPage(
 
 // Announcement bodies are immutable, even across queries.
 function checkPayload(previous: InboxMessage, next: InboxMessage) {
-  const original = encode(previous.body);
-  const received = encode(next.body);
+  const original = previous.payload;
+  const received = next.payload;
   if (previous.messageId !== next.messageId || original.length !== received.length || !original.every((byte, i) => byte === received[i])) {
     throw new Error("Inbox changed an existing announcement");
   }
@@ -125,8 +124,8 @@ export async function createMessageStore(): Promise<MessageStore> {
           else missing.set(entry.messageId, entry);
         }
         // Pin hints belong to the current account. Only the ID and body are shared.
-        await cacheBatch([...missing.values()], ({ messageId, body }) =>
-          messages.set(messageCacheKey(inboxUrl, messageId), { messageId, body }));
+        await cacheBatch([...missing.values()], ({ messageId, payload }) =>
+          messages.set(messageCacheKey(inboxUrl, messageId), { messageId, payload }));
       });
     },
     deleteMessage: (inboxUrl, messageId) => messages.lock(() => messages.delete(messageCacheKey(inboxUrl, messageId))),

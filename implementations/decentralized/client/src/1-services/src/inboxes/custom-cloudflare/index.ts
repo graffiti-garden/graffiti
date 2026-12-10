@@ -1,7 +1,7 @@
 import type { GraffitiObject } from "@graffiti-garden/api";
 import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { compactMessage, CloudflareInboxMessageSchema } from "./compact.js";
-import type { InboxQuery, InboxMessageBody, PersonalInbox, SharedInbox } from "../../../index.js";
+import type { InboxQuery, PersonalInbox, SharedInbox } from "../../../index.js";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "../../common/custom-cloudflare/http.js";
 import { array, boolean, strictObject, string } from "zod/mini";
@@ -13,7 +13,7 @@ const INBOX_REQUEST_TIMEOUT_MS = 30_000;
 export class Inboxes implements SharedInbox, PersonalInbox {
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
-  async send(inboxUrl: string, index: GraffitiObject<{}>, { tags, payload }: InboxMessageBody): Promise<string> {
+  async send(inboxUrl: string, index: GraffitiObject<{}>, message: Parameters<SharedInbox["send"]>[2]): Promise<string> {
     verifyHTTPSEndpoint(inboxUrl);
     const url = `${inboxUrl}/send`;
 
@@ -22,7 +22,7 @@ export class Inboxes implements SharedInbox, PersonalInbox {
       headers: {
         "Content-Type": "application/cbor",
       },
-      body: await graffitiToCBOR({ m: compactMessage({ object: index, tags, payload }) }),
+      body: await graffitiToCBOR({ m: compactMessage({ object: index, ...message }) }),
     });
 
     const cbor = dagCborDecode(await response.arrayBuffer());

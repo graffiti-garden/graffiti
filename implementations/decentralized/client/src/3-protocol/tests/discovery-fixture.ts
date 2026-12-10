@@ -24,8 +24,8 @@ export class ValidationGraffiti extends CursorGraffiti {
   get services() {
     return { buckets: this.storageBucket(bucketEndpoint), dids: this.dids, sessions: this.sessions, verification: this.verification };
   }
-  async announcement(id: string, kind?: RecordKind) {
-    const encoded = await this.objectEncoding.encode<{}>({ value: { text: id }, channels: [channel] }, actor, kind);
+  async announcement(id: string, kind?: RecordKind, channels = [channel]) {
+    const encoded = await this.objectEncoding.encode<{}>({ value: { text: id }, channels }, actor, kind);
     const message: IndexedInboxMessage = {
       messageId: id,
       body: { object: encoded.object, tags: encoded.tags, payload: inboxPayload(encoded.object, {

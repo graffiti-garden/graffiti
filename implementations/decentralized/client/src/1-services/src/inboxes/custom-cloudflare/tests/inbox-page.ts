@@ -19,7 +19,7 @@ const indexed = {
 
 export const message = {
   messageId: indexed.messageId,
-  body: { tags: indexed.body.tags, payload: indexed.body.payload },
+  payload: indexed.body.payload,
 };
 
 export type IndexedInboxMessage = { messageId: string; body: IndexedMessage; pinnedByMe?: boolean };
@@ -34,5 +34,5 @@ export function cborResponse(value: unknown) {
 }
 
 export function queryPage(results: InboxMessage[], cursor: string, hasMore = false) {
-  return cborResponse({ results: results.map(entry => compactInboxMessage({ ...entry, body: { ...entry.body, object: indexed.body.object } })), hasMore, cursor });
+  return cborResponse({ results: results.map(entry => compactInboxMessage({ ...entry, body: { ...indexed.body, payload: entry.payload } })), hasMore, cursor });
 }

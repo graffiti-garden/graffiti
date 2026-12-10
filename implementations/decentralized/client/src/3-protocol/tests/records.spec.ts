@@ -53,7 +53,7 @@ test("encodes the record kind in announcement metadata", async () => {
     endpoint, { tags: [new TextEncoder().encode(object.url)], schema: {} }, personalInbox.token,
   );
   expect(messages).toHaveLength(1);
-  const reference = dagCborDecode<{ objectUrl: string; size: number; metadata: Uint8Array }>(messages[0].body.payload);
+  const reference = dagCborDecode<{ objectUrl: string; size: number; metadata: Uint8Array }>(messages[0].payload);
   expect(reference.objectUrl).toBe(object.url);
   expect(reference.size).toBeGreaterThan(0);
   const metadata = dagCborDecode(reference.metadata);

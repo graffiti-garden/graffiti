@@ -38,6 +38,7 @@ import {
   GraffitiErrorUnauthorized,
   type InboxMessage,
 } from "../../1-services/index.js";
+import { channelTag, inboxTags } from "./inbox-tags.js";
 import { readReference, referencePayload } from "./inbox-reference.js";
 import { InboxHistory, type InboxAccess, type MessageStream, type InboxReadOptions } from "./discovery/inbox-history.js";
 import { DISCOVERY_CACHE_VERSION } from "./discovery/cache.js";
@@ -47,7 +48,7 @@ import { VerificationState, type MessageState } from "./discovery/verification-s
 import {
   StringEncoder, STRING_ENCODER_METHOD_BASE64URL,
   ContentAddresses, CONTENT_ADDRESS_METHOD_SHA256,
-  ChannelAttestations, CHANNEL_ATTESTATION_METHOD_SHA256_ED25519,
+  ChannelAttestations,
   AllowedAttestations,
 } from "../../2-primitives/src/index.js";
 
@@ -655,13 +656,13 @@ export class GraffitiDecentralized implements Graffiti {
           if (entry.scope !== (session?.actor ?? null) || entry.inbox !== service.serviceEndpoint || entry.status !== "verified") continue;
           const message = await (await this.openMessageStore()).getMessage(entry.inbox, entry.id);
           // Cache eviction is a miss, not evidence that the object was deleted.
-          if (!message || await this.digestMessage(message.body) !== entry.digest) continue;
-          const reference = readReference(message.body.payload);
+          if (!message || await this.digestMessage(message.payload) !== entry.digest) continue;
+          const reference = readReference(message.payload);
           const metadata = MessageMetadataSchema.parse(dagCborDecode(reference.metadata));
           if (metadata[RECORD_KIND_KEY] !== undefined && metadata[RECORD_KIND_KEY] !== kind) continue;
-          const value = await this.verification.getValue(objectUrl, entry.scope);
-          if (!value) continue;
-          const object = objectFromReference(reference, value);
+          const stored = await this.verification.getValue(objectUrl, entry.scope);
+          if (!stored) continue;
+          const object = objectFromReference(reference, stored.value);
           if (!validator(object)) throw new GraffitiErrorSchemaMismatch("Object exists but does not match the supplied schema");
           return structuredClone(object);
         }
@@ -740,7 +741,8 @@ export class GraffitiDecentralized implements Graffiti {
       if (result.kind !== undefined && result.kind !== kind) continue;
       if (result.tombstone) {
         existing = undefined;
-      } else {
+      } else if (!existing || result.object.channels.length >= existing.object.channels.length) {
+        // Prefer the author copy with channel names when routing the deletion.
         existing = result;
       }
     }
@@ -750,7 +752,6 @@ export class GraffitiDecentralized implements Graffiti {
     const {
       object,
       storageBucketKey,
-      tags,
       allowedTickets,
     } = existing;
 
@@ -767,7 +768,7 @@ export class GraffitiDecentralized implements Graffiti {
     // Announce the deletion to all inboxes
     await this.announceObject(
       object,
-      tags,
+      await inboxTags(object),
       allowedTickets,
       storageBucketKey,
       session,
@@ -945,15 +946,7 @@ export class GraffitiDecentralized implements Graffiti {
       throw new GraffitiErrorCursorExpired("Discovery reader changed");
     }
 
-    // Turn the channels into tags
-    const tags = await Promise.all(
-      channels.map((c) =>
-        this.channelAttestations.register(
-          CHANNEL_ATTESTATION_METHOD_SHA256_ED25519,
-          c,
-        ),
-      ),
-    );
+    const tags = await Promise.all(channels.map(channelTag));
 
     const iterators: SingleEndpointQueryIterator<Schema>[] = allInboxes.map(
       (i) => {
@@ -978,22 +971,15 @@ export class GraffitiDecentralized implements Graffiti {
 
     const render = async (item: SingleEndpointQueryResult<Schema>, origin: string) => {
       if (item.kind === RECORD_KIND_MEDIA) return;
-      const { object, tombstone, tags: receivedTags } = item;
-      // Inbox announcements can omit channel names, so recover the queried
-      // channels from their tags before applying the usual object mask.
-      const matchedChannels = channels.filter((_, index) =>
-        receivedTags.some(
-          (receivedTag) =>
-            tags[index].length === receivedTag.length &&
-            tags[index].every((byte, i) => byte === receivedTag[i]),
-        ),
-      );
-      if (matchedChannels.length === 0) {
+      const { object, tombstone, channelMask } = item;
+      const matches = new Set(await this.channelAttestations.match(channelMask, object.actor, channels));
+      if (matches.size === 0) {
         return {
           error: new Error("Inbox returned object without matching channels"),
           origin,
         };
       }
+      const matchedChannels = channels.filter(channel => matches.has(channel));
       const maskedObject = maskGraffitiObject(
         { ...object, channels: matchedChannels },
         matchedChannels,
@@ -1320,7 +1306,7 @@ export class GraffitiDecentralized implements Graffiti {
             entry.scope === (recipient ?? null) && entry.inbox === inboxEndpoint && entry.id === retry.id);
           if (!entry) throw new GraffitiErrorCursorExpired("Pending announcement is no longer cached");
           const message = await (await this.openMessageStore()).getMessage(entry.inbox, entry.id);
-          if (!message || await this.digestMessage(message.body) !== entry.digest || readReference(message.body.payload).objectUrl !== retry.url) {
+          if (!message || await this.digestMessage(message.payload) !== entry.digest || readReference(message.payload).objectUrl !== retry.url) {
             throw new GraffitiErrorCursorExpired("Pending announcement is no longer cached");
           }
           return message;
@@ -1512,8 +1498,8 @@ export class GraffitiDecentralized implements Graffiti {
     }
   }
 
-  private async digestMessage(body: InboxMessage["body"]): Promise<string> {
-    const digest = await this.contentAddresses.register(CONTENT_ADDRESS_METHOD_SHA256, dagCborEncode(body));
+  private async digestMessage(payload: Uint8Array): Promise<string> {
+    const digest = await this.contentAddresses.register(CONTENT_ADDRESS_METHOD_SHA256, payload);
     return this.stringEncoder.encode(STRING_ENCODER_METHOD_BASE64URL, digest);
   }
 
@@ -1528,7 +1514,7 @@ export class GraffitiDecentralized implements Graffiti {
     matches: (object: GraffitiObjectBase) => object is GraffitiObject<Schema>,
   ): Promise<SingleEndpointQueryItem<Schema> | void> {
     const messageId = message.messageId;
-    const { payload, tags: receivedTags } = message.body;
+    const { payload } = message;
     let reference: ReturnType<typeof readReference>;
 
     let metadata: MessageMetadata;
@@ -1553,16 +1539,16 @@ export class GraffitiDecentralized implements Graffiti {
     } = metadata;
     const allowedTickets = MESSAGE_DATA_ALLOWED_TICKETS_KEY in metadata
       ? metadata[MESSAGE_DATA_ALLOWED_TICKETS_KEY] : undefined;
-    const result = (object: GraffitiObjectBase) => matches(object) ? ({
+    const result = (object: GraffitiObjectBase, channelMask: Uint8Array) => matches(object) ? ({
       kind: metadata[RECORD_KIND_KEY],
       messageId,
       object,
       storageBucketKey,
       allowedTickets,
-      tags: receivedTags,
+      channelMask,
     }) : { error: new Error("Inbox returned an object that does not match the query schema") };
     const scope = recipient ?? null;
-    const digest = await this.digestMessage(message.body);
+    const digest = await this.digestMessage(message.payload);
     const known = await this.verification.read(objectUrl);
     const cached = known.find(entry => entry.scope === scope && entry.inbox === inboxEndpoint && entry.id === messageId);
     if (cached) {
@@ -1580,8 +1566,8 @@ export class GraffitiDecentralized implements Graffiti {
       // Discovery refreshes the index, reusing immutable verification. An
       // explicit get/getMedia refresh must also check that storage still exists.
       if (cached.status === "verified" && !refresh) {
-        const value = await this.verification.getValue(objectUrl, scope);
-        if (value) return result(objectFromReference(reference, value));
+        const stored = await this.verification.getValue(objectUrl, scope);
+        if (stored) return result(objectFromReference(reference, stored.value), stored.channelMask);
       }
     }
     const remember = (status: MessageState["status"]) => this.verification.remember(objectUrl, {
@@ -1592,8 +1578,8 @@ export class GraffitiDecentralized implements Graffiti {
       // before advancing; each consumer still owns its pending deliveries.
       const status = await remember("pending");
       if (status === "verified" && !refresh) {
-        const value = await this.verification.getValue(objectUrl, scope);
-        if (value) return result(objectFromReference(reference, value));
+        const stored = await this.verification.getValue(objectUrl, scope);
+        if (stored) return result(objectFromReference(reference, stored.value), stored.channelMask);
       }
       if (status === "deleted") { addHint(scan, objectUrl, inboxEndpoint); return; }
       if (status === "invalid") return;
@@ -1627,7 +1613,7 @@ export class GraffitiDecentralized implements Graffiti {
       return;
     }
 
-    let object: GraffitiObject<{}>;
+    let verified: Awaited<ReturnType<ObjectEncoding["decode"]>>;
     try {
       if (MESSAGE_DATA_ALLOWED_TICKET_KEY in metadata && !recipient) {
         throw new GraffitiErrorForbidden("Recipient is required when allowed ticket is present");
@@ -1638,8 +1624,8 @@ export class GraffitiDecentralized implements Graffiti {
           ? { recipient: recipient ?? "null", allowedTicket: metadata[MESSAGE_DATA_ALLOWED_TICKET_KEY], allowedIndex: metadata[MESSAGE_DATA_ALLOWED_TICKET_INDEX_KEY] }
           : undefined;
       if (objectBytes.byteLength > maxBytes) throw new GraffitiErrorTooLarge("Stored object exceeds the inbox size bound");
-      object = await this.objectEncoding.decode(
-        referenceHeader(reference), receivedTags, objectBytes,
+      verified = await this.objectEncoding.decode(
+        referenceHeader(reference), objectBytes,
         privateObjectInfo, metadata[RECORD_KIND_KEY],
       );
     } catch (error) {
@@ -1649,12 +1635,13 @@ export class GraffitiDecentralized implements Graffiti {
 
     // A deletion observed while this read was in flight wins atomically over
     // its late success, including reads from another Graffiti instance/tab.
-    await this.verification.setValue(objectUrl, scope, object.value);
+    const { object, channelMask } = verified;
+    await this.verification.setValue(objectUrl, scope, { value: object.value, channelMask });
     if (await remember("verified") !== "verified") {
       addHint(scan, objectUrl, inboxEndpoint);
       return;
     }
-    return result(object);
+    return result(object, channelMask);
   }
 
   private async storageEndpoint(actor: string): Promise<string> {
@@ -1719,25 +1706,25 @@ export class GraffitiDecentralized implements Graffiti {
         const store = await this.openMessageStore();
         const readOriginal = async (entry: MessageState) => {
           const message = await store.getMessage(entry.inbox, entry.id);
-          if (!message || await this.digestMessage(message.body) !== entry.digest) {
+          if (!message || await this.digestMessage(message.payload) !== entry.digest) {
             throw new GraffitiErrorCursorExpired("Verified announcement is no longer cached");
           }
           return message;
         };
-        const value = await this.verification.getValue(url, scan.recipient);
-        if (!value) throw new GraffitiErrorCursorExpired("Verified value is no longer cached");
+        const stored = await this.verification.getValue(url, scan.recipient);
+        if (!stored) throw new GraffitiErrorCursorExpired("Verified value is no longer cached");
         let original = verified[0];
         let message = await readOriginal(original);
-        let reference = readReference(message.body.payload);
-        let object = objectFromReference(reference, value);
+        let reference = readReference(message.payload);
+        let object = objectFromReference(reference, stored.value);
         // Shared copies can omit channels that an author's copy includes.
         // Use a verified copy matching this query when rendering its deletion.
         for (const candidate of verified.slice(1)) {
           if (matches(object)) break;
           original = candidate;
           message = await readOriginal(original);
-          reference = readReference(message.body.payload);
-          object = objectFromReference(reference, value);
+          reference = readReference(message.payload);
+          object = objectFromReference(reference, stored.value);
         }
         let endpoint: Promise<string> | undefined;
         let newlyDeleted = false;
@@ -1761,7 +1748,7 @@ export class GraffitiDecentralized implements Graffiti {
         if (deleted && matches(object)) {
           const metadata = MessageMetadataSchema.parse(dagCborDecode(reference.metadata));
           yield { origin, item: {
-            object, messageId: original.id, storageBucketKey: original.storageKey, tags: message.body.tags,
+            object, messageId: original.id, storageBucketKey: original.storageKey, channelMask: stored.channelMask,
             allowedTickets: "s" in metadata ? metadata.s : undefined,
             kind: metadata[RECORD_KIND_KEY], tombstone: true,
           } };
@@ -1845,7 +1832,7 @@ interface SingleEndpointQueryResult<Schema extends JSONSchema> {
   messageId: string;
   object: GraffitiObject<Schema>;
   storageBucketKey: string;
-  tags: Uint8Array[];
+  channelMask: Uint8Array;
   allowedTickets: Uint8Array[] | undefined;
   tombstone?: boolean;
 }

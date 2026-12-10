@@ -1,68 +1,33 @@
-import { allowedAttestationsFixtures, randomString } from "./fixtures.js";
 import { describe, expect, test } from "vitest";
+import { allowedAttestationsFixtures } from "./fixtures.js";
 
-describe.each(allowedAttestationsFixtures)("Allowed Attestation Tests ($methods)", ({ create, methods }) => {
-  const allowedAttestations = create();
+describe.each(allowedAttestationsFixtures)("Allowed attestations ($methods)", ({ create, methods }) => {
+  const actor = "https://example.org/theia";
 
-  const randomActor = () => `did:web:${randomString()}.com`;
-
-  test("Invalid attestation method", async () => {
-    const actor = randomActor();
-    await expect(() =>
-      allowedAttestations.attest("invalid-method", actor),
-    ).rejects.toThrow();
+  test("rejects an unsupported method", async () => {
+    await expect(create().attest("unknown-method", actor)).rejects.toThrow();
   });
 
-  for (const method of methods) {
-    describe(`Attestation Method: ${method}`, () => {
-      test("Valid attestation", async () => {
-        const actor = randomActor();
-        const { attestation, ticket } = await allowedAttestations.attest(
-          method,
-          actor,
-        );
-        const isValid = await allowedAttestations.validate(
-          attestation,
-          actor,
-          ticket,
-        );
-        expect(isValid).toBe(true);
-      });
-
-      test("Wrong actor", async () => {
-        const actor = randomActor();
-        const { attestation, ticket } = await allowedAttestations.attest(
-          method,
-          actor,
-        );
-        const otherActor = randomActor();
-        const isValid = await allowedAttestations.validate(
-          attestation,
-          otherActor,
-          ticket,
-        );
-        expect(isValid).toBe(false);
-      });
-
-      test("Wrong ticket", async () => {
-        const actor = randomActor();
-        const { attestation: attestation1, ticket: ticket1 } =
-          await allowedAttestations.attest(method, actor);
-        const { attestation: attestation2, ticket: ticket2 } =
-          await allowedAttestations.attest(method, actor);
-        const isValid1 = await allowedAttestations.validate(
-          attestation1,
-          actor,
-          ticket2,
-        );
-        const isValid2 = await allowedAttestations.validate(
-          attestation2,
-          actor,
-          ticket1,
-        );
-        expect(isValid1).toBe(false);
-        expect(isValid2).toBe(false);
-      });
+  describe.each(methods)("%s", method => {
+    test("another instance can verify the attestation for the named actor only", async () => {
+      const { attestation, ticket } = await create().attest(method, actor);
+      const verifier = create();
+      expect(await verifier.validate(attestation.slice(), actor, ticket.slice())).toBe(true);
+      expect(await verifier.validate(attestation, "https://example.org/actors/Zoé", ticket)).toBe(false);
     });
-  }
+
+    test("attesting the same actor twice gives fresh attestations and tickets that cannot be swapped", async () => {
+      const issuer = create();
+      const first = await issuer.attest(method, actor);
+      const second = await issuer.attest(method, actor);
+      expect(first.attestation).not.toEqual(second.attestation);
+      expect(first.ticket).not.toEqual(second.ticket);
+      expect(await create().validate(first.attestation, actor, second.ticket)).toBe(false);
+    });
+
+    test("rejects a ticket without a method", async () => {
+      const { attestation } = await create().attest(method, actor);
+      await expect(create().validate(attestation, actor, new Uint8Array())).rejects.toThrow();
+    });
+  });
 });

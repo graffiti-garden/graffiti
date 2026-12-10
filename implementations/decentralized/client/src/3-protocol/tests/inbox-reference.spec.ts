@@ -1,9 +1,10 @@
 import type { SharedInbox } from "../../1-services/index.js";
+import { ChannelAttestations } from "../../2-primitives/src/index.js";
 import { GraffitiDecentralized as Protocol } from "../src/graffiti.js";
 import { encode } from "@ipld/dag-cbor";
 import { afterEach, expect, test, vi } from "vitest";
 import { mockCacheStorage } from "./discovery/mock-cache-storage.js";
-import { ValidationGraffiti, actor, bucketEndpoint, channel, collectDiscovery, inboxEndpoint, serveMessages, inboxPage } from "./discovery-fixture.js";
+import { ValidationGraffiti, actor, bucketEndpoint, channel, collectDiscovery, inboxEndpoint, inboxPayload, serveMessages, inboxPage } from "./discovery-fixture.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -27,10 +28,10 @@ async function referenceOnlyInbox(size?: number) {
     shared: () => inbox,
     personal: () => { throw new Error("Unexpected personal inbox access"); },
   });
-  const { object, objectBytes: bytes, tags } = await graffiti.makeObject();
+  const { object, objectBytes: bytes } = await graffiti.makeObject();
   const reference = {
     messageId: "key",
-    body: { tags, payload: encode({ objectUrl: object.url, metadata: encode({ k: "key" }), size: size ?? bytes.byteLength }) },
+    payload: encode({ objectUrl: object.url, metadata: encode({ k: "key" }), size: size ?? bytes.byteLength }),
   };
   query.mockImplementation(async (_, request) => ({
     results: "cursor" in request ? [] : [reference], cursor: "next", hasMore: false,
@@ -82,9 +83,36 @@ test("discovers an object from its URL and bounded storage reference alone", asy
   expect(read).toHaveBeenCalledTimes(1);
 });
 
+test("accepts channel matches in a different order with duplicates removed", async () => {
+  const graffiti = new ValidationGraffiti();
+  const attested = ["alpha", "beta"];
+  const { message, bytes } = await graffiti.announcement("key", undefined, attested);
+  const claimed = { ...message.body.object, channels: ["beta", "alpha", "beta"] };
+  message.body.payload = inboxPayload(claimed, { k: "key" });
+  serveMessages(graffiti, [message]);
+  vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
+  vi.spyOn(ChannelAttestations.prototype, "match").mockImplementation(async (_mask, _actor, candidates) =>
+    attested.filter(channel => candidates.includes(channel)));
+
+  const { entries } = await collectDiscovery(graffiti.discover(["beta", "absent", "alpha"], {}));
+  expect(entries).toEqual([{ object: { ...claimed, channels: ["beta", "alpha"] } }]);
+});
+
 test("rejects a bucket response larger than the size in the reference", async () => {
   const { graffiti, read } = await referenceOnlyInbox(1);
   const { entries } = await collectDiscovery(graffiti.discover<{}>([channel], {}));
   expect(read).toHaveBeenCalledWith(bucketEndpoint, "key", { maxBytes: 1 });
   expect(entries).toEqual([{ error: expect.objectContaining({ cause: expect.objectContaining({ name: "GraffitiErrorTooLarge" }) }), origin: inboxEndpoint }]);
+});
+
+test("checks requested channels against the bucket on first discovery and on cache hits", async () => {
+  mockCacheStorage();
+  const { graffiti, object, read } = await referenceOnlyInbox();
+  // This inbox returns the same reference for every query, with no routing tags or channel names.
+  const discover = async (channels: string[]) => (await collectDiscovery(graffiti.discover<{}>(channels, {}))).entries;
+  const wrongChannel = [{ error: expect.objectContaining({ message: "Inbox returned object without matching channels" }), origin: inboxEndpoint }];
+  expect(await discover(["unrelated"])).toEqual(wrongChannel);
+  expect(await discover(["unrelated", channel])).toEqual([{ object }]);
+  expect(await discover(["unrelated"])).toEqual(wrongChannel);
+  expect(read).toHaveBeenCalledTimes(1);
 });

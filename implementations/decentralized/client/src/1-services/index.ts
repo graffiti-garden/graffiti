@@ -67,14 +67,9 @@ export interface StorageBuckets {
 
 export type InboxQuery = { tags: Uint8Array[]; schema: JSONSchema } | { cursor: string };
 
-export interface InboxMessageBody {
-  tags: Uint8Array[];
-  payload: Uint8Array;
-}
-
 export interface InboxMessage {
   messageId: string;
-  body: InboxMessageBody;
+  payload: Uint8Array;
   /** Whether the querying account has pinned this message, when known. */
   pinnedByMe?: boolean;
 }
@@ -88,7 +83,7 @@ export interface InboxPage {
 
 interface Inbox {
   getAuthorizationEndpoint(endpoint: string): Promise<string>;
-  send(endpoint: string, index: GraffitiObjectBase, message: InboxMessageBody): Promise<string>;
+  send(endpoint: string, index: GraffitiObjectBase, message: { tags: Uint8Array[]; payload: Uint8Array }): Promise<string>;
   pin(endpoint: string, ids: string[], token: string): Promise<void>;
   unpin(endpoint: string, ids: string[], token: string): Promise<void>;
 }

@@ -117,7 +117,7 @@ describe("Inbox retention", () => {
     const exported = page.results.find(result => result.messageId === bytes);
     for (const entry of [results[1], exported]) {
       assert(entry);
-      expect(entry.body).toEqual({ tags: [tag], payload: new Uint8Array() });
+      expect(entry.payload).toEqual(new Uint8Array());
     }
     const records = await matching({ not: GraffitiBytesJSONSchema });
     expect(records.results.map(result => result.messageId)).toEqual([emptyRecord, record]);

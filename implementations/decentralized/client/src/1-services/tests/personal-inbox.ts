@@ -1,9 +1,9 @@
 import type { GraffitiObjectBase } from "@graffiti-garden/api";
 import { expect } from "vitest";
-import type { InboxMessageBody, PersonalInbox } from "../index.js";
+import type { PersonalInbox } from "../index.js";
 
 export async function expectPersonalInboxPins(
-  inbox: PersonalInbox, endpoint: string, token: string, { object, ...body }: InboxMessageBody & { object: GraffitiObjectBase },
+  inbox: PersonalInbox, endpoint: string, token: string, { object, ...body }: Parameters<PersonalInbox["send"]>[2] & { object: GraffitiObjectBase },
 ) {
   const messageId = await inbox.send(endpoint, object, body);
   const expectPin = async (pinnedByMe: boolean) => {
@@ -13,7 +13,7 @@ export async function expectPersonalInboxPins(
       exported = await inbox.export(endpoint, token, exported.cursor);
     }
     for (const page of [query, exported]) {
-      expect(page.results.find(message => message.messageId === messageId)).toEqual({ messageId, body, pinnedByMe });
+      expect(page.results.find(message => message.messageId === messageId)).toEqual({ messageId, payload: body.payload, pinnedByMe });
     }
   };
 

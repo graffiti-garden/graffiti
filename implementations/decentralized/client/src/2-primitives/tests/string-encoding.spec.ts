@@ -1,27 +1,26 @@
-import { stringEncodersFixtures } from "./fixtures.js";
 import { describe, expect, test } from "vitest";
-import { randomBytes } from "@noble/hashes/utils.js";
+import { stringEncodersFixtures } from "./fixtures.js";
 
-describe.each(stringEncodersFixtures)("String encoding tests ($methods)", ({ create, methods }) => {
-  const stringEncoder = create();
-
-  test("Invalid string decoding method", async () => {
-    const bytes = randomBytes();
-    await expect(() =>
-      stringEncoder.encode("invalid-method", bytes),
-    ).rejects.toThrow();
+describe.each(stringEncodersFixtures)("String encoding ($methods)", ({ create, methods }) => {
+  test("rejects an unsupported encoding method", async () => {
+    await expect(create().encode("unknown-method", Uint8Array.of(1))).rejects.toThrow();
   });
 
-  for (const method of methods) {
-    describe(`String Encoding Method: ${method}`, () => {
-      test("encodes and decodes strings correctly", async () => {
-        const bytes = randomBytes();
-        const encoded = await stringEncoder.encode(method, bytes);
-        const decoded = await stringEncoder.decode(encoded);
+  test("rejects a string without a method prefix", async () => {
+    await expect(create().decode("")).rejects.toThrow();
+  });
 
-        expect(decoded).toEqual(bytes);
-        expect(decoded).not.toEqual(randomBytes());
-      });
+  describe.each(methods)("%s", method => {
+    test("another instance can decode empty input and binary data", async () => {
+      const writer = create(), reader = create();
+      for (const bytes of [new Uint8Array(), Uint8Array.of(1, 0, 128, 255, 2).subarray(1, 4)]) {
+        expect(await reader.decode(await writer.encode(method, bytes))).toEqual(bytes);
+      }
     });
-  }
+
+    test("round-trips a large byte array", async () => {
+      const bytes = Uint8Array.from({ length: 256 * 1024 + 1 }, (_, i) => i % 256);
+      expect(await create().decode(await create().encode(method, bytes))).toEqual(bytes);
+    });
+  });
 });

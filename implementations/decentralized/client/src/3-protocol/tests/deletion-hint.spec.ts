@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound } from "@graffiti-garden/api";
-import { inboxPayload, ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, inboxEndpoint, channel } from "./discovery-fixture.js";
+import { inboxPayload, ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, actor, bucketEndpoint, inboxEndpoint, channel } from "./discovery-fixture.js";
+import { channelTag } from "../src/inbox-tags.js";
 import type { IndexedInboxMessage } from "../../1-services/src/inboxes/custom-cloudflare/tests/inbox-page.js";
 
 function hint(message: IndexedInboxMessage): IndexedInboxMessage {
@@ -9,6 +10,25 @@ function hint(message: IndexedInboxMessage): IndexedInboxMessage {
 
 describe("Verified deletion hints", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  test("deletes with a partial channel list and sends the hint for the known channel and URL", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { message, bytes } = await graffiti.announcement("original", undefined, [channel, "undisclosed"]);
+    const partial = { ...message.body.object, channels: [channel] };
+    message.body.payload = inboxPayload(partial, { k: "original" });
+    serveMessages(graffiti, [message]);
+    mockSession(graffiti);
+    vi.spyOn(graffiti.services.buckets, "get").mockResolvedValue(bytes);
+    const remove = vi.spyOn(graffiti.services.buckets, "delete").mockResolvedValue();
+    vi.spyOn(graffiti.inboxService, "unpin").mockResolvedValue();
+    const send = vi.spyOn(graffiti.inboxService, "send").mockResolvedValue("hint");
+
+    await expect(graffiti.delete(partial.url, { actor })).resolves.toEqual(partial);
+    expect(remove).toHaveBeenCalledWith(bucketEndpoint, "original", "session-token");
+    const { tags } = send.mock.calls[0][2];
+    expect(tags).toHaveLength(2);
+    expect(tags).toEqual(expect.arrayContaining([new TextEncoder().encode(partial.url), await channelTag(channel)]));
+  });
 
   test.each([
     { field: "announcement locations", metadata: { n: [] } },

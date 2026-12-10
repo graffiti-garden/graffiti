@@ -1,4 +1,4 @@
-import { assert, describe, expect, test } from "vitest";
+import { assert, describe, expect, test, vi } from "vitest";
 
 import {
   encodeObjectUrl,
@@ -68,12 +68,13 @@ describe("object Urls", () => {
 });
 
 describe("object encoding and validation", async () => {
-  const objectEncoding = new ObjectEncoding({
+  const primitives = {
     stringEncoder: new StringEncoder(),
     allowedAttestations: new AllowedAttestations(),
     channelAttestations: new ChannelAttestations(),
     contentAddresses: new ContentAddresses(),
-  });
+  };
+  const objectEncoding = new ObjectEncoding(primitives);
 
   const value = {
     message: "Hello world!",
@@ -89,7 +90,7 @@ describe("object encoding and validation", async () => {
   const allowed = ["did:web:noone.example.com", "did:web:someone.else.com"];
   const actor = "did:web:someone.example.com";
 
-  const { allowedTickets, tags, objectBytes, object } =
+  const { allowedTickets, objectBytes, object } =
     await objectEncoding.encode<{}>(
       {
         value,
@@ -101,13 +102,13 @@ describe("object encoding and validation", async () => {
   assert(Array.isArray(allowedTickets));
 
   test("validate private", async () => {
-    await objectEncoding.decode(object, tags, objectBytes, {
+    await objectEncoding.decode(object, objectBytes, {
       allowedTickets,
     });
 
     for (const [index, recipient] of allowed.entries()) {
       const masked = maskGraffitiObject(object, [], recipient);
-      await objectEncoding.decode(masked, tags, objectBytes, {
+      await objectEncoding.decode(masked, objectBytes, {
         recipient: recipient,
         allowedTicket: allowedTickets[index],
         allowedIndex: index,
@@ -115,38 +116,52 @@ describe("object encoding and validation", async () => {
     }
   });
 
+  test("stores and passes through the primitive's mask bytes unchanged", async () => {
+    const mask = Uint8Array.of(0xff, 42);
+    const match = vi.fn(async (_mask: Uint8Array, _actor: string, candidates: string[]) => candidates);
+    const encoding = new ObjectEncoding({ ...primitives, channelAttestations: { attest: async () => mask, match } });
+    const record = await encoding.encode({ value: {}, channels }, actor);
+    const stored = dagCborDecode(record.objectBytes);
+    expect(stored).toHaveProperty("c", mask);
+    expect(stored).not.toHaveProperty("n");
+    expect((await encoding.decode(record.object, record.objectBytes)).channelMask).toEqual(mask);
+    expect(match).toHaveBeenCalledWith(mask, actor, channels);
+  });
+
   test("binds the announced record kind to the stored kind", async () => {
     const encoded = await objectEncoding.encode<{}>({ value: {}, channels: [] }, actor, RECORD_KIND_MEDIA);
     const stored = dagCborDecode(encoded.objectBytes);
     expect(stored).toHaveProperty("r", 1);
     expect(stored).not.toHaveProperty("kind");
-    await expect(objectEncoding.decode(encoded.object, encoded.tags, encoded.objectBytes, undefined, RECORD_KIND_MEDIA))
-      .resolves.toEqual(encoded.object);
+    await expect(objectEncoding.decode(encoded.object, encoded.objectBytes, undefined, RECORD_KIND_MEDIA))
+      .resolves.toMatchObject({ object: encoded.object });
     for (const kind of [undefined, RECORD_KIND_OBJECT] as const) {
-      await expect(objectEncoding.decode(encoded.object, encoded.tags, encoded.objectBytes, undefined, kind))
+      await expect(objectEncoding.decode(encoded.object, encoded.objectBytes, undefined, kind))
         .rejects.toThrow("Record kind does not match storage value");
     }
   });
 
   test("restores the value from verified storage bytes", async () => {
     const { value, ...reference } = object;
-    expect((await objectEncoding.decode(reference, tags, objectBytes, { allowedTickets })).value).toEqual(value);
+    expect((await objectEncoding.decode(reference, objectBytes, { allowedTickets })).object.value).toEqual(value);
   });
 
-  test("rechecks the record and recipient when a channel attestation is reused", async () => {
+  test("checks the record, claimed channels, and recipient independently", async () => {
     const recipient = allowed[0];
     const { value: expectedValue, ...header } = maskGraffitiObject(object, channels, recipient);
     const proof = { recipient, allowedTicket: allowedTickets[0], allowedIndex: 0 };
     const decode = (reference = header, bytes = objectBytes, recipientProof = proof) =>
-      objectEncoding.decode(reference, tags, bytes, recipientProof);
+      objectEncoding.decode(reference, bytes, recipientProof);
 
-    expect((await decode()).value).toEqual(expectedValue);
+    expect((await decode()).object.value).toEqual(expectedValue);
+    const partial = { ...header, channels: [channels[1]] };
+    expect((await decode(partial)).object.channels).toEqual(partial.channels);
 
     const alteredBytes = objectBytes.slice();
     alteredBytes[alteredBytes.length - 1] ^= 1;
     await expect(decode(header, alteredBytes)).rejects.toThrow("Content address is invalid");
     await expect(decode({ ...header, channels: ["wrong", ...channels.slice(1)] }))
-      .rejects.toThrow("Channel public id does not match expected");
+      .rejects.toThrow("Claimed channels do not match the mask");
     await expect(decode(header, objectBytes, { ...proof, recipient: "did:example:other" }))
       .rejects.toThrow();
 
@@ -154,7 +169,7 @@ describe("object encoding and validation", async () => {
       .rejects.toThrow("Invalid allowed attestation for recipient");
 
     const next = await objectEncoding.encode({ value: { text: "new value" }, channels }, actor);
-    expect(await objectEncoding.decode(next.object, next.tags, next.objectBytes)).toEqual(next.object);
+    expect(await objectEncoding.decode(next.object, next.objectBytes)).toMatchObject({ object: next.object });
   });
 
   test("incorrect content address", async () => {
@@ -172,7 +187,6 @@ describe("object encoding and validation", async () => {
           ...object,
           url,
         },
-        [new TextEncoder().encode(url), ...tags.slice(1)],
         objectBytes,
         {
           allowedTickets,
@@ -207,7 +221,6 @@ describe("object encoding and validation", async () => {
           ...object,
           url: wrongObjectUrl,
         },
-        [new TextEncoder().encode(wrongObjectUrl), ...tags.slice(1)],
         wrongObjectBytes,
         {
           allowedTickets,
@@ -244,7 +257,6 @@ describe("object encoding and validation", async () => {
           ...object,
           url: wrongObjectUrl,
         },
-        [new TextEncoder().encode(wrongObjectUrl), ...tags.slice(1)],
         wrongObjectBytes,
         {
           allowedTickets,
@@ -255,7 +267,7 @@ describe("object encoding and validation", async () => {
 
   test("missing allowed tickets", async () => {
     await expect(
-      objectEncoding.decode(object, tags, objectBytes),
+      objectEncoding.decode(object, objectBytes),
     ).rejects.toThrow();
   });
 
@@ -273,7 +285,7 @@ describe("object encoding and validation", async () => {
     );
 
     await expect(
-      objectEncoding.decode(object, tags, objectBytes, {
+      objectEncoding.decode(object, objectBytes, {
         allowedTickets: wrongAllowedTickets,
       }),
     ).rejects.toThrow();
@@ -288,7 +300,6 @@ describe("object encoding and validation", async () => {
           ...object,
           allowed: wrongRecipients,
         },
-        tags,
         objectBytes,
         {
           allowedTickets,

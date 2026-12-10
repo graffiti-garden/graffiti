@@ -1,14 +1,14 @@
 import type { GraffitiObjectBase } from "@graffiti-garden/api";
 import { expect } from "vitest";
-import type { InboxMessageBody, SharedInbox } from "../index.js";
+import type { SharedInbox } from "../index.js";
 
 export async function expectSharedInboxPins(
-  inbox: SharedInbox, endpoint: string, ownerToken: string, otherToken: string, { object, ...body }: InboxMessageBody & { object: GraffitiObjectBase },
+  inbox: SharedInbox, endpoint: string, ownerToken: string, otherToken: string, { object, ...body }: Parameters<SharedInbox["send"]>[2] & { object: GraffitiObjectBase },
 ) {
   const messageId = await inbox.send(endpoint, object, body);
   const expectPin = async (pinnedByMe: boolean, token?: string) => {
     const page = await inbox.query(endpoint, { tags: body.tags, schema: {} }, token);
-    expect(page.results).toEqual([{ messageId, body, pinnedByMe }]);
+    expect(page.results).toEqual([{ messageId, payload: body.payload, pinnedByMe }]);
   };
 
   await expectPin(false, ownerToken);

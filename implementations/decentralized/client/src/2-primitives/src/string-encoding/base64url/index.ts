@@ -8,8 +8,13 @@ export class StringEncoder implements StringEncoderAPI {
     if (method !== STRING_ENCODER_METHOD_BASE64URL) {
       throw new Error(`Unsupported string encoding method: ${method}`);
     }
-    // Convert it to base64
-    const base64 = btoa(String.fromCodePoint(...bytes));
+    // Limit the number of arguments in each call for large byte arrays.
+    const chunkSize = 8192;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    const base64 = btoa(binary);
     // Make sure it is url safe
     const encoded = base64
       .replace(/\+/g, "-")

@@ -18,10 +18,7 @@ const queryKey = "test-query";
 function message(index: number): InboxMessage {
   return {
     messageId: `message-${index}`,
-    body: {
-      tags: [new Uint8Array([index % 256])],
-      payload: new Uint8Array([1, 2, 3]),
-    },
+    payload: new Uint8Array([index % 256, 2, 3]),
   };
 }
 
@@ -97,8 +94,7 @@ describe("Inbox cache replay", () => {
     const store = await createMessageStore();
     const query = await seed(store, 129);
     const result = await replayQuery(store, inboxUrl, queryKey, query);
-    result[128].body.payload[0] = 99;
-    result[128].body.tags[0][0] = 99;
+    result[128].payload[0] = 99;
     expect((await replayQuery(store, inboxUrl, queryKey, query))[128]).toEqual(
       message(128),
     );
@@ -108,18 +104,18 @@ describe("Inbox cache replay", () => {
     if (storage === "memory") vi.stubGlobal("caches", undefined);
     const store = await createMessageStore();
     const original = message(0);
-    original.body.payload = Uint8Array.of(1);
+    original.payload = Uint8Array.of(1);
     await storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [original], cursor: "server-cursor", hasMore: false,
     });
     // Expiring a query must not erase a message still referenced by Graffiti.
     await store.deleteQuery(queryKey);
     const cached = await store.getMessage(inboxUrl, original.messageId);
-    expect(cached?.body.payload).toEqual(Uint8Array.of(1));
+    expect(cached?.payload).toEqual(Uint8Array.of(1));
     // Repeating the same immutable announcement is harmless.
     await store.setMessages(inboxUrl, [structuredClone(original)]);
     const changed = message(0);
-    changed.body.payload = Uint8Array.of(2);
+    changed.payload = Uint8Array.of(2);
     await expect(storeQueryPage(store, inboxUrl, queryKey, undefined, {
       results: [changed], cursor: "changed-body", hasMore: false,
     })).rejects.toThrow("Inbox changed an existing announcement");

@@ -2,6 +2,8 @@ import { graffitiToCBOR, byteArraysToBlobs } from "@graffiti-garden/api/utilitie
 import { decode } from "@ipld/dag-cbor";
 import { createCache } from "./cache.js";
 
+type VerifiedValue = { value: Record<string, unknown>; channelMask: Uint8Array };
+
 export type MessageState = {
   scope: string | null;
   inbox: string;
@@ -17,18 +19,21 @@ export type MessageState = {
 export class VerificationState {
   private store = createCache<MessageState[]>("verification-state");
 
-  // Only cryptographically verified storage values are saved. Names and tickets
-  // remain in the per-announcement reference, so a cached read retains its mask.
-  private values = createCache<Record<string, unknown>>("verified-values", {
+  // Store the verified value and channel mask once per reader and URL.
+  // Only application byte strings become Blobs on a cache read.
+  private values = createCache<VerifiedValue>("verified-values", {
     encode: graffitiToCBOR,
-    decode: bytes => byteArraysToBlobs(decode(bytes)),
+    decode: bytes => {
+      const { value, channelMask } = decode<VerifiedValue>(bytes);
+      return { value: byteArraysToBlobs(value), channelMask };
+    },
   });
 
   async getValue(url: string, scope: string | null) {
     return (await this.values).get(JSON.stringify([scope, url]));
   }
 
-  async setValue(url: string, scope: string | null, value: Record<string, unknown>) {
+  async setValue(url: string, scope: string | null, value: VerifiedValue) {
     await (await this.values).set(JSON.stringify([scope, url]), value);
   }
 

@@ -44,8 +44,7 @@ describe("InboxHistory", async () => {
     const result = await iterator.next();
     assert(!result.done);
 
-    expect(result.value.body.tags).toEqual(tags);
-    expect(result.value.body).toEqual({ tags, payload: metadata });
+    expect(result.value.payload).toEqual(metadata);
     expect(result.value.messageId).toEqual(messageId);
 
     const endResult = await iterator.next();
@@ -239,7 +238,7 @@ describe("InboxHistory unit", () => {
     vi.stubGlobal("fetch", fetch);
     const history = new InboxHistory(createInboxAdapters());
     const stream = () => kind === "query"
-      ? history.query(inboxUrl, message.body.tags, {}, { role: "shared", token: "token" })
+      ? history.query(inboxUrl, [new Uint8Array([1])], {}, { role: "shared", token: "token" })
       : history.export(inboxUrl, "token");
     const fresh = [];
     for await (const item of stream()) fresh.push(item);
@@ -340,7 +339,7 @@ describe("InboxHistory unit", () => {
       const read = async () => {
         const messages = [];
         const stream = kind === "query"
-          ? history.query(inboxUrl, message.body.tags, {}, { role: "shared", token: "token" })
+          ? history.query(inboxUrl, [new Uint8Array([1])], {}, { role: "shared", token: "token" })
           : history.export(inboxUrl, "token");
         for await (const item of stream) messages.push(item);
         return messages;

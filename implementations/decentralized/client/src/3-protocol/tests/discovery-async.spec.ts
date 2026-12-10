@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorInvalidSchema, type GraffitiObject, type JSONSchema } from "@graffiti-garden/api";
+import { CHANNEL_ATTESTATION_METHOD_HMAC_SHA256 } from "../../2-primitives/src/index.js";
 import { GraffitiDecentralized } from "../src/graffiti.js";
 
 const inboxEndpoint = "https://example.test/inbox";
@@ -16,19 +17,19 @@ class PrefetchGraffiti extends GraffitiDecentralized {
 
   protected override async *querySingleEndpoint<Schema extends JSONSchema>(
     _endpoint: string,
-    query: { tags: Uint8Array[]; objectSchema: Schema } | { cursor: string },
+    _query: { tags: Uint8Array[]; objectSchema: Schema } | { cursor: string },
   ): AsyncGenerator<{
     messageId: string;
     object: GraffitiObject<Schema>;
     storageBucketKey: string;
-    tags: Uint8Array[];
+    channelMask: Uint8Array;
     allowedTickets: undefined;
   }, string> {
     yield {
       messageId: "announcement",
       object: object as GraffitiObject<Schema>,
       storageBucketKey: "key",
-      tags: "tags" in query ? query.tags : [],
+      channelMask: await this.channelAttestations.attest(CHANNEL_ATTESTATION_METHOD_HMAC_SHA256, object.actor, [channel]),
       allowedTickets: undefined,
     };
     throw this.failure;
@@ -50,13 +51,13 @@ describe("Discovery validation queue", () => {
   const message = {
     messageId: "announcement",
 
-    body: { tags: [], payload: new Uint8Array() },
+    payload: new Uint8Array(),
   };
   const processed = {
     messageId: message.messageId,
     object,
     storageBucketKey: "key",
-    tags: [],
+    channelMask: new Uint8Array(),
     allowedTickets: undefined,
   };
 

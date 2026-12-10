@@ -1,40 +1,30 @@
-import { contentAddressesFixtures } from "./fixtures.js";
 import { describe, expect, test } from "vitest";
-import { randomBytes } from "@noble/hashes/utils.js";
+import { contentAddressesFixtures } from "./fixtures.js";
 
-describe.each(contentAddressesFixtures)("Content Address Tests ($methods)", ({ create, methods }) => {
-  const contentAddresses = create();
-
-  test("Invalid content address method", async () => {
-    const bytes = randomBytes();
-    await expect(() =>
-      contentAddresses.register("invalid-method", bytes),
-    ).rejects.toThrow();
+describe.each(contentAddressesFixtures)("Content addresses ($methods)", ({ create, methods }) => {
+  test("rejects an unsupported hash method", async () => {
+    await expect(create().register("unknown-method", Uint8Array.of(1))).rejects.toThrow();
   });
 
-  for (const method of methods) {
-    describe(`Content Address Method: ${method}`, () => {
-      test("idempotent addresses", async () => {
-        const bytes = randomBytes();
-        const address1 = await contentAddresses.register(method, bytes);
-        const address2 = await contentAddresses.register(method, bytes);
-        expect(address1).toEqual(address2);
-      });
+  test("rejects an address without a method", async () => {
+    await expect(create().getMethod(new Uint8Array())).rejects.toThrow();
+  });
 
-      test("unique adddresses", async () => {
-        const bytes1 = randomBytes();
-        const bytes2 = randomBytes();
-        const address1 = await contentAddresses.register(method, bytes1);
-        const address2 = await contentAddresses.register(method, bytes2);
-        expect(address1).not.toEqual(address2);
-      });
-
-      test("get method", async () => {
-        const bytes = randomBytes();
-        const address = await contentAddresses.register(method, bytes);
-        const retrievedMethod = await contentAddresses.getMethod(address);
-        expect(retrievedMethod).toEqual(method);
-      });
+  describe.each(methods)("%s", method => {
+    test("equal byte sequences have the same address", async () => {
+      const bytes = Uint8Array.of(0, 128, 255, 1).subarray(1, 3);
+      expect(await create().register(method, bytes)).toEqual(await create().register(method, bytes.slice()));
     });
-  }
+
+    test("changing one bit changes the address", async () => {
+      const addresses = create();
+      expect(await addresses.register(method, Uint8Array.of(0, 128)))
+        .not.toEqual(await addresses.register(method, Uint8Array.of(0, 129)));
+    });
+
+    test("the address itself identifies the method, even for empty data", async () => {
+      const address = await create().register(method, new Uint8Array());
+      expect(await create().getMethod(address.slice())).toBe(method);
+    });
+  });
 });
