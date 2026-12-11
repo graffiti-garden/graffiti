@@ -6,7 +6,6 @@ export const inboxUrl = "https://example.test/inbox";
 const indexed = {
   messageId: "message-1",
   body: {
-    tags: [new Uint8Array([1])],
     object: {
       url: "https://example.test/object",
       actor: "did:example:author",
@@ -22,9 +21,9 @@ export const message = {
   payload: indexed.body.payload,
 };
 
-export type IndexedInboxMessage = { messageId: string; body: IndexedMessage; pinnedByMe?: boolean };
+export type IndexedInboxMessage = { messageId: string; body: Omit<IndexedMessage, "tags">; pinnedByMe?: boolean };
 export function compactInboxMessage({ messageId, body, pinnedByMe }: IndexedInboxMessage) {
-  return { id: messageId, m: compactMessage(body), ...(pinnedByMe === undefined ? {} : { p: pinnedByMe }) };
+  return { id: messageId, m: compactMessage({ ...body, tags: [] }), ...(pinnedByMe === undefined ? {} : { p: pinnedByMe }) };
 }
 
 export function cborResponse(value: unknown) {

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { Inboxes } from "../index.js";
-import { inboxUrl, message, queryPage } from "./inbox-page.js";
+import { cborResponse, inboxUrl, message, queryPage } from "./inbox-page.js";
 
 describe("Personal inbox HTTP API", () => {
   useCloudflareTestEnvironment();
@@ -114,16 +114,52 @@ describe("Cloudflare inbox transport", () => {
       }
     });
 
-    test("initial queries encode their tags and schema", async () => {
+    test("URL queries encode the URL as the existing lookup key and pass the schema through", async () => {
       const fetch = vi.fn<typeof globalThis.fetch>(async () => queryPage([], "next"));
       vi.stubGlobal("fetch", fetch);
-      const tags = [new Uint8Array([1, 2])];
+      const url = "graffiti:example";
       const schema = { type: "object" } as const;
-      await new Inboxes().query(inboxUrl, { tags, schema });
+      await new Inboxes().query(inboxUrl, { url, schema });
       expect(fetch).toHaveBeenCalledOnce();
       expect(fetch.mock.calls[0][0]).toBe(`${inboxUrl}/query`);
       expect(dagCborDecode(fetch.mock.calls[0][1]!.body as Uint8Array))
-        .toEqual({ tags, schema });
+        .toEqual({ tags: [new TextEncoder().encode(url)], schema });
+    });
+
+    test("send and query use the deployed channel key without sending the name in shared indexes", async () => {
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(cborResponse({ id: "sent" }))
+        .mockResolvedValueOnce(queryPage([], "next"));
+      vi.stubGlobal("fetch", fetch);
+      const inbox = new Inboxes();
+      const object = { url: "graffiti:example", actor: "did:example:author", channels: [], value: {} };
+      const payload = Uint8Array.of(255, 0, 128);
+      const channelKey = new Uint8Array(Buffer.from("00921cc0ed0c62182710c7f0a6fa624ec7cbce64a2a3d73e8e9d2982bb7784cca9", "hex"));
+      expect(await inbox.send(inboxUrl, { ...object, channels: ["quiet"] }, payload)).toBe("sent");
+      await inbox.query(inboxUrl, { channels: ["quiet"], schema: {} });
+      const bodies = fetch.mock.calls.map(([, init]) => dagCborDecode(init!.body as Uint8Array));
+      expect(bodies).toEqual([
+        { m: { o: object, m: payload, t: [new TextEncoder().encode(object.url), channelKey] } },
+        { tags: [channelKey], schema: {} },
+      ]);
+    });
+
+    test("only the author's personal inbox receives channel names in its schema index", async () => {
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => cborResponse({ id: "sent" }));
+      vi.stubGlobal("fetch", fetch);
+      const actor = "did:example:author";
+      const resolve = vi.fn(async () => ({ id: actor, service: [{
+        id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: inboxUrl,
+      }] }));
+      const inbox = new Inboxes({ resolve });
+      const index = { url: "graffiti:example", actor, channels: ["quiet"], value: {} };
+      await inbox.send(inboxUrl, index, Uint8Array.of(1));
+      await inbox.send("https://example.test/recipient", index, Uint8Array.of(2));
+      resolve.mockRejectedValueOnce(new Error("Offline"));
+      await inbox.send(inboxUrl, index, Uint8Array.of(3));
+      const bodies = fetch.mock.calls.map(([, init]) =>
+        dagCborDecode<{ m: { o: typeof index } }>(init!.body as Uint8Array));
+      expect(bodies.map(({ m }) => m.o.channels)).toEqual([["quiet"], [], []]);
     });
 
     test("initial exports use an empty CBOR object", async () => {
@@ -152,7 +188,7 @@ describe("Cloudflare inbox transport", () => {
         ),
       );
 
-      await expect(new Inboxes().query(inboxUrl, { tags: [], schema: {} })).rejects.toMatchObject({
+      await expect(new Inboxes().query(inboxUrl, { channels: [], schema: {} })).rejects.toMatchObject({
         name: "TimeoutError",
       });
     });
@@ -175,7 +211,7 @@ describe("Cloudflare inbox transport", () => {
         }),
       );
 
-      await expect(new Inboxes().query(inboxUrl, { tags: [], schema: {} })).rejects.toMatchObject({
+      await expect(new Inboxes().query(inboxUrl, { channels: [], schema: {} })).rejects.toMatchObject({
         name: "TimeoutError",
       });
     });

@@ -17,7 +17,7 @@ class PrefetchGraffiti extends GraffitiDecentralized {
 
   protected override async *querySingleEndpoint<Schema extends JSONSchema>(
     _endpoint: string,
-    _query: { tags: Uint8Array[]; objectSchema: Schema } | { cursor: string },
+    _query: ({ channels: string[] } | { url: string } | { cursor: string }) & { schema: Schema },
   ): AsyncGenerator<{
     messageId: string;
     object: GraffitiObject<Schema>;
@@ -87,7 +87,7 @@ describe("Discovery validation queue", () => {
           return processed;
         });
       const stream = graffiti.querySingleEndpoint<{}>(inboxEndpoint, {
-        tags: [], objectSchema: {},
+        channels: [], schema: {},
       });
       const next = stream.next();
       try {
@@ -125,7 +125,7 @@ describe("Discovery validation queue", () => {
       .mockResolvedValueOnce(processed);
 
     const stream = graffiti.querySingleEndpoint<{}>(inboxEndpoint, {
-      tags: [], objectSchema: {},
+      channels: [], schema: {},
     });
     try {
       // Source failures terminate immediately, without yielding queued results.

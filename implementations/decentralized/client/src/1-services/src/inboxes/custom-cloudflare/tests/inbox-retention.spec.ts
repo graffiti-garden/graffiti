@@ -1,10 +1,12 @@
 import { GraffitiBytesJSONSchema, type JSONSchema } from "@graffiti-garden/api";
 import { assert, describe, expect, test } from "vitest";
 import { readdir, readFile } from "node:fs/promises";
+import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { Miniflare } from "miniflare";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { looseObject, number, literal } from "zod/mini";
 import { Inboxes, MessageResultSchema } from "../index.js";
+import { compactMessage } from "../compact.js";
 import { useCloudflareTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
 
 const Cursor = looseObject({ version: literal(2), createdAt: number(), sinceSeq: number() });
@@ -19,7 +21,15 @@ describe("Inbox retention", () => {
     tags: [tag], payload: new Uint8Array(),
     object: { url: `graffiti:${crypto.randomUUID()}`, actor: owner.actor, channels: [], value: {} },
   });
-  const sendMessage = (endpoint: string, { object, ...body }: ReturnType<typeof message>) => inboxes.send(endpoint, object, body);
+  // These worker tests exercise arbitrary wire tags, including empty byte strings.
+  const sendMessage = async (endpoint: string, entry: ReturnType<typeof message>) => {
+    const response = await fetch(`${endpoint}/send`, {
+      method: "PUT", headers: { "Content-Type": "application/cbor" },
+      body: await graffitiToCBOR({ m: compactMessage(entry) }),
+    });
+    if (!response.ok) throw new Error(`Send failed: ${response.status}`);
+    return dagCborDecode<{ id: string }>(await response.arrayBuffer()).id;
+  };
   const request = (endpoint: string, body: unknown, token?: string) => fetch(`${endpoint}/query`, {
     method: "POST", headers: { "Content-Type": "application/cbor", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: dagCborEncode(body).slice(),
@@ -105,7 +115,7 @@ describe("Inbox retention", () => {
     const emptyBytes = await send(new Blob());
     const bytes = await send(new Blob([Uint8Array.of(255)]));
 
-    const matching = (data: JSONSchema) => inboxes.query(owner.inboxEndpoint, {
+    const matching = (data: JSONSchema) => query(owner.inboxEndpoint, {
       tags: [tag], schema: { properties: { value: { properties: { data } } } },
     }, owner.token);
     const { results } = await matching(GraffitiBytesJSONSchema);

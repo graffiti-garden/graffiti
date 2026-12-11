@@ -53,7 +53,7 @@ describe("Discovery cursors", () => {
     await finishDiscovery(graffiti.continueDiscover(cursor));
 
     expect(query).toHaveBeenCalledTimes(2);
-    expect(query).toHaveBeenLastCalledWith(inboxEndpoint, expect.any(Array), schema, { role: "shared" }, { refresh: true });
+    expect(query).toHaveBeenLastCalledWith(inboxEndpoint, { channels: [channel], schema }, { role: "shared" }, { refresh: true });
     expect(JSON.parse(cursor).schema).toEqual(schema);
   });
 

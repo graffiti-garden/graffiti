@@ -28,7 +28,7 @@ export class ValidationGraffiti extends CursorGraffiti {
     const encoded = await this.objectEncoding.encode<{}>({ value: { text: id }, channels }, actor, kind);
     const message: IndexedInboxMessage = {
       messageId: id,
-      body: { object: encoded.object, tags: encoded.tags, payload: inboxPayload(encoded.object, {
+      body: { object: encoded.object, payload: inboxPayload(encoded.object, {
         k: id, ...(kind === undefined ? {} : { [RECORD_KIND_KEY]: kind }),
       }) },
     };

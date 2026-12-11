@@ -65,7 +65,7 @@ export interface StorageBuckets {
   export(endpoint: string, token: string): AsyncGenerator<{ key: string }>;
 }
 
-export type InboxQuery = { tags: Uint8Array[]; schema: JSONSchema } | { cursor: string };
+export type InboxQuery = { url: string; schema: JSONSchema } | { channels: string[]; schema: JSONSchema };
 
 export interface InboxMessage {
   messageId: string;
@@ -83,17 +83,17 @@ export interface InboxPage {
 
 interface Inbox {
   getAuthorizationEndpoint(endpoint: string): Promise<string>;
-  send(endpoint: string, index: GraffitiObjectBase, message: { tags: Uint8Array[]; payload: Uint8Array }): Promise<string>;
+  send(endpoint: string, index: GraffitiObjectBase, payload: Uint8Array): Promise<string>;
   pin(endpoint: string, ids: string[], token: string): Promise<void>;
   unpin(endpoint: string, ids: string[], token: string): Promise<void>;
 }
 
 export interface SharedInbox extends Inbox {
-  query(endpoint: string, query: InboxQuery, token?: string | null, signal?: AbortSignal): Promise<InboxPage>;
+  query(endpoint: string, query: InboxQuery | { cursor: string }, token?: string | null, signal?: AbortSignal): Promise<InboxPage>;
 }
 
 export interface PersonalInbox extends Inbox {
-  query(endpoint: string, query: InboxQuery, token: string, signal?: AbortSignal): Promise<InboxPage>;
+  query(endpoint: string, query: InboxQuery | { cursor: string }, token: string, signal?: AbortSignal): Promise<InboxPage>;
   export(endpoint: string, token: string, cursor?: string, signal?: AbortSignal): Promise<InboxPage>;
 }
 

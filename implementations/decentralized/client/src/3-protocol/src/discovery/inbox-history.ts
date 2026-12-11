@@ -1,4 +1,4 @@
-import { GraffitiErrorCursorExpired, type JSONSchema } from "@graffiti-garden/api";
+import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import {
   type InboxMessage,
   type InboxPage,
@@ -30,14 +30,13 @@ export interface InboxReadOptions {
 }
 
 export type InboxAccess = { role: "shared"; token?: string | null } | { role: "personal"; token: string };
-type ReadPage = (query: InboxQuery, signal?: AbortSignal) => Promise<InboxPage>;
+type ReadPage = (query: InboxQuery | { cursor: string }, signal?: AbortSignal) => Promise<InboxPage>;
 
 type StreamSource = { options?: InboxReadOptions } & (
   | {
       kind: "query";
       inboxUrl: string;
-      tags: Uint8Array[];
-      schema: JSONSchema;
+      query: InboxQuery;
       inboxToken?: string | null;
       readPage: ReadPage;
     }
@@ -106,7 +105,7 @@ export class InboxHistory {
     const { inboxUrl, inboxToken } = source;
     const type = source.kind === "export" ? "export" : "query";
     const body = source.kind === "query"
-      ? new Uint8Array(dagCborEncode({ tags: source.tags, schema: source.schema }))
+      ? new Uint8Array(dagCborEncode(source.query))
       : undefined;
     const refresh = source.options?.refresh !== false;
     const messageIdsCacheKey = source.kind === "continue"
@@ -136,7 +135,7 @@ export class InboxHistory {
         return source.readPage({ cursor }, signal);
       }
       if (source.kind !== "query") throw new GraffitiErrorCursorExpired("Cursor is stale");
-      return source.readPage({ tags: source.tags, schema: source.schema }, signal);
+      return source.readPage(source.query, signal);
     };
 
     type Page = {
@@ -298,8 +297,7 @@ export class InboxHistory {
 
   query(
     inboxUrl: string,
-    tags: Uint8Array[],
-    schema: JSONSchema,
+    query: InboxQuery,
     access: InboxAccess = { role: "shared" },
     options?: InboxReadOptions,
   ): MessageStream {
@@ -308,7 +306,7 @@ export class InboxHistory {
     return this.messageStreamer({
       kind: "query",
       inboxUrl,
-      ...structuredClone({ tags, schema }),
+      query: structuredClone(query),
       inboxToken: access.token,
       readPage,
       options,

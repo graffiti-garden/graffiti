@@ -11,7 +11,6 @@ import {
   ALLOWED_ATTESTATION_METHOD_HMAC_SHA256, CHANNEL_ATTESTATION_METHOD_HMAC_SHA256,
   CONTENT_ADDRESS_METHOD_SHA256, STRING_ENCODER_METHOD_BASE64URL,
 } from "../../2-primitives/src/index.js";
-import { inboxTags } from "./inbox-tags.js";
 import { decode as dagCborDecode } from "@ipld/dag-cbor";
 import {
   type infer as infer_,
@@ -34,7 +33,6 @@ export const MAX_OBJECT_SIZE_BYTES = 32 * 1024;
 
 export interface EncodedObject<Schema extends JSONSchema = {}> {
   object: GraffitiObject<Schema>;
-  tags: Uint8Array[];
   objectBytes: Uint8Array;
   allowedTickets?: Uint8Array[];
 }
@@ -124,7 +122,6 @@ export class ObjectEncoding {
     // Return object URL and allowed secrets
     return {
       object,
-      tags: await inboxTags(object),
       objectBytes,
       ...(allowedTickets ? { allowedTickets } : {}),
     };

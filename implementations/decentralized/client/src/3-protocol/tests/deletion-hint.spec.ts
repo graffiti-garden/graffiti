@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { GraffitiErrorCursorExpired, GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { inboxPayload, ValidationGraffiti, serveMessages, inboxPage, collectDiscovery, mockSession, actor, bucketEndpoint, inboxEndpoint, channel } from "./discovery-fixture.js";
-import { channelTag } from "../src/inbox-tags.js";
 import type { IndexedInboxMessage } from "../../1-services/src/inboxes/custom-cloudflare/tests/inbox-page.js";
 
 function hint(message: IndexedInboxMessage): IndexedInboxMessage {
@@ -25,9 +24,7 @@ describe("Verified deletion hints", () => {
 
     await expect(graffiti.delete(partial.url, { actor })).resolves.toEqual(partial);
     expect(remove).toHaveBeenCalledWith(bucketEndpoint, "original", "session-token");
-    const { tags } = send.mock.calls[0][2];
-    expect(tags).toHaveLength(2);
-    expect(tags).toEqual(expect.arrayContaining([new TextEncoder().encode(partial.url), await channelTag(channel)]));
+    expect(send.mock.calls[0][1]).toMatchObject({ url: partial.url, channels: [channel] });
   });
 
   test.each([

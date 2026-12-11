@@ -8,22 +8,22 @@ import { Inboxes } from "../../../1-services/src/inboxes/custom-cloudflare/index
 import { GraffitiErrorUnauthorized } from "../../../1-services/index.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { GraffitiErrorCursorExpired, type GraffitiObjectBase } from "@graffiti-garden/api";
-import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
+import { decode as dagCborDecode } from "@ipld/dag-cbor";
 
 describe("InboxHistory", async () => {
   useCloudflareTestEnvironment();
   const { inboxEndpoint, token: inboxToken } = decentralizedTestUsers[0];
   const inboxes = new InboxHistory(createInboxAdapters());
   const http = new Inboxes();
-  const send = (endpoint: string, { object, ...body }: { object: GraffitiObjectBase; tags: Uint8Array[]; payload: Uint8Array }) => http.send(endpoint, object, body);
+  const send = (endpoint: string, { object, payload }: { object: GraffitiObjectBase; payload: Uint8Array }) => http.send(endpoint, object, payload);
 
   test("send and query", async () => {
-    const tags = [randomBytes(), randomBytes()];
+    const channels = [crypto.randomUUID(), crypto.randomUUID()];
     const metadata = randomBytes();
     const object: GraffitiObjectBase = {
       url: "url:example",
       actor: "did:example",
-      channels: ["example", "something"],
+      channels,
       value: {
         nested: {
           property: [1, "askdfj", null],
@@ -32,14 +32,9 @@ describe("InboxHistory", async () => {
       allowed: ["did:example2"],
     };
 
-    const sending = {
-      payload: metadata,
-      object,
-      tags,
-    };
-    const messageId = await send(inboxEndpoint, sending);
+    const messageId = await http.send(inboxEndpoint, object, metadata);
 
-    const iterator = inboxes.query(inboxEndpoint, tags, {}, { role: "personal", token: inboxToken });
+    const iterator = inboxes.query(inboxEndpoint, { channels, schema: {} }, { role: "personal", token: inboxToken });
 
     const result = await iterator.next();
     assert(!result.done);
@@ -52,10 +47,10 @@ describe("InboxHistory", async () => {
   });
 
   test("query with continue", async () => {
-    const tags = [randomBytes(), randomBytes()];
+    const channels = [crypto.randomUUID(), crypto.randomUUID()];
 
     const nullResult = await inboxes
-      .query(inboxEndpoint, tags, {}, { role: "personal", token: inboxToken })
+      .query(inboxEndpoint, { channels, schema: {} }, { role: "personal", token: inboxToken })
       .next();
     assert(nullResult.done);
     const cursor = nullResult.value;
@@ -66,7 +61,7 @@ describe("InboxHistory", async () => {
       object: {
         url: "url:example",
         actor: "did:example",
-        channels: ["example", "something"],
+        channels: [crypto.randomUUID(), channels[0]],
         value: {
           nested: {
             property: [1, "askdfj", null],
@@ -74,7 +69,6 @@ describe("InboxHistory", async () => {
         },
         allowed: ["did:example2"],
       },
-      tags: [randomBytes(), tags[0]],
       payload: metadata,
     });
 
@@ -86,10 +80,10 @@ describe("InboxHistory", async () => {
   });
 
   test("unauthorized access", async () => {
-    const tags = [randomBytes()];
+    const channels = [crypto.randomUUID()];
 
     await expect(
-      inboxes.query(inboxEndpoint, tags, {}, { role: "personal", token: "invalid-token" }).next(),
+      inboxes.query(inboxEndpoint, { channels, schema: {} }, { role: "personal", token: "invalid-token" }).next(),
     ).rejects.toThrowError(GraffitiErrorUnauthorized);
     await expect(
       inboxes.export(inboxEndpoint, "invalid-token").next(),
@@ -97,18 +91,17 @@ describe("InboxHistory", async () => {
   }, 30000);
 
   test("query paged", async () => {
-    const tags = [randomBytes(), randomBytes()];
+    const channels = [crypto.randomUUID(), crypto.randomUUID()];
 
     const numSends = 211;
     const sentIds = new Set<string>();
     for (let i = 0; i < numSends; i++) {
       sentIds.add(await send(inboxEndpoint, {
-        tags,
         payload: randomBytes(),
         object: {
           url: "url:example",
           actor: "did:example",
-          channels: ["example", "something"],
+          channels,
           value: {
             nested: {
               property: [1, "askdfj", null],
@@ -121,25 +114,8 @@ describe("InboxHistory", async () => {
 
     let cursor: string | undefined;
     for (const [page, expectedCount] of [10, 100, 101].entries()) {
-      const response = await fetch(
-        `${inboxEndpoint}/query`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/cbor",
-            Authorization: `Bearer ${inboxToken}`,
-          },
-          body: dagCborEncode(cursor
-            ? { cursor }
-            : { tags: [tags[1]], schema: {} }).slice(),
-        },
-      );
-      expect(response.status).toBe(200);
-      const pageResult = dagCborDecode(new Uint8Array(await response.arrayBuffer())) as {
-        results: unknown[];
-        hasMore: boolean;
-        cursor: string;
-      };
+      const pageResult = await http.query(inboxEndpoint, cursor
+        ? { cursor } : { channels: [channels[1]], schema: {} }, inboxToken);
       expect(pageResult.results).toHaveLength(expectedCount);
       expect(pageResult.hasMore).toBe(page < 2);
       cursor = pageResult.cursor;
@@ -147,8 +123,7 @@ describe("InboxHistory", async () => {
 
     const iterator = inboxes.query(
       inboxEndpoint,
-      [randomBytes(), tags[1], randomBytes()],
-      {},
+      { channels: [crypto.randomUUID(), channels[1], crypto.randomUUID()], schema: {} },
       { role: "personal", token: inboxToken },
     );
 
@@ -238,7 +213,7 @@ describe("InboxHistory unit", () => {
     vi.stubGlobal("fetch", fetch);
     const history = new InboxHistory(createInboxAdapters());
     const stream = () => kind === "query"
-      ? history.query(inboxUrl, [new Uint8Array([1])], {}, { role: "shared", token: "token" })
+      ? history.query(inboxUrl, { channels: ["test"], schema: {} }, { role: "shared", token: "token" })
       : history.export(inboxUrl, "token");
     const fresh = [];
     for await (const item of stream()) fresh.push(item);
@@ -276,7 +251,7 @@ describe("InboxHistory unit", () => {
       );
 
       const inboxes = new InboxHistory(createInboxAdapters());
-      const next = inboxes.query(inboxUrl, [], {}).next();
+      const next = inboxes.query(inboxUrl, { channels: [], schema: {} }).next();
       await expect(next).rejects.toBeInstanceOf(Error);
       if (stage === "request" || stage === "body") await expect(next).rejects.toBe(failure);
       expect(fetch).toHaveBeenCalledOnce();
@@ -285,12 +260,12 @@ describe("InboxHistory unit", () => {
       // A later poll can recover, starting from the same position rather
       // than a cursor from an unreadable or malformed response.
       fetch.mockImplementation(async () => queryPage([message], "recovered"));
-      const recovered = inboxes.query(inboxUrl, [], {});
+      const recovered = inboxes.query(inboxUrl, { channels: [], schema: {} });
       expect((await recovered.next()).value).toEqual(message);
       expect((await recovered.next()).done).toBe(true);
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(dagCborDecode(fetch.mock.calls[1][1]!.body as Uint8Array))
-        .toEqual({ tags: [], schema: {} });
+        .not.toHaveProperty("cursor");
     });
 
     test("a rejected lock request rejects the stream", async () => {
@@ -300,7 +275,7 @@ describe("InboxHistory unit", () => {
       enableLockPath(vi.fn(() => Promise.reject(error)));
 
       await expect(
-        inboxes.query("https://example.test/inbox", [], {}).next(),
+        inboxes.query("https://example.test/inbox", { channels: [], schema: {} }).next(),
       ).rejects.toBe(error);
     });
 
@@ -320,7 +295,7 @@ describe("InboxHistory unit", () => {
       enableLockPath(request);
 
       await expect(
-        inboxes.query("https://example.test/inbox", [], {}).next(),
+        inboxes.query("https://example.test/inbox", { channels: [], schema: {} }).next(),
       ).rejects.toThrow("Timed out waiting for another tab's inbox query");
       expect(request).toHaveBeenCalledOnce();
     });
@@ -339,7 +314,7 @@ describe("InboxHistory unit", () => {
       const read = async () => {
         const messages = [];
         const stream = kind === "query"
-          ? history.query(inboxUrl, [new Uint8Array([1])], {}, { role: "shared", token: "token" })
+          ? history.query(inboxUrl, { channels: ["test"], schema: {} }, { role: "shared", token: "token" })
           : history.export(inboxUrl, "token");
         for await (const item of stream) messages.push(item);
         return messages;
@@ -355,9 +330,9 @@ describe("InboxHistory unit", () => {
       vi.stubGlobal("fetch", fetch);
       const inboxes = new InboxHistory(createInboxAdapters());
       const read = { refresh: false };
-      async function collect(options = read, token = "owner", tags: Uint8Array[] = []) {
+      async function collect(options = read, token = "owner", channels: string[] = []) {
         const results = [];
-        for await (const result of inboxes.query(inboxUrl, tags, {}, { role: "shared", token }, options)) results.push(result);
+        for await (const result of inboxes.query(inboxUrl, { channels, schema: {} }, { role: "shared", token }, options)) results.push(result);
         return results;
       }
       expect(await collect()).toEqual([message]);
@@ -369,7 +344,7 @@ describe("InboxHistory unit", () => {
       expect(fetch).toHaveBeenCalledTimes(3);
 
       fetch.mockImplementation(async () => queryPage([], "empty"));
-      const missing = [new Uint8Array([99])];
+      const missing = ["missing"];
       expect(await collect(read, "owner", missing)).toEqual([]);
       expect(await collect(read, "owner", missing)).toEqual([]);
       expect(fetch).toHaveBeenCalledTimes(4);
@@ -406,7 +381,7 @@ describe("InboxHistory unit", () => {
       });
       vi.stubGlobal("fetch", fetch);
 
-      const iterator = inboxes.query(inboxUrl, [new Uint8Array([1])], {});
+      const iterator = inboxes.query(inboxUrl, { channels: ["test"], schema: {} });
       expect((await iterator.next()).value).toEqual(message);
       await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
       expect(fetch.mock.calls[1][0]).toBe(`${inboxUrl}/query`);
@@ -423,7 +398,7 @@ describe("InboxHistory unit", () => {
         .mockResolvedValueOnce(new Response("stale", { status: 410 }));
       vi.stubGlobal("fetch", fetch);
 
-      const iterator = new InboxHistory(createInboxAdapters()).query(inboxUrl, [new Uint8Array([1])], {});
+      const iterator = new InboxHistory(createInboxAdapters()).query(inboxUrl, { channels: ["test"], schema: {} });
       expect((await iterator.next()).value).toEqual(message);
       await expect(iterator.next()).rejects.toBeInstanceOf(
         GraffitiErrorCursorExpired,
@@ -458,7 +433,7 @@ describe("InboxHistory unit", () => {
       }));
       vi.stubGlobal("fetch", vi.fn(async () => queryPage([message], "cursor-1", true)));
 
-      const iterator = inboxes.query(inboxUrl, [new Uint8Array([1])], {});
+      const iterator = inboxes.query(inboxUrl, { channels: ["test"], schema: {} });
       expect((await iterator.next()).value).toEqual(message);
       await prefetchStarted;
       await inboxes.deleteCachedQuery(cacheKey);
@@ -474,13 +449,13 @@ describe("InboxHistory unit", () => {
         .mockResolvedValueOnce(queryPage([], "cursor-2"));
       vi.stubGlobal("fetch", fetch);
       const inboxes = new InboxHistory(createInboxAdapters());
-      const tags = [new Uint8Array([1])];
+      const channels = ["test"];
 
-      const first = inboxes.query(inboxUrl, tags, {});
+      const first = inboxes.query(inboxUrl, { channels, schema: {} });
       expect((await first.next()).value).toEqual(message);
       expect((await first.next()).done).toBe(true);
 
-      const second = inboxes.query(inboxUrl, tags, {});
+      const second = inboxes.query(inboxUrl, { channels, schema: {} });
       expect((await second.next()).value).toEqual(message);
       expect((await second.next()).done).toBe(true);
       expect(fetch).toHaveBeenCalledTimes(2);
@@ -507,7 +482,7 @@ describe("InboxHistory unit", () => {
       }));
       vi.stubGlobal("fetch", vi.fn(async () => queryPage([message], "cursor-1")));
 
-      const iterator = inboxes.query(inboxUrl, [new Uint8Array([1])], {});
+      const iterator = inboxes.query(inboxUrl, { channels: ["test"], schema: {} });
       try {
         expect((await iterator.next()).value).toEqual(message);
         expect(held).toBe(false);
@@ -534,7 +509,7 @@ describe("InboxHistory unit", () => {
       }));
       vi.stubGlobal("fetch", vi.fn(async () => queryPage([message], "cursor-1")));
 
-      const iterator = inboxes.query(inboxUrl, [new Uint8Array([1])], {});
+      const iterator = inboxes.query(inboxUrl, { channels: ["test"], schema: {} });
       expect((await iterator.next()).value).toEqual(message);
       expect(held).toBe(false);
       await iterator.return("");
@@ -574,9 +549,9 @@ describe("InboxHistory unit", () => {
       });
       vi.stubGlobal("fetch", fetch);
 
-      const tags = [new Uint8Array([1])];
-      const first = inboxes.query(inboxUrl, tags, {});
-      const second = inboxes.query(inboxUrl, tags, {});
+      const channels = ["test"];
+      const first = inboxes.query(inboxUrl, { channels, schema: {} });
+      const second = inboxes.query(inboxUrl, { channels, schema: {} });
       const firstPending = first.next();
       const secondPending = second.next();
       const firstResult = await firstPending;

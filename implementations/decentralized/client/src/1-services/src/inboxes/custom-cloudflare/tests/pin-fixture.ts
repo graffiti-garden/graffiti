@@ -7,13 +7,12 @@ export function usePinFixture() {
   const [owner] = decentralizedTestUsers;
   const inboxes = new Inboxes();
   const message = () => ({
-    tags: [crypto.getRandomValues(new Uint8Array(32))],
     object: { url: `graffiti:${crypto.randomUUID()}`, actor: owner.actor, channels: [], value: {} },
     payload: Uint8Array.of(0, 128, 255),
   });
   const send = (endpoint: string) => {
-    const { object, ...body } = message();
-    return inboxes.send(endpoint, object, body);
+    const { object, payload } = message();
+    return inboxes.send(endpoint, object, payload);
   };
   const update = (endpoint: string, operation: "pin" | "unpin", ids: string[], token?: string) => fetch(`${endpoint}/${operation}`, {
     method: "POST",

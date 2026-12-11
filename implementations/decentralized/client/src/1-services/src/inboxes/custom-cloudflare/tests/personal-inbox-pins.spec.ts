@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { createInboxAdapters } from "../../../index.js";
 import { expectPersonalInboxPins } from "../../../../tests/personal-inbox.js";
+import { expectInboxQueries } from "../../../../tests/inbox-query.js";
 import { decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
 import { usePinFixture } from "./pin-fixture.js";
 
@@ -8,6 +9,9 @@ describe("Personal inbox pins", () => {
   const [owner, other] = decentralizedTestUsers;
   const adapter = createInboxAdapters().personal(owner.inboxEndpoint);
   const { message, send, update, pins } = usePinFixture();
+
+  test("queries by URL or channel and applies the schema", () =>
+    expectInboxQueries(adapter, owner.inboxEndpoint, owner.token));
 
   test("send remains anonymous; only the owner can pin a personal inbox", async () => {
     await expectPersonalInboxPins(adapter, owner.inboxEndpoint, owner.token, message());

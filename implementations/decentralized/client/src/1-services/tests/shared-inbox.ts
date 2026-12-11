@@ -3,12 +3,12 @@ import { expect } from "vitest";
 import type { SharedInbox } from "../index.js";
 
 export async function expectSharedInboxPins(
-  inbox: SharedInbox, endpoint: string, ownerToken: string, otherToken: string, { object, ...body }: Parameters<SharedInbox["send"]>[2] & { object: GraffitiObjectBase },
+  inbox: SharedInbox, endpoint: string, ownerToken: string, otherToken: string, { object, payload }: { object: GraffitiObjectBase; payload: Uint8Array },
 ) {
-  const messageId = await inbox.send(endpoint, object, body);
+  const messageId = await inbox.send(endpoint, object, payload);
   const expectPin = async (pinnedByMe: boolean, token?: string) => {
-    const page = await inbox.query(endpoint, { tags: body.tags, schema: {} }, token);
-    expect(page.results).toEqual([{ messageId, payload: body.payload, pinnedByMe }]);
+    const page = await inbox.query(endpoint, { url: object.url, schema: {} }, token);
+    expect(page.results).toEqual([{ messageId, payload, pinnedByMe }]);
   };
 
   await expectPin(false, ownerToken);

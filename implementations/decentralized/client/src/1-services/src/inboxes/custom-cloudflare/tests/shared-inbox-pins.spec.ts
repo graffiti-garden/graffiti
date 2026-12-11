@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { createInboxAdapters } from "../../../index.js";
 import { expectSharedInboxPins } from "../../../../tests/shared-inbox.js";
+import { expectInboxQueries } from "../../../../tests/inbox-query.js";
 import { decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
 import { usePinFixture } from "./pin-fixture.js";
 
@@ -8,6 +9,9 @@ describe("Shared inbox pins", () => {
   const [owner, other] = decentralizedTestUsers;
   const adapter = createInboxAdapters().shared(decentralizedSharedInbox);
   const { environment, message, send, update, pins } = usePinFixture();
+
+  test("queries by URL or channel and applies the schema", () =>
+    expectInboxQueries(adapter, decentralizedSharedInbox, owner.token));
 
   test("pins are idempotent and accounts can only remove their own", async () => {
     await expectSharedInboxPins(adapter, decentralizedSharedInbox,

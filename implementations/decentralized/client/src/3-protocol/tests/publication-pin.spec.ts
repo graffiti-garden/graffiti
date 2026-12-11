@@ -25,9 +25,9 @@ function setup() {
     sharedInboxes: [{ ...service, serviceEndpoint: shared }],
     storageBucket: { ...service, serviceEndpoint: bucket },
   });
-  const send = vi.spyOn(graffiti.services.inboxes, "send").mockImplementation(async endpoint => endpoint);
-  const pin = vi.spyOn(graffiti.services.inboxes, "pin").mockResolvedValue();
-  const unpin = vi.spyOn(graffiti.services.inboxes, "unpin").mockResolvedValue();
+  const send = vi.spyOn(Inboxes.prototype, "send").mockImplementation(async endpoint => endpoint);
+  const pin = vi.spyOn(Inboxes.prototype, "pin").mockResolvedValue();
+  const unpin = vi.spyOn(Inboxes.prototype, "unpin").mockResolvedValue();
   const put = vi.spyOn(graffiti.services.buckets, "put").mockResolvedValue();
   const remove = vi.spyOn(graffiti.services.buckets, "delete").mockResolvedValue();
   return { graffiti, send, pin, unpin, put, remove };
@@ -38,12 +38,19 @@ describe("Publication pins", () => {
 
   test("sends the object URL and stored byte length to each inbox", async () => {
     const { graffiti, send, put } = setup();
-    const object = await graffiti.post<{}>({ value: {}, channels: [] }, { actor });
+    const channels = ["quiet"];
+    const object = await graffiti.post<{}>({ value: {}, channels }, { actor });
     expect(send.mock.calls.map(([endpoint]) => endpoint).sort()).toEqual([personal, shared].sort());
     const size = put.mock.calls[0][2].byteLength;
-    for (const [, , body] of send.mock.calls) {
-      expect(body).not.toHaveProperty("objectUrl");
-      expect(decode(body.payload)).toMatchObject({ objectUrl: object.url, size });
+    for (const [endpoint, index, payload] of send.mock.calls) {
+      const reference = decode(payload);
+      expect(reference).toMatchObject({ objectUrl: object.url, size });
+      expect(index).toEqual(object);
+      if (endpoint === shared) {
+        expect(reference).not.toHaveProperty("channels");
+      } else {
+        expect(reference).toHaveProperty("channels", channels);
+      }
     }
   });
 
@@ -122,8 +129,9 @@ describe("Publication pins", () => {
       return endpoint;
     });
     vi.spyOn(console, "error").mockImplementation(() => {});
-    await expect(graffiti.post({ value: {}, channels: [], allowed: [recipient] }, { actor })).resolves.toMatchObject({ actor });
-    expect(send).toHaveBeenCalledWith(inbox, expect.objectContaining({ channels: [], allowed: [recipient] }), expect.any(Object));
+    const channels = ["private-channel"];
+    await expect(graffiti.post({ value: {}, channels, allowed: [recipient] }, { actor })).resolves.toMatchObject({ actor });
+    expect(send).toHaveBeenCalledWith(inbox, expect.objectContaining({ channels, allowed: [recipient] }), expect.any(Uint8Array));
     expect(pin.mock.calls).toEqual([[personal, [personal], "token"]]);
   });
 });

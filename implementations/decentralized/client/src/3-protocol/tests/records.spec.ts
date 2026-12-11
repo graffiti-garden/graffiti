@@ -50,7 +50,7 @@ test("encodes the record kind in announcement metadata", async () => {
   const { personalInbox } = fixture.sessionMethods.resolveSession(session);
   const endpoint = personalInbox.serviceEndpoint;
   const { results: messages } = await createInboxAdapters().personal(endpoint).query(
-    endpoint, { tags: [new TextEncoder().encode(object.url)], schema: {} }, personalInbox.token,
+    endpoint, { url: object.url, schema: {} }, personalInbox.token,
   );
   expect(messages).toHaveLength(1);
   const reference = dagCborDecode<{ objectUrl: string; size: number; metadata: Uint8Array }>(messages[0].payload);

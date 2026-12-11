@@ -1,7 +1,9 @@
-import type { GraffitiObject } from "@graffiti-garden/api";
+import { getPublicKeyAsync } from "@noble/ed25519";
+import { sha256 } from "@noble/hashes/webcrypto.js";
 import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { compactMessage, CloudflareInboxMessageSchema } from "./compact.js";
-import type { InboxQuery, PersonalInbox, SharedInbox } from "../../../index.js";
+import type { GraffitiObjectBase } from "@graffiti-garden/api";
+import type { DecentralizedIdentifiers, InboxQuery, PersonalInbox, SharedInbox } from "../../../index.js";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "../../common/custom-cloudflare/http.js";
 import { array, boolean, strictObject, string } from "zod/mini";
@@ -10,19 +12,38 @@ import { array, boolean, strictObject, string } from "zod/mini";
 // are handled by the caller; this client has no persistent state.
 const INBOX_REQUEST_TIMEOUT_MS = 30_000;
 
+// Keep the existing inbox lookup keys. These bytes are only for indexing.
+async function channelTag(channel: string): Promise<Uint8Array> {
+  const seed = await sha256(new TextEncoder().encode(channel));
+  return Uint8Array.of(0, ...await getPublicKeyAsync(seed));
+}
+
 export class Inboxes implements SharedInbox, PersonalInbox {
+  constructor(private readonly personalInboxDids?: DecentralizedIdentifiers) {}
+
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
-  async send(inboxUrl: string, index: GraffitiObject<{}>, message: Parameters<SharedInbox["send"]>[2]): Promise<string> {
+  private async isAuthorsPersonalInbox(endpoint: string, actor: string): Promise<boolean> {
+    if (!this.personalInboxDids) return false;
+    const doc = await this.personalInboxDids.resolve(actor).catch(() => undefined);
+    return doc?.id === actor && !!doc.service?.some(service =>
+      service.id === "#graffitiPersonalInbox" && service.type === "GraffitiInbox" && service.serviceEndpoint === endpoint);
+  }
+
+  async send(inboxUrl: string, index: GraffitiObjectBase, payload: Uint8Array): Promise<string> {
     verifyHTTPSEndpoint(inboxUrl);
     const url = `${inboxUrl}/send`;
+    const tags = [new TextEncoder().encode(index.url), ...await Promise.all(Array.from(new Set(index.channels), channelTag))];
+    // Other inboxes can use the lookup keys without learning the channel names.
+    const object = index.channels.length && await this.isAuthorsPersonalInbox(inboxUrl, index.actor)
+      ? index : { ...index, channels: [] };
 
     const response = await fetchWithErrorHandling(url, {
       method: "PUT",
       headers: {
         "Content-Type": "application/cbor",
       },
-      body: await graffitiToCBOR({ m: compactMessage({ object: index, ...message }) }),
+      body: await graffitiToCBOR({ m: compactMessage({ object, tags, payload }) }),
     });
 
     const cbor = dagCborDecode(await response.arrayBuffer());
@@ -51,13 +72,17 @@ export class Inboxes implements SharedInbox, PersonalInbox {
     }
   }
 
-  query(
+  async query(
     inboxUrl: string,
-    query: InboxQuery,
+    query: InboxQuery | { cursor: string },
     inboxToken?: string | null,
     signal?: AbortSignal,
   ) {
-    return this.fetchPage(inboxUrl, "query", query, inboxToken, signal);
+    if ("cursor" in query) return this.fetchPage(inboxUrl, "query", query, inboxToken, signal);
+    const tags = "url" in query
+      ? [new TextEncoder().encode(query.url)]
+      : await Promise.all(query.channels.map(channelTag));
+    return this.fetchPage(inboxUrl, "query", { tags, schema: query.schema }, inboxToken, signal);
   }
 
   export(

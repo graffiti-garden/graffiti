@@ -23,7 +23,7 @@ class PersonalPinGraffiti extends GraffitiDecentralized {
   async announcement(id: string, pinned = false) {
     const encoded = await this.objectEncoding.encode<{}>({ value: { id }, channels: [channel] }, author);
     const message: IndexedInboxMessage = { messageId: id, pinnedByMe: pinned,
-      body: { object: encoded.object, tags: encoded.tags, payload: inboxPayload(encoded.object, { k: id }) } };
+      body: { object: encoded.object, payload: inboxPayload(encoded.object, { k: id }) } };
     return { message, bytes: encoded.objectBytes };
   }
 }
@@ -317,7 +317,7 @@ describe("Personal inbox pins", () => {
       ids.forEach(id => serverPins.delete(id));
     });
     const stream = graffiti.querySingleEndpoint<{}>(personal,
-      { tags: removed.message.body.tags, objectSchema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
+      { url: removed.message.body.object.url, schema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
     // Both objects have been delivered, but their pins have not been flushed.
     for (const item of [removed, kept]) {
       expect((await stream.next()).value).toMatchObject({ object: item.message.body.object });
@@ -352,7 +352,7 @@ describe("Personal inbox pins", () => {
     pin.mockRejectedValueOnce(new TypeError("Offline"));
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const stream = graffiti.querySingleEndpoint<{}>(personal,
-      { tags: item.message.body.tags, objectSchema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
+      { url: item.message.body.object.url, schema: {} }, { role: "personal", token: "token" }, actor, { pin: true });
     expect((await stream.next()).value).toMatchObject({ object: item.message.body.object });
     await stream.return("");
     expect(pin).toHaveBeenCalledOnce();
