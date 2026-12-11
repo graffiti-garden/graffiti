@@ -4,7 +4,23 @@ import { Inboxes as CloudflareInboxes } from "./inboxes/custom-cloudflare/index.
 import { DecentralizedIdentifiers } from "./dids/did-web-plc/index.js";
 import { verifyHTTPSEndpoint } from "./common/custom-cloudflare/http.js";
 
-export { Authorization } from "./auth/oauth2/index.js";
+import { AuthorizationIssuers } from "./auth/oauth2/index.js";
+import { AccountProviders } from "./account-providers/custom-cloudflare/index.js";
+export { AuthorizationIssuers, AccountProviders };
+
+export function createLoginServices() {
+  const authorizationIssuers = new AuthorizationIssuers();
+  const accountProviders = new AccountProviders();
+  return {
+    authorizationIssuers,
+    accountProviders,
+    captureLoginCallback() {
+      if (typeof window === "undefined") return;
+      const url = new URL(window.location.href);
+      return accountProviders.captureCallback(url) ?? authorizationIssuers.captureCallback(url);
+    },
+  };
+}
 export { DecentralizedIdentifiers };
 
 function httpsAdapter<T>(adapter: T): (endpoint: string) => T {

@@ -1,6 +1,6 @@
 import type { GraffitiLoginEvent } from "@graffiti-garden/api";
 import { expect, test } from "vitest";
-import { Authorization, DecentralizedIdentifiers, createInboxAdapters, createStorageBucketAdapter } from "../../../1-services/src/index.js";
+import { createLoginServices, DecentralizedIdentifiers, createInboxAdapters, createStorageBucketAdapter } from "../../../1-services/src/index.js";
 import { Sessions } from "../../src/sessions/sessions.js";
 import { useProtocolTestEnvironment } from "../environment.js";
 
@@ -11,7 +11,7 @@ test("login state belongs to an explicit request, not restored sessions", async 
   const actor = sessions[1].actor;
   const restored = new Sessions({
     dids: new DecentralizedIdentifiers(),
-    authorization: new Authorization(),
+    ...createLoginServices(),
     inboxes: createInboxAdapters(),
     storageBucket: createStorageBucketAdapter(),
   });

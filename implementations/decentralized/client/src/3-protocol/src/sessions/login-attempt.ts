@@ -1,10 +1,9 @@
 import type { GraffitiLoginEvent } from "@graffiti-garden/api";
 import { array, enum as enum_, object, optional, string, tuple, url, type infer as infer_ } from "zod/mini";
 
-import { PendingLoginStorage } from "../../../1-services/src/auth/pending-login-storage.js";
+import { PendingLoginStorage } from "../../../shared/pending-login-storage.js";
 
 const pendingAttempts = new PendingLoginStorage("graffiti-pending-attempt:");
-export const LOGIN_ATTEMPT_PARAM = "graffitiLoginAttempt";
 
 /** One explicit login, including retries and redirects; never a restored session. */
 export class LoginAttempts {
@@ -15,26 +14,29 @@ export class LoginAttempts {
     private onFinish?: (attempt: LoginAttempt) => void,
   ) {}
 
-  restore(id: string) {
-    const parsed = LoginAttemptSchema.safeParse(pendingAttempts.load(id));
-    if (parsed.success && parsed.data.id === id) this.current = parsed.data;
-  }
-
-  returnUrl(attempt: LoginAttempt) {
-    const url = new URL(window.location.href);
-    url.searchParams.set(LOGIN_ATTEMPT_PARAM, attempt.id);
-    return url.toString();
+  restore(requestId: string) {
+    const parsed = LoginAttemptSchema.safeParse(pendingAttempts.load(requestId));
+    if (!parsed.success || parsed.data.requestId !== requestId) {
+      throw new Error("Login expired or missing login attempt. Please start again.");
+    }
+    this.current = parsed.data;
+    return this.current;
   }
 
   begin(state?: string): LoginAttempt {
     if (this.current) throw new Error("A login is already in progress");
-    this.current = { id: crypto.randomUUID(), state };
+    this.current = { state };
     return this.current;
   }
 
-  save(attempt: LoginAttempt) {
-    if (this.current !== attempt) return;
-    pendingAttempts.save(attempt.id, attempt);
+  saveRedirect(attempt: LoginAttempt, requestId: string) {
+    pendingAttempts.save(requestId, { ...attempt, requestId });
+    attempt.requestId = requestId;
+  }
+
+  endRequest(attempt: LoginAttempt) {
+    if (attempt.requestId) pendingAttempts.remove(attempt.requestId);
+    delete attempt.requestId;
   }
 
   finish(
@@ -42,7 +44,7 @@ export class LoginAttempts {
     detail: GraffitiLoginEvent["detail"],
   ) {
     if (this.current !== attempt) return;
-    pendingAttempts.remove(attempt.id);
+    this.endRequest(attempt);
     this.current = undefined;
     this.onFinish?.(attempt);
     this.events.dispatchEvent(new CustomEvent("login", {
@@ -75,7 +77,8 @@ export const AuthorizationProgressSchema = object({
 });
 
 const LoginAttemptSchema = object({
-  id: string(),
+  providerEndpoint: optional(url()),
+  requestId: optional(string()),
   state: optional(string()),
   authorization: optional(AuthorizationProgressSchema),
 });

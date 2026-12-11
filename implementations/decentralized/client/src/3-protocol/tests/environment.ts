@@ -1,6 +1,6 @@
 import type { GraffitiLoginEvent, GraffitiLogoutEvent, GraffitiSession } from "@graffiti-garden/api";
 import { afterAll, beforeAll } from "vitest";
-import { Authorization, DecentralizedIdentifiers, createInboxAdapters, createStorageBucketAdapter } from "../../1-services/src/index.js";
+import { createLoginServices, DecentralizedIdentifiers, createInboxAdapters, createStorageBucketAdapter } from "../../1-services/src/index.js";
 import { DecentralizedTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../1-services/src/common/custom-cloudflare/tests/environment.js";
 import { GraffitiDecentralized } from "../src/graffiti.js";
 import { Handles } from "../src/handles.js";
@@ -23,7 +23,7 @@ export function useProtocolTestEnvironment() {
     const dids = new DecentralizedIdentifiers();
     sessionMethods = new Sessions({
       dids,
-      authorization: new Authorization(),
+      ...createLoginServices(),
       inboxes: createInboxAdapters(),
       storageBucket: createStorageBucketAdapter(),
     });

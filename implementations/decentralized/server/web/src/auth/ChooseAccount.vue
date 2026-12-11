@@ -2,11 +2,18 @@
     <dialog open>
         <header>
             <a :href="returnToApp?.toString() ?? '/'" @click="handleBack">← Back</a>
-            <h1>Forgot your handle?</h1>
+            <h1>Choose an account</h1>
         </header>
 
         <main v-if="returnToApp">
-            <Login class="secondary" @success="returnActor" />
+            <p v-if="accounts === undefined" role="status">Loading accounts…</p>
+            <button v-for="account in accounts" :key="account.id" :disabled="returning" @click="returnActor(account.id)">
+                Continue as {{ account.handle }}
+            </button>
+            <Login :class="{ secondary: accounts?.length }" :disabled="returning" @success="returnActor">
+                {{ accounts?.length ? "Use another account" : "Log in" }}
+            </Login>
+            <p v-if="error" role="alert">{{ error }}</p>
         </main>
         <main v-else>
             <p>Invalid application return address.</p>
@@ -16,7 +23,8 @@
 
 <script setup lang="ts">
 import { useRoute } from "vue-router";
-import { fetchFromSelf } from "../globals";
+import { ref } from "vue";
+import { accounts, selectAccount, fetchFromSelf } from "../globals";
 import Login from "./Login.vue";
 import "./floating-panel.css";
 
@@ -44,20 +52,26 @@ function handleBack(event: MouseEvent) {
     window.location.replace(returnToApp?.toString() ?? "/");
 }
 
+const returning = ref(false);
+const error = ref("");
+
 async function returnActor(accountId: number) {
-    if (!returnToApp) return;
+    if (!returnToApp || returning.value) return;
+    returning.value = true;
+    error.value = "";
     try {
         const { actors } = await fetchFromSelf("/app/actors/list", {
             headers: { "X-Graffiti-Account": String(accountId) },
         }) as { actors: Array<{ did: string }> };
         const actor = actors[0]?.did;
         if (!actor) throw new Error("This account does not have an actor.");
+        selectAccount(accountId);
         const url = new URL(returnToApp);
-        // The client handles this actor callback as it does after account creation.
         url.searchParams.set("actor", encodeURIComponent(actor));
         window.location.replace(url.toString());
-    } catch (error) {
-        alert(`Failed to continue. ${error instanceof Error ? error.message : String(error)}`);
+    } catch (cause) {
+        error.value = cause instanceof Error ? cause.message : String(cause);
+        returning.value = false;
     }
 }
 </script>

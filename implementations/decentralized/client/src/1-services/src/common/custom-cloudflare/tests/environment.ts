@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { Resolver, type DIDDocument } from "did-resolver";
 import { afterAll, beforeAll, vi, type MockInstance } from "vitest";
-import { Authorization } from "../../../auth/oauth2/index.js";
+import { AuthorizationIssuers } from "../../../auth/oauth2/index.js";
 
 const ORIGIN = "https://localhost:5173";
 const SERVER_ROOT = fileURLToPath(new URL("../../../../../../../server/", import.meta.url));
@@ -233,34 +233,13 @@ export class DecentralizedTestEnvironment {
       decentralizedTestUsers.map((user) => [user.actor, user.token]),
     );
     this.mocks.push(
-      vi.spyOn(Authorization.prototype, "login").mockImplementation(
-        async function (
-          this: Authorization,
-          _authorizationEndpoint,
-          loginId,
-          serviceEndpoints,
-        ) {
-          const account = decentralizedTestUsers.find((user) => serviceEndpoints.includes(user.bucketEndpoint));
-          const token = account ? tokens.get(account.actor) : undefined;
-          const detail = token
-            ? { loginId, token }
-            : { loginId, error: new Error(`Unknown test login: ${loginId}`) };
-          this.eventTarget.dispatchEvent(new CustomEvent("login", { detail }));
-        },
-      ),
-    );
-    this.mocks.push(
-      vi.spyOn(Authorization.prototype, "logout").mockImplementation(
-        async function (
-          this: Authorization,
-          _authorizationEndpoint,
-          logoutId,
-        ) {
-          this.eventTarget.dispatchEvent(
-            new CustomEvent("logout", { detail: { logoutId } }),
-          );
-        },
-      ),
+      vi.spyOn(AuthorizationIssuers.prototype, "authorize").mockImplementation(async (_issuer, endpoints) => {
+        const account = decentralizedTestUsers.find(user => endpoints.includes(user.bucketEndpoint));
+        const token = account && tokens.get(account.actor);
+        if (!token) throw new Error("Unknown test login");
+        return { token };
+      }),
+      vi.spyOn(AuthorizationIssuers.prototype, "revoke").mockResolvedValue(undefined),
     );
 
     const miniflare = this.miniflare;

@@ -31,7 +31,7 @@ import {
 } from "@ipld/dag-cbor";
 
 import {
-  Authorization, DecentralizedIdentifiers, createInboxAdapters, createStorageBucketAdapter,
+  createLoginServices, DecentralizedIdentifiers, createInboxAdapters, createStorageBucketAdapter,
   type InboxAdapters,
 } from "../../1-services/src/index.js";
 import {
@@ -139,7 +139,6 @@ const LOCAL_STORAGE_REMEMBERED_HANDLE_KEY = "graffiti-login-remembered-handle";
 // @ts-ignore
 export class GraffitiDecentralized implements Graffiti {
   protected readonly dids = new DecentralizedIdentifiers();
-  protected readonly authorization = new Authorization();
   protected readonly storageBucket = createStorageBucketAdapter();
   private messageStore_: Promise<MessageStore> | undefined;
   protected readonly openMessageStore = () => this.messageStore_ ??= createMessageStore();
@@ -177,38 +176,34 @@ export class GraffitiDecentralized implements Graffiti {
 
   protected readonly defaultInboxEndpoints: string[];
   protected readonly identityCreatorEndpoint: string;
-  protected readonly replaceInitialLoginHistoryEntry: boolean;
   constructor(options?: GraffitiDecentralizedOptions, protected readonly inboxes: InboxAdapters = createInboxAdapters(this.dids)) {
     this.inboxHistory = new InboxHistory(inboxes, this.openMessageStore);
     this.sessions = new Sessions({
       dids: this.dids,
-      authorization: this.authorization,
+      ...createLoginServices(),
       storageBucket: this.storageBucket,
       inboxes,
     });
     this.sessionEvents = this.sessions.sessionEvents;
-    this.replaceInitialLoginHistoryEntry =
-      options?.replaceInitialLoginHistoryEntry ?? false;
-    if (this.replaceInitialLoginHistoryEntry) {
+    if (options?.replaceInitialLoginHistoryEntry) {
       this.sessions.initialAuthorizationNavigation = "replace";
     }
     this.defaultInboxEndpoints = options?.defaultInboxEndpoints ?? [
       "https://graffiti.actor/i/shared",
     ];
     this.identityCreatorEndpoint =
-      options?.identityCreatorEndpoint ?? "https://graffiti.actor/create";
+      options?.identityCreatorEndpoint ?? "https://graffiti.actor";
 
     this.sessions.onLoginFinish = () => this.modal?.close();
     if (this.modal) {
       this.sessions.onLoginError = async (attempt, error, actor) => {
-        alert("Login failed: " + error.message);
         let handle: string | undefined;
         try {
           if (actor) handle = await this.actorToHandle(actor);
         } catch (error) {
           console.error("Failed to load handle from actor:", error);
         }
-        await this.showLogin(attempt, handle);
+        await this.showLogin(attempt, handle, error.message);
       };
     }
 
@@ -285,10 +280,10 @@ export class GraffitiDecentralized implements Graffiti {
     await this.showLogin(attempt, proposedHandle);
   };
 
-  private async showLogin(attempt: LoginAttempt, proposedHandle?: string) {
+  private async showLogin(attempt: LoginAttempt, proposedHandle?: string, message?: string) {
     if (this.sessions.loginAttempts.current !== attempt) return;
     try {
-      await this.login_(attempt, proposedHandle);
+      await this.login_(attempt, proposedHandle, message);
     } catch (error) {
       this.sessions.loginAttempts.finish(attempt, {
         error: error instanceof Error ? error : new Error(String(error)),
@@ -296,199 +291,153 @@ export class GraffitiDecentralized implements Graffiti {
     }
   }
 
-  protected async login_(attempt: LoginAttempt, proposedHandle?: string) {
-    if (typeof window !== "undefined") {
-      let template: HTMLElement | undefined;
-      let focusAfterOpen: HTMLElement | null = null;
-      if (proposedHandle !== undefined) {
-        template = await this.modal?.displayTemplate("graffiti-login-handle");
-        if (this.sessions.loginAttempts.current !== attempt) return;
-        const input = template?.querySelector(
-          "#username",
-        ) as HTMLInputElement | null;
-        const rememberedHandle =
-          proposedHandle || this.getRememberedHandleFromBrowserStorage();
-        if (input) input.value = rememberedHandle ?? "";
-        input?.addEventListener("focus", () => input?.select());
-        focusAfterOpen = input;
-
-        template
-          ?.querySelector("#graffiti-login-handle-form")
-          ?.addEventListener("submit", async (e) => {
-            e.preventDefault();
-            input?.setAttribute("disabled", "true");
-            const submitButton = template?.querySelector(
-              "#graffiti-login-handle-submit",
-            ) as HTMLButtonElement | null;
-            submitButton?.setAttribute("disabled", "true");
-            submitButton && (submitButton.innerHTML = "Logging in...");
-
-            if (!input?.value) {
-              alert("No handle provided");
-              this.showLogin(attempt, "");
-              return;
-            }
-
-            let handle = input.value;
-            if (!handle.includes(".") && !handle.startsWith("localhost")) {
-              const defaultHost = new URL(this.identityCreatorEndpoint).host;
-              handle = `${handle}.${defaultHost}`;
-            }
-
-            let actor: string;
-            try {
-              actor = await this.handleToActor(handle);
-            } catch (e) {
-              alert("Could not find an identity associated with that handle.");
-              this.showLogin(attempt, handle);
-              return;
-            }
-
-            try {
-              await this.sessions.login(actor, attempt);
-            } catch (e) {
-              alert("Error logging in.");
-              console.error(e);
-              this.showLogin(attempt, handle);
-            }
-          });
-        template
-          ?.querySelector("#graffiti-login-forgot")
-          ?.addEventListener("click", (e) => {
-            e.preventDefault();
-            void this.loginWithoutHandle(attempt).catch((error) => {
-              this.sessions.loginAttempts.finish(attempt, {
-                error: error instanceof Error ? error : new Error(String(error)),
-              });
-            });
-          });
-      } else {
-        template = await this.modal?.displayTemplate("graffiti-login-welcome");
-        if (this.sessions.loginAttempts.current !== attempt) return;
-        template
-          ?.querySelector("#graffiti-login-existing")
-          ?.addEventListener("click", (e) => {
-            e.preventDefault();
-            this.showLogin(attempt, "");
-          });
-      }
-
-      const createUrl = new URL(this.identityCreatorEndpoint);
-      createUrl.searchParams.set(
-        "redirect_uri",
-        encodeURIComponent(this.sessions.loginAttempts.returnUrl(attempt)),
-      );
-      const createLink = template?.querySelector<HTMLAnchorElement>(
-        "#graffiti-login-new",
-      );
-      createLink?.setAttribute("href", createUrl.toString());
-      if (proposedHandle === undefined) focusAfterOpen = createLink ?? null;
-      createLink?.addEventListener("click", (event) => {
-        if (this.sessions.loginAttempts.current !== attempt) event.preventDefault();
-        else this.sessions.loginAttempts.save(attempt);
+  protected async login_(attempt: LoginAttempt, proposedHandle?: string, message?: string) {
+    if (typeof window === "undefined") {
+      const readline = await import("node:readline/promises").catch(() => {
+        throw new Error("Interactive login requires a browser or Node.js.");
       });
-      if (this.replaceInitialLoginHistoryEntry) {
-        createLink?.addEventListener("click", (event) => {
-          if (
-            event.defaultPrevented ||
-            event.button !== 0 ||
-            event.metaKey ||
-            event.ctrlKey ||
-            event.shiftKey ||
-            event.altKey
-          ) return;
-          event.preventDefault();
-          window.location.replace(createUrl.toString());
-        });
-      }
-
-      if (this.sessions.loginAttempts.current !== attempt) return;
-      await this.modal?.open();
-      focusAfterOpen?.focus();
-    } else {
-      // Node.js environment
-      const readline = await import("readline").catch((e) => {
-        throw new Error(
-          "Unrecognized environment: neither window nor readline",
-        );
-      });
-
-      console.log(
-        "If you do not already have a Graffiti handle, you can create one here:",
-      );
-      console.log(this.identityCreatorEndpoint);
-      const rl = readline.createInterface({
-        input: process.stdin,
-        output: process.stdout,
-      });
-
-      const handle: string | undefined = await new Promise((resolve) => {
-        rl.question(
-          `Please enter your handle${proposedHandle ? ` (default: ${proposedHandle})` : ""}: `,
-          (input) => {
-            rl.close();
-            resolve(input || proposedHandle);
-          },
-        );
-      });
-
-      if (!handle) {
-        throw new Error("No handle provided");
-      }
-
-      // Convert the handle to an actor
-      const actor = await this.handleToActor(handle);
-
-      await this.sessions.login(actor, attempt);
-    }
-  }
-
-  protected async loginWithoutHandle(attempt: LoginAttempt) {
-    const template = await this.modal?.displayTemplate("graffiti-login-provider");
-    if (this.sessions.loginAttempts.current !== attempt) return;
-    const defaultProvider = new URL("/", this.identityCreatorEndpoint);
-    const provider = template?.querySelector("#graffiti-provider") as HTMLInputElement | null;
-    if (provider) provider.value = defaultProvider.host;
-    provider?.addEventListener("focus", () => provider.select());
-
-    template
-      ?.querySelector("#graffiti-login-provider-form")
-      ?.addEventListener("submit", (event) => {
-        event.preventDefault();
-        try {
-          if (this.sessions.loginAttempts.current !== attempt) return;
-          const domain = provider?.value.trim() ?? "";
-          const origin = domain === defaultProvider.host
-            ? defaultProvider
-            : new URL(`https://${domain}`);
-          if (
-            !origin.hostname || origin.username || origin.password ||
-            origin.pathname !== "/" || origin.search || origin.hash
-          ) throw new Error("Invalid provider domain");
-
-          const url = new URL("/forgot-handle", origin);
-          url.searchParams.set("redirect_uri", this.sessions.loginAttempts.returnUrl(attempt));
-          this.sessions.loginAttempts.save(attempt);
-          if (this.replaceInitialLoginHistoryEntry) {
-            window.location.replace(url.toString());
-          } else {
-            window.location.assign(url.toString());
-          }
-        } catch {
-          alert("Enter a valid provider domain.");
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const answer = (await rl.question(
+          `Enter a Graffiti handle${proposedHandle ? ` (default: ${proposedHandle})` : " or press Enter to choose an account"}, or type /new to create one: `,
+        )).trim() || proposedHandle;
+        if (!answer || answer === "/new") {
+          await this.sessions.selectIdentity(answer ? "create" : "choose", this.identityCreatorEndpoint, attempt);
+        } else {
+          await this.sessions.login(await this.handleToActor(answer), attempt);
         }
-      });
+      } finally {
+        rl.close();
+      }
+      return;
+    }
 
-    template
-      ?.querySelector("#graffiti-login-provider-back")
-      ?.addEventListener("click", (event) => {
+    const view = await this.modal?.displayTemplate("graffiti-login");
+    if (!view || this.sessions.loginAttempts.current !== attempt) return;
+    const welcome = view.querySelector<HTMLElement>("#login-welcome")!;
+    const provider = view.querySelector<HTMLElement>("#login-provider")!;
+    const handle = view.querySelector<HTMLElement>("#login-handle")!;
+    const choose = view.querySelector<HTMLButtonElement>("#login-choose")!;
+    const changeProvider = view.querySelector<HTMLAnchorElement>("#change-provider")!;
+    const providerHost = view.querySelector<HTMLElement>("#provider-host")!;
+    const useHandle = view.querySelector<HTMLAnchorElement>("#use-handle")!;
+    const picker = provider.querySelector<HTMLSelectElement>("select")!;
+    const address = provider.querySelector<HTMLInputElement>("input")!;
+    const username = handle.querySelector<HTMLInputElement>("input")!;
+    const handleError = view.querySelector<HTMLElement>("#handle-error")!;
+    const notice = view.querySelector<HTMLElement>("#login-notice")!;
+    const defaultProvider = new URL(this.identityCreatorEndpoint);
+    const selectedProvider = () => attempt.providerEndpoint ?? this.identityCreatorEndpoint;
+    const updateWelcome = () => {
+      const { host } = new URL(selectedProvider());
+      providerHost.textContent = host;
+      username.placeholder = `you.${host}`;
+    };
+    picker.options[0].textContent = defaultProvider.host;
+    username.value = proposedHandle ?? this.getRememberedHandleFromBrowserStorage() ?? "";
+    updateWelcome();
+
+    const customField = provider.querySelector<HTMLElement>("#custom-provider")!;
+    const updateCustomField = () => {
+      address.disabled = picker.value !== "custom";
+      customField.hidden = address.disabled;
+      address.setCustomValidity("");
+    };
+    const clearFeedback = () => {
+      notice.textContent = "";
+      handleError.hidden = true;
+      username.removeAttribute("aria-invalid");
+    };
+    const show = (screen: HTMLElement, focus: HTMLElement) => {
+      if (screen === provider) {
+        picker.value = attempt.providerEndpoint ? "custom" : "default";
+        address.value = attempt.providerEndpoint ?? "";
+        updateCustomField();
+      }
+      for (const panel of [welcome, provider, handle]) panel.hidden = panel !== screen;
+      clearFeedback();
+      focus.focus();
+      if (screen === handle) username.select();
+    };
+    const go = (link: HTMLAnchorElement, screen: HTMLElement, focus: HTMLElement) => {
+      link.addEventListener("click", event => {
         event.preventDefault();
-        void this.showLogin(attempt, "");
+        if (!choose.disabled) show(screen, focus);
       });
+    };
+    go(changeProvider, provider, picker);
+    go(useHandle, handle, username);
+    go(provider.querySelector("a")!, welcome, changeProvider);
+    go(handle.querySelector(".login-back a")!, welcome, useHandle);
+    go(handleError.querySelector("a")!, welcome, choose);
 
-    if (this.sessions.loginAttempts.current !== attempt) return;
+    const buttons = view.querySelectorAll("button");
+    const run = async (action: () => Promise<void>) => {
+      if (choose.disabled || this.sessions.loginAttempts.current !== attempt) return;
+      for (const button of buttons) button.disabled = true;
+      clearFeedback();
+      try {
+        await action();
+      } finally {
+        if (!attempt.requestId) {
+          for (const button of buttons) button.disabled = false;
+        }
+      }
+    };
+    const select = (action: "choose" | "create") =>
+      run(() => this.sessions.selectIdentity(action, selectedProvider(), attempt));
+    choose.addEventListener("click", () => void select("choose"));
+    view.querySelector("#login-create")!.addEventListener("click", () => void select("create"));
+
+    picker.addEventListener("change", () => {
+      updateCustomField();
+      if (!address.disabled) address.focus();
+    });
+    address.addEventListener("input", () => address.setCustomValidity(""));
+    provider.querySelector("form")!.addEventListener("submit", event => {
+      event.preventDefault();
+      let endpoint = defaultProvider;
+      if (picker.value === "custom") {
+        try {
+          const input = address.value.trim();
+          endpoint = new URL(input.includes("://") ? input : `https://${input}`);
+          if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password) throw new Error();
+        } catch {
+          address.setCustomValidity("Enter an HTTPS provider address, such as provider.example.");
+          address.reportValidity();
+          return;
+        }
+      }
+      attempt.providerEndpoint = endpoint.href === defaultProvider.href ? undefined : endpoint.href;
+      updateWelcome();
+      show(welcome, choose);
+    });
+
+    username.addEventListener("input", clearFeedback);
+    handle.querySelector("form")!.addEventListener("submit", event => {
+      event.preventDefault();
+      void run(async () => {
+        const submitted = username.value;
+        const input = submitted.trim().replace(/^@/, "");
+        const name = input.includes(".") || input.startsWith("localhost")
+          ? input : `${input}.${new URL(selectedProvider()).host}`;
+        let actor: string;
+        try {
+          actor = await this.handleToActor(name);
+        } catch {
+          if (username.value !== submitted) return;
+          username.setAttribute("aria-invalid", "true");
+          handleError.hidden = false;
+          username.focus();
+          return;
+        }
+        if (username.value === submitted) await this.sessions.login(actor, attempt);
+      });
+    });
     await this.modal?.open();
-    provider?.focus();
+    if (proposedHandle) show(handle, username);
+    else choose.focus();
+    notice.textContent = message ?? "";
   }
 
   protected rememberHandleInBrowserStorage(handle: string) {

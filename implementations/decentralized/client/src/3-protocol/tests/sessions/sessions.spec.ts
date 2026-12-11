@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GraffitiLoginEvent, GraffitiLogoutEvent, GraffitiSessionInitializedEvent } from "@graffiti-garden/api";
-import { Authorization } from "../../../1-services/src/auth/oauth2/index.js";
-import { GraffitiErrorUnauthorized } from "../../../1-services/index.js";
+import { AuthorizationIssuers } from "../../../1-services/src/auth/oauth2/index.js";
+import { GraffitiErrorUnauthorized, type AuthorizationIssuers as AuthorizationIssuersAPI, type AccountProviders } from "../../../1-services/index.js";
 import { Sessions } from "../../src/sessions/sessions.js";
-import { LOGIN_ATTEMPT_PARAM, type LoginAttempt } from "../../src/sessions/login-attempt.js";
+import type { LoginAttempt } from "../../src/sessions/login-attempt.js";
 import { GraffitiDecentralized } from "../../src/graffiti.js";
 import * as browserStorage from "../../src/sessions/browser-storage.js";
 import * as modal from "@graffiti-garden/modal";
@@ -40,10 +40,12 @@ describe("Sessions", () => {
       close = mocks.close;
       constructor(options: { onManualClose: () => void }) { mocks.cancel = options.onManualClose; }
     } as any);
-    vi.stubGlobal("alert", vi.fn());
+    const windowEvents = new EventTarget();
     vi.stubGlobal("window", {
+      addEventListener: windowEvents.addEventListener.bind(windowEvents),
+      dispatchEvent: windowEvents.dispatchEvent.bind(windowEvents),
       sessionStorage: storage(), localStorage: storage(),
-      location: new URL("https://app.example/"), history: { replaceState: vi.fn() },
+      location: Object.assign(new URL("https://app.example/"), { assign: vi.fn(), replace: vi.fn() }), history: { replaceState: vi.fn() },
     });
     vi.stubGlobal("document", {
       get cookie() { return [...mocks.partitioned].map(([key, value]) => `${key}=${value}`).join("; "); },
@@ -116,12 +118,23 @@ describe("Sessions", () => {
     expect(graffiti.shown).toEqual([]);
   });
 
-  function sessionFixture(completingLoginId?: string, initializationError?: Error) {
-    const authorization = {
-      eventTarget: new EventTarget(), login: vi.fn(), logout: vi.fn(), endLogin: vi.fn(), completingLoginId,
+  function sessionFixture(callbackId?: string, inboxIssuer = "oauth2:https://provider.example") {
+    const authorizationIssuers = {
+      authorize: vi.fn<AuthorizationIssuersAPI["authorize"]>().mockResolvedValue({ token: "saved-token" }),
+      revoke: vi.fn<AuthorizationIssuersAPI["revoke"]>().mockResolvedValue(undefined),
+      readCallback: vi.fn<AuthorizationIssuersAPI["readCallback"]>().mockResolvedValue("returned-token"),
+    };
+    const accountProviders = {
+      choose: vi.fn<AccountProviders["choose"]>().mockResolvedValue({
+        redirect: new URL("https://provider.example/choose"), requestId: "choose-return",
+      }),
+      create: vi.fn<AccountProviders["create"]>().mockResolvedValue({
+        redirect: new URL("https://provider.example/create"), requestId: "create-return",
+      }),
+      readCallback: vi.fn<AccountProviders["readCallback"]>().mockResolvedValue("did:example:alice"),
     };
     const sessions = new Sessions({
-      authorization: authorization as unknown as Authorization,
+      authorizationIssuers, accountProviders, captureLoginCallback: () => callbackId,
       dids: { resolve: async () => ({ service: [
         { id: "#graffitiStorageBucket", type: "GraffitiStorageBucket", serviceEndpoint: "https://provider.example/bucket" },
         { id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: "https://provider.example/inbox" },
@@ -129,17 +142,14 @@ describe("Sessions", () => {
       ] }) } as any,
       storageBucket: () => ({ getAuthorizationEndpoint: async () => "oauth2:https://provider.example" }) as any,
       inboxes: {
-        shared: () => ({ getAuthorizationEndpoint: async () => "oauth2:https://provider.example" }),
-        personal: () => ({ getAuthorizationEndpoint: async () => "oauth2:https://provider.example" }),
+        shared: () => ({ getAuthorizationEndpoint: async () => inboxIssuer }),
+        personal: () => ({ getAuthorizationEndpoint: async () => inboxIssuer }),
       } as any,
     });
     const events: GraffitiLoginEvent["detail"][] = [];
     sessions.sessionEvents.addEventListener("login", event => events.push((event as GraffitiLoginEvent).detail));
     const ready = new Promise<GraffitiSessionInitializedEvent["detail"]>(resolve => sessions.sessionEvents.addEventListener("initialized", event => resolve((event as GraffitiSessionInitializedEvent).detail), { once: true }));
-    authorization.eventTarget.dispatchEvent(new CustomEvent("initialized", {
-      detail: initializationError ? { error: initializationError } : undefined,
-    }));
-    return { sessions, authorization, events, ready };
+    return { sessions, authorizationIssuers, accountProviders, events, ready };
   }
 
   it("restores sessions without accessing redirect storage on an ordinary load", async () => {
@@ -147,9 +157,6 @@ describe("Sessions", () => {
     await first.ready;
     const attempt = first.sessions.loginAttempts.begin("login");
     await first.sessions.login("did:example:alice", attempt);
-    first.authorization.eventTarget.dispatchEvent(new CustomEvent("login", {
-      detail: { loginId: attempt.id, token: "token" },
-    }));
     // Ordinary restoration must not depend on either pending-login store.
     for (const name of ["sessionStorage", "localStorage"]) {
       Object.defineProperty(window, name, {
@@ -172,9 +179,6 @@ describe("Sessions", () => {
     await first.ready;
     const attempt = first.sessions.loginAttempts.begin();
     await first.sessions.login("did:example:alice", attempt);
-    first.authorization.eventTarget.dispatchEvent(new CustomEvent("login", {
-      detail: { loginId: attempt.id, token: "saved-token" },
-    }));
     return first;
   }
 
@@ -220,7 +224,7 @@ describe("Sessions", () => {
     const restored = sessionFixture();
     await restored.ready;
     expect(restored.events).toEqual([]);
-    expect(current.authorization.logout).toHaveBeenCalledOnce();
+    expect(current.authorizationIssuers.revoke).toHaveBeenCalledOnce();
   });
 
   it("falls back locally for an oversized replacement instead of restoring the old cookie", async () => {
@@ -319,7 +323,7 @@ describe("Sessions", () => {
     await new Promise<void>(resolve => graffiti.sessionEvents.addEventListener("initialized", () => resolve(), { once: true }));
     const failure = unauthorized ? new GraffitiErrorUnauthorized("Revoked") : new Error("Offline");
     vi.spyOn(graffiti.bucketService, "put").mockRejectedValue(failure);
-    const revoke = vi.spyOn(Authorization.prototype, "logout");
+    const revoke = vi.spyOn(AuthorizationIssuers.prototype, "revoke");
     const logout = vi.fn();
     graffiti.sessionEvents.addEventListener("logout", logout);
 
@@ -377,140 +381,160 @@ describe("Sessions", () => {
     old.sessions.sessionEvents.addEventListener("logout", logout);
     old.sessions.forget("did:example:alice");
     expect(logout).toHaveBeenCalledOnce();
-    expect(old.authorization.logout).not.toHaveBeenCalled();
+    expect(old.authorizationIssuers.revoke).not.toHaveBeenCalled();
     const restored = sessionFixture();
     await restored.ready;
     expect(restored.sessions.resolveSession({ actor: "did:example:alice" }).tokens).toEqual(["replacement-token"]);
     expect(restored.events).toEqual([{ session: { actor: "did:example:alice" } }]);
   });
 
-  it("resumes authorization with its request after reload, then restores without it", async () => {
+  it("restores the exact grant after a redirect and completes it only once", async () => {
     const first = sessionFixture();
     await first.ready;
+    const requestId = "authorization-return";
+    first.authorizationIssuers.authorize.mockResolvedValue({ redirect: new URL("https://provider.example/authorize"), requestId });
     const attempt = first.sessions.loginAttempts.begin("redirect");
     await first.sessions.login("did:example:alice", attempt);
-    expect(first.authorization.login.mock.calls[0][1]).toBe(attempt.id);
-    expect(window.localStorage.getItem("graffiti-login-in-progress")).toBeNull();
-    const resumed = sessionFixture(attempt.id);
-    resumed.authorization.eventTarget.dispatchEvent(new CustomEvent("login", {
-      detail: { loginId: attempt.id, token: "token" },
-    }));
+    const resumed = sessionFixture(requestId);
     await resumed.ready;
-    expect(resumed.events.filter(e => e.state)).toEqual([
-      { session: { actor: "did:example:alice" }, state: "redirect" },
-    ]);
-    expect(window.localStorage.getItem(`graffiti-pending-attempt:${attempt.id}`)).toBeNull();
+    expect(resumed.authorizationIssuers.readCallback).toHaveBeenCalledWith(requestId);
+    expect(resumed.events).toEqual([{ session: { actor: "did:example:alice" }, state: "redirect" }]);
+    const replay = sessionFixture(requestId);
+    expect((await replay.ready)?.error?.message).toContain("missing login attempt");
+    expect(replay.authorizationIssuers.readCallback).not.toHaveBeenCalled();
     const restored = sessionFixture();
     await restored.ready;
     expect(restored.events).toEqual([{ session: { actor: "did:example:alice" } }]);
-    await restored.sessions.login("did:example:alice", restored.sessions.loginAttempts.begin("cached"));
-    expect(restored.events.at(-1)?.state).toBe("cached");
   });
 
-  it("carries the attempt through account creation before an actor is known", async () => {
-    const first = sessionFixture();
+  it("resumes the second issuer with the first issuer's grant intact", async () => {
+    const first = sessionFixture(undefined, "oauth2:https://inboxes.example");
     await first.ready;
-    const attempt = first.sessions.loginAttempts.begin("create");
-    first.sessions.loginAttempts.save(attempt);
-    window.location = new URL(first.sessions.loginAttempts.returnUrl(attempt)) as any;
-    (window.location as unknown as URL).searchParams.set("actor", "did:example:alice");
-    const resumed = sessionFixture();
+    first.authorizationIssuers.authorize
+      .mockResolvedValueOnce({ token: "bucket-token" })
+      .mockResolvedValueOnce({ redirect: new URL("https://inboxes.example/authorize"), requestId: "inbox-return" });
+    const actor = "did:example:alice";
+    await first.sessions.login(actor, first.sessions.loginAttempts.begin("two-grants"));
+    const [bucket, inboxes] = first.authorizationIssuers.authorize.mock.calls;
+    expect(bucket).toEqual(["oauth2:https://provider.example", ["https://provider.example/bucket"]]);
+    expect(inboxes).toEqual(["oauth2:https://inboxes.example", [
+      "https://provider.example/inbox", "https://provider.example/shared",
+    ]]);
+
+    const resumed = sessionFixture("inbox-return");
     await resumed.ready;
-    expect(resumed.sessions.loginAttempts.current?.state).toBe("create");
-    expect(resumed.authorization.login.mock.calls[0][1]).toBe(attempt.id);
+    expect(resumed.events).toEqual([{ state: "two-grants", session: { actor } }]);
+    const session = resumed.sessions.resolveSession({ actor });
+    expect(session.storageBucket.token).toBe("bucket-token");
+    expect(session.personalInbox.token).toBe("returned-token");
+    expect(session.sharedInboxes[0].token).toBe("returned-token");
   });
 
-  it.each([false, true])("handles failed account-return initialization without leaving an active attempt (restored=%s)", async restored => {
-    let saved: LoginAttempt | undefined;
-    if (restored) {
-      const first = sessionFixture();
-      await first.ready;
-      saved = first.sessions.loginAttempts.begin("create");
-      first.sessions.loginAttempts.save(saved);
-      window.location = new URL(first.sessions.loginAttempts.returnUrl(saved)) as any;
-    }
-    (window.location as unknown as URL).searchParams.set("actor", "did:example:alice");
-    const error = new Error("Login could not be restored");
-    const failed = sessionFixture(undefined, error);
-    // An unidentified return must not create an attempt while initialization is pending.
-    if (!restored) expect(failed.sessions.loginAttempts.current).toBeUndefined();
-    expect(await failed.ready).toEqual({ error });
-    expect(failed.authorization.login).not.toHaveBeenCalled();
-    expect(failed.events).toEqual(restored ? [{ error, state: "create" }] : []);
-    expect(failed.sessions.loginAttempts.current).toBeUndefined();
-    expect(failed.authorization.endLogin.mock.calls).toEqual(saved ? [[saved.id]] : []);
-    if (saved) expect(window.localStorage.getItem(`graffiti-pending-attempt:${saved.id}`)).toBeNull();
-    expect(failed.sessions.loginAttempts.begin("fresh").state).toBe("fresh");
-  });
-
-  it("reports missing account-creation state instead of beginning an unrelated login", async () => {
-    window.location = new URL(`https://app.example/?actor=did%3Aexample%3Aalice&${LOGIN_ATTEMPT_PARAM}=missing`) as any;
-    const resumed = sessionFixture();
-    const detail = await resumed.ready;
-    expect(detail?.error?.message).toContain("missing login attempt");
-    expect(resumed.authorization.login).not.toHaveBeenCalled();
-    expect(resumed.events).toEqual([]);
-    expect(resumed.sessions.loginAttempts.current).toBeUndefined();
-  });
-
-  it("ignores a late authorization callback for a cancelled attempt with the same actor", async () => {
-    const { sessions, authorization, events, ready } = sessionFixture();
+  it("ignores duplicate selections and a redirect returned after cancellation", async () => {
+    const { sessions, accountProviders, ready } = sessionFixture();
     await ready;
-    const first = sessions.loginAttempts.begin("old");
-    await sessions.login("did:example:alice", first);
-    sessions.loginAttempts.finish(first, { error: new Error("Cancelled") });
-    expect(authorization.endLogin.mock.calls).toEqual([[first.id]]);
-    const second = sessions.loginAttempts.begin("new");
-    await sessions.login("did:example:alice", second);
-    authorization.eventTarget.dispatchEvent(new CustomEvent("login", { detail: { loginId: first.id, token: "old-token" } }));
-    expect(events).toHaveLength(1);
-    authorization.eventTarget.dispatchEvent(new CustomEvent("login", { detail: { loginId: second.id, token: "new-token" } }));
-    expect(events.at(-1)).toEqual({ session: { actor: "did:example:alice" }, state: "new" });
-    expect(authorization.endLogin.mock.calls).toEqual([[first.id], [second.id]]);
+    let finish!: (result: { redirect: URL; requestId: string }) => void;
+    accountProviders.choose.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const attempt = sessions.loginAttempts.begin("cancel");
+    const waiting = sessions.selectIdentity("choose", "https://provider.example", attempt);
+    await sessions.selectIdentity("create", "https://provider.example", attempt);
+    expect(accountProviders.create).not.toHaveBeenCalled();
+    sessions.loginAttempts.finish(attempt, { error: new Error("Cancelled") });
+    finish({ redirect: new URL("https://provider.example/choose"), requestId: "late" });
+    await waiting;
+    expect(window.location.assign).not.toHaveBeenCalled();
+    const late = sessionFixture("late");
+    await late.ready;
+    expect(late.accountProviders.readCallback).not.toHaveBeenCalled();
   });
 
-  it("keeps independent pending login attempts in separate tabs", async () => {
+  it.each(["choose", "create"] as const)("accepts an immediate actor and token from %s when local storage is unavailable", async action => {
+    const { sessions, accountProviders, events, ready } = sessionFixture();
+    await ready;
+    vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+      throw new Error("Local storage is unavailable");
+    });
+    const actor = "did:example:bob";
+    accountProviders[action].mockResolvedValueOnce({ actor });
+    await sessions.selectIdentity(action, "https://provider.example", sessions.loginAttempts.begin("direct"));
+    expect(events).toEqual([{ state: "direct", session: { actor } }]);
+    expect(accountProviders.readCallback).not.toHaveBeenCalled();
+  });
+
+  it.each(["choose", "create"] as const)("automatically authorizes the actor returned by %s", async action => {
     const first = sessionFixture();
     await first.ready;
-    const attempt = first.sessions.loginAttempts.begin("tab-one");
-    first.sessions.loginAttempts.save(attempt);
-    Object.assign(window, { sessionStorage: storage() });
-    const second = sessionFixture();
-    await second.ready;
-    const secondAttempt = second.sessions.loginAttempts.begin("tab-two");
-    second.sessions.loginAttempts.save(secondAttempt);
-    const resumed = sessionFixture(attempt.id);
+    const attempt = first.sessions.loginAttempts.begin("from-app");
+    await first.sessions.selectIdentity(action, "https://provider.example", attempt);
+    const requestId = action + "-return";
+    const resumed = sessionFixture(requestId);
     await resumed.ready;
-    expect(resumed.sessions.loginAttempts.current?.state).toBe("tab-one");
-    const other = sessionFixture(secondAttempt.id);
-    await other.ready;
-    expect(other.sessions.loginAttempts.current?.state).toBe("tab-two");
+    expect(resumed.accountProviders.readCallback).toHaveBeenCalledWith(requestId);
+    expect(resumed.authorizationIssuers.authorize).toHaveBeenCalledOnce();
+    expect(resumed.events).toEqual([{ state: "from-app", session: { actor: "did:example:alice" } }]);
   });
 
-  it.each(["", "?actor="])("does not resume an abandoned attempt on an ordinary visit (%s)", async search => {
+  it("revokes a token arriving after cancellation without completing a newer login", async () => {
+    const { sessions, authorizationIssuers, events, ready } = sessionFixture();
+    await ready;
+    let grant!: (result: { token: string }) => void;
+    authorizationIssuers.authorize.mockImplementationOnce(() => new Promise(resolve => { grant = resolve; }));
+    const first = sessions.loginAttempts.begin("old");
+    const waiting = sessions.login("did:example:alice", first);
+    await vi.waitFor(() => expect(authorizationIssuers.authorize).toHaveBeenCalledOnce());
+    sessions.loginAttempts.finish(first, { error: new Error("Cancelled") });
+    await sessions.login("did:example:alice", sessions.loginAttempts.begin("new"));
+    grant({ token: "old-token" });
+    await waiting;
+    expect(authorizationIssuers.revoke).toHaveBeenCalledWith("oauth2:https://provider.example", "old-token");
+    expect(events.map(event => event.state)).toEqual(["old", "new"]);
+  });
+
+  it("keeps simultaneous returns independent after tab storage loss", async () => {
+    const first = sessionFixture(), second = sessionFixture();
+    await Promise.all([first.ready, second.ready]);
+    await first.sessions.selectIdentity("choose", "https://provider.example", first.sessions.loginAttempts.begin("one"));
+    await second.sessions.selectIdentity("create", "https://provider.example", second.sessions.loginAttempts.begin("two"));
+    Object.assign(window, { sessionStorage: storage() });
+    for (const [state, requestId] of [
+      ["two", "create-return"],
+      ["one", "choose-return"],
+    ]) {
+      const resumed = sessionFixture(requestId);
+      await resumed.ready;
+      expect(resumed.events.some(event => event.state === state)).toBe(true);
+    }
+  });
+
+  it("allows a fresh login after Back restores the picker from browser history", async () => {
+    const { sessions, events, ready } = sessionFixture();
+    await ready;
+    await sessions.selectIdentity("choose", "https://provider.example", sessions.loginAttempts.begin("first"));
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    expect(events).toEqual([{ state: "first", error: expect.any(Error) }]);
+    expect(sessions.loginAttempts.begin("again").state).toBe("again");
+    const lateReturn = sessionFixture("choose-return");
+    await lateReturn.ready;
+    expect(lateReturn.accountProviders.readCallback).not.toHaveBeenCalled();
+  });
+
+  it("leaves an abandoned request alone on an ordinary visit", async () => {
     const first = sessionFixture();
     await first.ready;
-    const attempt = first.sessions.loginAttempts.begin("abandoned");
-    await first.sessions.login("did:example:alice", attempt);
-    window.location = new URL(`https://app.example/${search}`) as any;
+    await first.sessions.selectIdentity("choose", "https://provider.example", first.sessions.loginAttempts.begin("abandoned"));
     const next = sessionFixture();
     await next.ready;
-    expect(next.sessions.loginAttempts.current).toBeUndefined();
-    expect(next.authorization.endLogin).not.toHaveBeenCalled();
     expect(next.events).toEqual([]);
-    expect(next.sessions.loginAttempts.begin("fresh").state).toBe("fresh");
-    expect(window.localStorage.getItem(`graffiti-pending-attempt:${attempt.id}`)).not.toBeNull();
+    expect(next.sessions.loginAttempts.current).toBeUndefined();
+    expect(next.accountProviders.readCallback).not.toHaveBeenCalled();
   });
 
   it.each([undefined, 0, 1])("keeps logout correlation through multiple providers (failed step=%s)", async failedStep => {
-    const { sessions, authorization, ready } = sessionFixture();
+    const { sessions, authorizationIssuers, ready } = sessionFixture();
     await ready;
     const actor = "did:example:alice";
     const attempt = sessions.loginAttempts.begin("login-request");
     await sessions.login(actor, attempt);
-    authorization.eventTarget.dispatchEvent(new CustomEvent("login", {
-      detail: { loginId: attempt.id, token: "first-token" },
-    }));
     const stored = sessions.resolveSession({ actor });
     stored.tokens.push("second-token");
     stored.servicesByAuthorization.push(["oauth2:https://second.example", []]);
@@ -518,13 +542,13 @@ describe("Sessions", () => {
     const events: GraffitiLogoutEvent["detail"][] = [];
     sessions.sessionEvents.addEventListener("logout", event => events.push((event as GraffitiLogoutEvent).detail));
 
-    authorization.logout.mockImplementation(async () => {
-      if (authorization.logout.mock.calls.length - 1 === failedStep) throw new Error("Revocation failed");
+    authorizationIssuers.revoke.mockImplementation(async () => {
+      if (authorizationIssuers.revoke.mock.calls.length - 1 === failedStep) throw new Error("Revocation failed");
     });
     await sessions.logout(actor, { state: "logout-request" });
-    expect(authorization.logout.mock.calls).toEqual([
+    expect(authorizationIssuers.revoke.mock.calls).toEqual([
       ["oauth2:https://second.example", "second-token"],
-      ["oauth2:https://provider.example", "first-token"],
+      ["oauth2:https://provider.example", "saved-token"],
     ]);
     expect(events).toEqual([{
       actor, state: "logout-request", ...(failedStep === undefined ? {} : { error: expect.any(Error) }),
@@ -543,37 +567,34 @@ describe("Sessions", () => {
     }]);
   });
 
-  it("reports a malformed account return without blocking a fresh login", async () => {
+  it("releases a failed identity return so the user can try again", async () => {
     const first = sessionFixture();
     await first.ready;
-    const attempt = first.sessions.loginAttempts.begin("create");
-    first.sessions.loginAttempts.save(attempt);
-    window.location = new URL(`https://app.example/?actor=%25&${LOGIN_ATTEMPT_PARAM}=${attempt.id}`) as any;
-    const resumed = sessionFixture();
+    await first.sessions.selectIdentity("create", "https://provider.example", first.sessions.loginAttempts.begin("create"));
+    const resumed = sessionFixture("create-return");
+    resumed.accountProviders.readCallback.mockRejectedValue(new Error("Invalid identity"));
     await resumed.ready;
-    expect(resumed.events).toEqual([{ error: expect.any(URIError), state: "create" }]);
-    expect(resumed.sessions.loginAttempts.begin("fresh").state).toBe("fresh");
-    expect(window.localStorage.getItem(`graffiti-pending-attempt:${attempt.id}`)).toBeNull();
+    expect(resumed.events).toEqual([{ error: expect.any(Error), state: "create" }]);
+    expect(resumed.authorizationIssuers.authorize).not.toHaveBeenCalled();
+    expect(resumed.sessions.loginAttempts.begin("retry").state).toBe("retry");
   });
 
   it("keeps simultaneous logouts independent", async () => {
-    const { sessions, authorization, ready } = sessionFixture();
+    const { sessions, authorizationIssuers, ready } = sessionFixture();
     await ready;
     const actors = ["did:example:alice", "did:example:bob"];
     for (const actor of actors) {
       const attempt = sessions.loginAttempts.begin();
+      authorizationIssuers.authorize.mockResolvedValueOnce({ token: actor + "-token" });
       await sessions.login(actor, attempt);
-      authorization.eventTarget.dispatchEvent(new CustomEvent("login", {
-        detail: { loginId: attempt.id, token: actor + "-token" },
-      }));
     }
     let release!: () => void;
     const waiting = new Promise<void>(resolve => { release = resolve; });
-    authorization.logout.mockImplementation(async () => { await waiting; });
+    authorizationIssuers.revoke.mockImplementation(async () => { await waiting; });
     const events: GraffitiLogoutEvent["detail"][] = [];
     sessions.sessionEvents.addEventListener("logout", event => events.push((event as GraffitiLogoutEvent).detail));
     const pending = actors.map((actor, index) => sessions.logout(actor, { state: `logout-${index}` }));
-    expect(authorization.logout.mock.calls).toEqual(actors.map(actor => [
+    expect(authorizationIssuers.revoke.mock.calls).toEqual(actors.map(actor => [
       "oauth2:https://provider.example", actor + "-token",
     ]));
     expect(events).toEqual([]);

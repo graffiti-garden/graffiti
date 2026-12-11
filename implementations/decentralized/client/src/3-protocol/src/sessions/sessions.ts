@@ -7,9 +7,9 @@ import type {
 } from "@graffiti-garden/api";
 import {
   GraffitiErrorUnauthorized,
-  InitializedEventDetailSchema,
-  LoginEventDetailSchema,
-  type Authorization,
+  type AccountProviders,
+  type Redirect,
+  type AuthorizationIssuers,
   type DecentralizedIdentifiers,
   type StorageBuckets,
 } from "../../../1-services/index.js";
@@ -29,7 +29,7 @@ import {
   object,
   url,
 } from "zod/mini";
-import { LoginAttempts, AuthorizationProgressSchema, LOGIN_ATTEMPT_PARAM, type LoginAttempt } from "./login-attempt.js";
+import { LoginAttempts, AuthorizationProgressSchema, type LoginAttempt } from "./login-attempt.js";
 
 export const DID_SERVICE_TYPE_GRAFFITI_INBOX = "GraffitiInbox";
 export const DID_SERVICE_TYPE_GRAFFITI_STORAGE_BUCKET = "GraffitiStorageBucket";
@@ -47,88 +47,31 @@ export class Sessions {
   initialAuthorizationNavigation: "assign" | "replace" = "assign";
   // Cookies may end these logins, but cannot silently replace this instance's credentials.
   private browserSessions?: StoredSession[];
+  private readonly pendingLogins = new WeakSet<LoginAttempt>();
 
   constructor(
     protected readonly services: {
       readonly dids: DecentralizedIdentifiers;
-      readonly authorization: Authorization;
+      readonly authorizationIssuers: AuthorizationIssuers;
+      readonly accountProviders: AccountProviders;
+      captureLoginCallback(): string | undefined;
       readonly storageBucket: (endpoint: string) => StorageBuckets;
       readonly inboxes: InboxAdapters;
     },
   ) {
-    this.loginAttempts = new LoginAttempts(this.sessionEvents, (attempt) => {
-      services.authorization.endLogin(attempt.id);
-      this.onLoginFinish?.();
-    });
+    this.loginAttempts = new LoginAttempts(this.sessionEvents, () => this.onLoginFinish?.());
     let initializationError: Error | undefined;
-    const initializedPromise = new Promise<void>((resolve) => {
-      this.services.authorization.eventTarget.addEventListener(
-        "initialized",
-        (e) => {
-          if (!(e instanceof CustomEvent)) return;
-          const parsed = InitializedEventDetailSchema.safeParse(e.detail);
-          if (!parsed.success) return;
-          initializationError ??= parsed.data?.error;
-          resolve();
-        },
-      );
-    });
-    this.services.authorization.eventTarget.addEventListener(
-      "login",
-      this.onLogin.bind(this),
-    );
-
-    // Handle account registration redirect immediately,
-    // to prevent SPA routers from hijacking the URL too soon
-    let loginPromise: Promise<void> | undefined;
-    if (typeof window !== "undefined") {
-      const actorEncoded = new URLSearchParams(window.location.search).get(
-        "actor",
-      );
-      // Only an identified redirect resumes an attempt; ordinary loads just restore sessions.
-      const attemptId = services.authorization.completingLoginId ??
-        (actorEncoded ? new URL(window.location.href).searchParams.get(LOGIN_ATTEMPT_PARAM) : null);
-      try {
-        if (attemptId) {
-          this.loginAttempts.restore(attemptId);
-          if (!this.loginAttempts.current) {
-            services.authorization.endLogin(attemptId);
-            throw new Error("Login expired or missing login attempt. Please start again.");
-          }
-        }
-        if (actorEncoded) {
-          // Strip it from the URL
-          const url = new URL(window.location.toString());
-          url.searchParams.delete("actor");
-          url.searchParams.delete(LOGIN_ATTEMPT_PARAM);
-          window.history.replaceState({}, "", url.toString());
-          // The original app entry was kept when opening account creation or
-          // recovery, so OAuth reuses this callback entry.
-          let attempt = this.loginAttempts.current;
-          // Only start an uncorrelated account return after initialization succeeds.
-          loginPromise = initializedPromise.then(() => {
-            if (initializationError) {
-              if (attempt) this.loginAttempts.finish(attempt, { error: initializationError });
-              return;
-            }
-            attempt ??= this.loginAttempts.begin();
-            return this.login(decodeURIComponent(actorEncoded), attempt, "replace");
-          }).catch(error => {
-            if (attempt) this.handleLoginError(attempt, error);
-            else initializationError = error instanceof Error ? error : new Error(String(error));
-          });
-        }
-      } catch (error) {
-        initializationError = error instanceof Error ? error : new Error(String(error));
-      }
+    let resumed: LoginAttempt | undefined;
+    try {
+      const requestId = services.captureLoginCallback();
+      if (requestId) resumed = this.loginAttempts.restore(requestId);
+    } catch (error) {
+      initializationError = error instanceof Error ? error : new Error(String(error));
     }
 
     (async () => {
-      // Allow listeners to be added before dispatching events
-      await new Promise((resolve) => setTimeout(resolve, 0));
-
-      // Wait for login to complete, if there
-      await loginPromise;
+      // Give applications time to subscribe to both restored and explicit logins.
+      await new Promise(resolve => setTimeout(resolve, 0));
 
       // Announce changed logins before restoring identity. Wrappers can then
       // discard state belonging to the previous login, even for the same actor.
@@ -152,7 +95,7 @@ export class Sessions {
         this.sessionEvents.dispatchEvent(loginEvent);
       }
 
-      await initializedPromise;
+      if (resumed?.requestId) await this.resumeLogin(resumed, resumed.requestId);
 
       // Send own initialized event
       const initializedEvent: GraffitiSessionInitializedEvent = new CustomEvent(
@@ -176,23 +119,68 @@ export class Sessions {
   async login(
     actor: string,
     attempt = this.loginAttempts.begin(),
-    initialAuthorizationNavigation: "assign" | "replace" =
-      this.initialAuthorizationNavigation,
+    navigation: "assign" | "replace" = this.initialAuthorizationNavigation,
   ) {
-    if (this.loginAttempts.current !== attempt) return;
+    return this.startLogin(attempt, async () => ({ actor }), navigation);
+  }
+
+  async selectIdentity(action: "choose" | "create", endpoint: string, attempt: LoginAttempt) {
+    return this.startLogin(
+      attempt,
+      () => this.services.accountProviders[action](endpoint),
+      this.initialAuthorizationNavigation,
+    );
+  }
+
+  private async startLogin(
+    attempt: LoginAttempt,
+    identify: () => ReturnType<AccountProviders["choose"]>,
+    navigation: "assign" | "replace",
+  ) {
+    if (this.loginAttempts.current !== attempt || attempt.requestId || attempt.authorization ||
+        this.pendingLogins.has(attempt)) return;
+    this.pendingLogins.add(attempt);
+    let actor: string | undefined;
     try {
-      await this.login_(actor, attempt, initialAuthorizationNavigation);
+      const result = await identify();
+      if (this.loginAttempts.current !== attempt) return;
+      if ("redirect" in result) {
+        this.redirect(attempt, result, navigation);
+      } else {
+        actor = result.actor;
+        await this.login_(actor, attempt, navigation);
+      }
     } catch (error) {
       this.handleLoginError(attempt, error, actor);
+    } finally {
+      this.pendingLogins.delete(attempt);
+    }
+  }
+
+  private async resumeLogin(attempt: LoginAttempt, requestId: string) {
+    if (this.loginAttempts.current !== attempt) return;
+    try {
+      if (attempt.authorization) {
+        const { servicesByAuthorization, tokens } = attempt.authorization;
+        const [issuer] = servicesByAuthorization[tokens.length];
+        const token = await this.services.authorizationIssuers.readCallback(requestId);
+        await this.acceptToken(attempt, issuer, token);
+      } else {
+        const actor = await this.services.accountProviders.readCallback(requestId);
+        this.loginAttempts.endRequest(attempt);
+        await this.login(actor, attempt, "replace");
+      }
+    } catch (error) {
+      this.handleLoginError(attempt, error, attempt.authorization?.actor);
     }
   }
 
   private handleLoginError(attempt: LoginAttempt, error: unknown, actor?: string) {
     if (this.loginAttempts.current !== attempt) return;
     const failure = error instanceof Error ? error : new Error(String(error));
+    this.loginAttempts.endRequest(attempt);
     attempt.authorization = undefined;
     if (this.onLoginError) {
-      this.loginAttempts.save(attempt);
       this.onLoginError(attempt, failure, actor);
     } else {
       this.loginAttempts.finish(attempt, {
@@ -302,44 +290,42 @@ export class Sessions {
 
     if (this.loginAttempts.current !== attempt) return;
     attempt.authorization = { actor, tokens: [], servicesByAuthorization };
-    this.loginAttempts.save(attempt);
-
-    // Start the login process with the first endpoint
-    const [firstAuthorizationEndpoint, firstServices] =
-      servicesByAuthorization[0];
-    await this.services.authorization.login(
-      firstAuthorizationEndpoint,
-      attempt.id,
-      firstServices.map((s) => s.endpoint),
-      initialAuthorizationNavigation,
-    );
+    await this.authorizeNext(attempt, initialAuthorizationNavigation);
   }
 
-  protected async onLogin(event: unknown) {
-    if (!(event instanceof CustomEvent)) return;
-    const parsed = LoginEventDetailSchema.safeParse(event.detail);
-    if (!parsed.success) return;
+  private redirect(attempt: LoginAttempt, { redirect, requestId }: Redirect, navigation: "assign" | "replace") {
+    if (this.loginAttempts.current !== attempt) return;
+    this.loginAttempts.saveRedirect(attempt, requestId);
+    if (navigation === "assign") {
+      // Back can restore this very document, including its pending login dialog.
+      window.addEventListener("pageshow", event => {
+        if (event.persisted) {
+          this.loginAttempts.finish(attempt, { error: new Error("User cancelled login") });
+        }
+      }, { once: true });
+    }
+    window.location[navigation](redirect.href);
+  }
 
-    const attempt = this.loginAttempts.current;
-    // Authorization identifies the attempt, so a late callback cannot complete
-    // a newer attempt for the same actor.
-    if (!attempt || parsed.data.loginId !== attempt.id) return;
-    try {
-      await this.onLogin_(parsed.data, attempt);
-    } catch (error) {
-      this.handleLoginError(attempt, error, attempt.authorization?.actor);
+  private async authorizeNext(attempt: LoginAttempt, navigation: "assign" | "replace") {
+    const progress = attempt.authorization!;
+    const [issuer, services] = progress.servicesByAuthorization[progress.tokens.length];
+    const result = await this.services.authorizationIssuers.authorize(issuer, services.map(s => s.endpoint));
+    if ("redirect" in result) {
+      this.redirect(attempt, result, navigation);
+    } else {
+      await this.acceptToken(attempt, issuer, result.token);
     }
   }
-  protected async onLogin_(
-    loginDetail: infer_<typeof LoginEventDetailSchema>,
-    attempt: LoginAttempt,
-  ) {
-    if (loginDetail.error) throw loginDetail.error;
-    const token = loginDetail.token;
-    const inProgressLogin = attempt.authorization;
-    if (!inProgressLogin) throw new Error("No in-progress authorization found");
-    const actor = inProgressLogin.actor;
 
+  private async acceptToken(attempt: LoginAttempt, issuer: string, token: string) {
+    if (this.loginAttempts.current !== attempt) {
+      await this.services.authorizationIssuers.revoke(issuer, token);
+      return;
+    }
+    this.loginAttempts.endRequest(attempt);
+    const inProgressLogin = attempt.authorization!;
+    const actor = inProgressLogin.actor;
     inProgressLogin.tokens.push(token);
 
     if (
@@ -370,17 +356,7 @@ export class Sessions {
 
       this.loginAttempts.finish(attempt, { session: { actor } });
     } else {
-      this.loginAttempts.save(attempt);
-
-      // Continue to the next authorization endpoint
-      const [authorizationEndpoint, services] =
-        inProgressLogin.servicesByAuthorization[inProgressLogin.tokens.length];
-      await this.services.authorization.login(
-        authorizationEndpoint,
-        attempt.id,
-        services.map((s) => s.endpoint),
-        "replace",
-      );
+      await this.authorizeNext(attempt, "replace");
     }
   }
 
@@ -400,7 +376,7 @@ export class Sessions {
       for (let index = session.tokens.length - 1; index >= 0; index--) {
         const [authorizationEndpoint] = session.servicesByAuthorization[index];
         try {
-          await this.services.authorization.logout(authorizationEndpoint, session.tokens[index]);
+          await this.services.authorizationIssuers.revoke(authorizationEndpoint, session.tokens[index]);
         } catch (error) {
           if (!(error instanceof GraffitiErrorUnauthorized)) failure ??= error;
         }
