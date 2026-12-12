@@ -2,10 +2,8 @@
 "@graffiti-garden/streaming": minor
 ---
 
-Add low-latency audio/video publishing and playback over ordinary Graffiti objects using MoQ's capture, codecs, and player. Forward frames immediately, support late joining and explicit cleanup, and test against Local without depending on a specific implementation.
+Add `postStream` and schema-filtered, continuous `discoverStreams` over the Graffiti object API. Sources expose `receive()` with a native MediaStream, `done`, and `stop`; MoQ handles capture, codecs and synchronization.
 
-Use MoQ's ordered reader to preserve audio through short write stalls and interleave expired-frame cleanup with fresh posts. Include two-page performance regressions against the decentralized test server, with audio-output continuity measurements.
+Carry encoded frames as Blob byte strings. Delete frames and renewing announcements after 250 ms, without flushing, so the default one-second outbox can cancel their uploads. Expire sources after three seconds without an announcement; distinguish multiple streams from one actor with stable logical IDs.
 
-Retain only the latest codec catalog on both ends, with bounded media history for long-running streams.
-
-Recover from failed Opus worker loads, stop encoding promptly, and stop publication if cleanup cannot keep up. Include a two-device demo with versioned diagnostics.
+Include Local browser tests and a device demo using Decentralized, Outbox and Realtime, with native media controls and persistence diagnostics.

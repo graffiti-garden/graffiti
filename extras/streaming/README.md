@@ -1,63 +1,68 @@
 # Graffiti Streaming
 
-Publish and play live audio/video using ordinary Graffiti objects. [MoQ](https://moq.dev/) handles capture, codecs, and synchronized playback; Graffiti carries its frames. Works with any Graffiti implementation, including Local.
+Live audio/video through the Graffiti object API. [MoQ](https://moq.dev/) handles capture, codecs and synchronization. Applications receive ordinary `MediaStream`s, suitable for playback, recording or Web Audio.
 
 ```ts
-import {
-  publishStream,
-  playStream,
-  streamSchema,
-} from "@graffiti-garden/streaming";
+import { postStream } from "@graffiti-garden/streaming";
 
-// Start sharing. The application owns permissions and the input tracks.
-const input = await navigator.mediaDevices.getUserMedia({
-  audio: true,
-  video: { width: 640, height: 360, frameRate: 15 },
-});
-const broadcast = await publishStream(
+const input = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+const publication = await postStream(
   graffiti,
   input,
-  { channels: ["my-call"] },
+  { channels: ["my-call"], value: { label: "Camera" } },
   session,
 );
-broadcast.done.catch(showError);
+publication.done.catch(showError);
 
-// On another device: play the first live stream found with normal discovery.
-for await (const result of graffiti.discover(["my-call"], streamSchema, session)) {
-  if (result.error || result.tombstone) continue;
-  if (result.object.value.liveStream.expires <= Date.now()) continue;
-  const player = await playStream(graffiti, result.object, canvasElement, { session });
-  player.done.catch(showError);
-  soundButton.onclick = () => player.setMuted(false).catch(showError);
-  // Call player.stop() when the stream disappears or the viewer leaves.
-  break;
-}
-
-// Stop sharing and remove the descriptor and live frames.
-await broadcast.stop();
+// Later, stop sharing and release the camera/microphone.
+await publication.stop();
 input.getTracks().forEach(track => track.stop());
 ```
 
-For a participant list, use `continueDiscover` too. Keep one player per
-`(actor, liveStream.id)`, update its announcement on renewal, and stop it at the
-latest expiry if no renewal arrives. An older announcement's tombstone must not
-remove a newer one. The [demo](demo/app.js) implements that lifecycle.
+On another device, discover streams continuously. The schema filters the whole object and infers the application metadata's type:
+
+```ts
+import { discoverStreams } from "@graffiti-garden/streaming";
+
+const schema = {
+  properties: { value: {
+    properties: { label: { type: "string" } },
+    required: ["label"],
+  } },
+} as const;
+const watching = new AbortController();
+leaveButton.onclick = () => watching.abort();
+for await (const result of discoverStreams(graffiti, ["my-call"], schema, { signal: watching.signal })) {
+  if (result.error) { showError(result.error); continue; }
+  if (result.tombstone) { removeParticipant(result.id); continue; }
+
+  // Each result is a separate stream, including several streams from one actor.
+  const video = addParticipant(result.id, result.object.actor, result.object.value.label);
+  const received = await result.receive({ signal: watching.signal });
+  video.srcObject = received.stream;
+  video.controls = true;
+  video.playsInline = true;
+  video.muted = true; // Let the viewer enable sound using native controls.
+  await video.play();
+  received.done.catch(showError);
+  // To stop receiving early: await received.stop().
+}
+```
 
 | API | Behavior |
 | --- | --- |
-| `publishStream(graffiti, input, { channels, allowed?, signal? }, session)` | Starts encoding; resolves with `{ object, done, stop }` once its descriptor is posted. Uses the first audio track and first video track, whichever are present. |
-| `streamSchema` | Finds stream announcements through `discover` / `continueDiscover`. Group them by actor and `value.liveStream.id`; ignore expired announcements and remove participants at `value.liveStream.expires`. Renewals change the URL, not the broadcast ID. |
-| `playStream(graffiti, object, canvas?, { session?, signal?, muted? }?)` | Receives frames and plays video on the canvas and audio through Web Audio. Starts muted. Omit the canvas for audio-only playback. |
-| `player.setMuted(muted)` | Enables/disables audio. Unmute from a user gesture. |
-| `player.getStats()` | Decoded video-frame count, audio bytes, and playback timestamps on the sender's media clock. Useful for detecting progress; timestamps are not comparable between devices. |
-| `done` | Resolves after stopping, or rejects if Graffiti delivery/publication fails. MoQ currently logs some codec failures to the browser console. |
-| `stop()` | Stops this helper and awaits cleanup. Publishers leave the caller's input tracks running. |
+| `postStream(graffiti, input, { channels, value, allowed?, signal? }, session)` | Starts encoding and returns `{ id, done, stop }`. Uses the first audio track and first video track, whichever are present. The application owns the input tracks. |
+| `discoverStreams(graffiti, channels, schema, options?)` | Continuously yields live sources, tombstones and `{ error, origin }` results. The schema filters whole Graffiti objects, including `actor` and application `value` fields. Options accept the usual Graffiti read options plus `signal`. Public discovery needs no session. |
+| Live source | `{ id, object, receive }`. `object` is the first matching announcement; `id` stays stable across renewals and includes the actor. Treat `id` as opaque: it is not an object URL. |
+| `source.receive({ signal? }?)` | Returns `{ stream, done, stop }` after native tracks are set up. Media may still be arriving. Playback controls belong to the application. |
+| Tombstone | `{ id, object, tombstone: true }`. The source has stopped announcing. Ordinary announcement deletion and renewal do not produce application events. |
+| `done` / `stop()` | `done` resolves after stop or source expiry, and rejects on failure. `stop()` awaits cleanup. Stopping a receiver does not stop the publisher, discovery or other receivers. Breaking discovery does not stop existing receivers. |
 
-Frames travel immediately, with no MP4 segments to fill. Playback uses a 120 ms jitter buffer, H.264 video capped at 600 kbps, and 32 kbps Opus audio in 20 ms frames. Actual latency also depends on capture, encoding, Graffiti delivery, and the network. Video keyframes arrive every half second so late viewers and slow receivers can resume without replaying the whole stream.
+Application metadata is copied into every announcement. `value.liveStream` is reserved for the wire protocol. Receivers automatically stop after three seconds without a fresh announcement. This also removes abandoned sources after a lost connection or closed tab. A source that returns after expiry can be discovered again under the same ID.
 
-Each frame is a JSON object containing its broadcast ID, track, group, frame index, timestamp, expiry, and base64 payload. Base64 adds about 33% to the encoded bytes, but avoids a separate media-fetch round trip per frame. Discovery filters by the announcement's actor. Publishers retain three seconds of frames and the latest codec catalog, then delete them. Announcements expire after 30 seconds and renew every 10 seconds after flushing; flush makes them visible without waiting for the underlying write grace period. This also lets viewers discard abandoned streams after a tab closes without cleanup. Expiry is interpreted by viewers; it does not delete stored objects on an absent publisher's behalf. This first version has no adaptive bitrate, recording archive, or separate MoQ relay.
+Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Announcements repeat every 500 ms and carry the latest codec catalog, so late viewers need no persistent announcement. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes; publication fails if cleanup falls behind by 1,024 objects.
 
-For peer delivery, compose the wrappers once, then pass `graffiti` to the same helpers:
+For live peer delivery, compose the wrappers once:
 
 ```js
 const storage = new GraffitiDecentralized();
@@ -65,17 +70,14 @@ const outbox = new GraffitiOutbox({
   graffiti: storage,
   preparePost: storage.preparePost,
   postPrepared: storage.postPrepared,
-  gracePeriod: 5000,
 });
 const graffiti = new GraffitiRealtime(outbox);
 ```
 
-The five-second grace period exceeds the three-second frame lifetime, so timely deletion cancels frame uploads. Announcements are explicitly flushed; the latest codec catalog stays available until the stream ends. Streaming uses only the ordinary Graffiti API and has no dependency on either wrapper. With Local or another implementation, it uses that implementation's normal storage.
+The default one-second outbox grace allows these short-lived objects to be deleted before upload. Streaming uses only the normal Graffiti API; with Local or another storage implementation, posts and deletes follow that implementation's behavior. The tests exercise both Local and the outbox. Stream expiry is a receiver rule, not a server-side deletion policy.
 
-Requires browser H.264 WebCodecs support and AudioWorklet. MoQ's Opus polyfill covers browsers without native audio WebCodecs. When serving the browser build, keep its adjacent `.mjs` worker and `.wasm` assets; when rebundling, copy those assets beside your output bundle. Cross-origin hosting must allow CORS. No cross-origin isolation is required.
+Payloads are `Blob`s in Graffiti objects, with no base64 or separate media fetch. Playback uses a 120 ms jitter buffer, H.264 video capped at 600 kbps and 32 kbps Opus audio in 20 ms frames. Video keyframes arrive every half second. This version uses canvas capture for native video output and a Web Audio destination for audio; it has no adaptive bitrate or archive.
 
-Publication stops if cleanup falls behind by 1,024 objects, rather than accumulating work for the rest of the call. Stopping closes encoders promptly and waits for in-flight Graffiti writes and deletions; it cannot cancel an underlying storage request.
+Requires browser H.264 WebCodecs and AudioWorklet support. The Opus polyfill covers browsers without native audio WebCodecs. Keep the browser bundle's adjacent `.mjs` worker and `.wasm` assets when hosting or rebundling. Cross-origin hosting must allow CORS. Cross-origin isolation is optional. Some MoQ codec errors are currently reported through the browser console.
 
-Run `npm test --workspace @graffiti-garden/streaming` for synthetic audio/video tests over Local. The separate `test:performance` script runs two browser pages against the real decentralized test server, checks peer delivery and audio continuity, and verifies that media avoids persistent upload. Build the Decentralized and realtime browser packages first. See [the performance notebook](test/performance/NOTES.md) for commands, measurements, and limitations.
-
-Run `npm run demo --workspace @graffiti-garden/streaming` for the two-device demo; see [demo/README.md](demo/README.md).
+Run `npm test --workspace @graffiti-garden/streaming` for browser tests over Local. See [the device demo](demo/README.md) and [the performance notebook](test/performance/NOTES.md) for integration testing.

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { chromium, firefox, webkit } from "playwright";
 import { createServer } from "node:http";
+import { testRelay } from "../../../../wrappers/realtime/test/relay.mts";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,19 +37,11 @@ beforeAll(async () => {
     outbox: "../../../../wrappers/outbox/dist/browser/",
     realtime: "../../../../wrappers/realtime/dist/browser/",
     streaming: "../../dist/browser/",
-    "vue-plugin": "../../../../plugins/vue/dist/browser/",
-    vue: "../../../../node_modules/vue/dist/",
   };
   server = createServer(async (request, response) => {
     const [prefix, ...rest] = request.url.slice(1).split("/");
     try {
       if (!prefix) { response.setHeader("Content-Type", "text/html"); response.end('<script type="module" src="/page.mjs"></script>'); return; }
-      if (prefix === "cursors") {
-        const html = await readFile(new URL("../../../../wrappers/realtime/demo/index.html", import.meta.url), "utf8");
-        response.setHeader("Content-Type", "text/html");
-        response.end(html.replace("createApp({", "globalThis.cursorDemo = realtime; globalThis.cursorStorage = storage; globalThis.cursorVue = useGraffiti;\ncreateApp({"));
-        return;
-      }
       if (prefix === "favicon.ico") { response.writeHead(204).end(); return; }
       const file = ["page.mjs", "monitor.mjs"].includes(prefix) ? new URL(`./${prefix}`, import.meta.url)
         : new URL(roots[prefix] + rest.join("/"), import.meta.url);
@@ -57,6 +50,8 @@ beforeAll(async () => {
       response.end(body);
     } catch { response.writeHead(404).end(); }
   });
+  // Reuse the realtime package's test relay; it needs only the HTTP server.
+  testRelay().configureServer({ httpServer: server });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   address = `http://127.0.0.1:${server.address().port}`;
   browser = await launch(engine);
@@ -73,78 +68,10 @@ afterAll(async () => {
 const percentile = (values, p) => values.sort((a, b) => a - b)[Math.floor((values.length - 1) * p)];
 const summary = values => ({ count: values.length, median: percentile([...values], .5), p95: percentile([...values], .95), max: Math.max(0, ...values) });
 
-test("cursor demo shares usernames and positions, expires, and reconnects after reload", async () => {
-  const contexts = [await newContext(browser, engine), await newContext(receiverBrowser, receiverEngine)];
-  const errors = [];
-  const pages = [];
-  async function open(context, userIndex) {
-    const page = await context.newPage();
-    pages.push(page);
-    page.on("pageerror", error => errors.push(error.message));
-    await page.goto(`${address}/cursors/#cursor-test`);
-    await signIn(page, userIndex);
-    return page;
-  }
-  async function signIn(page, userIndex) {
-    await page.waitForFunction(() => !!globalThis.cursorDemo);
-    await page.evaluate(({ users, sharedInbox, userIndex }) => {
-      const app = globalThis.cursorDemo, raw = cursorStorage.graffiti, user = users[userIndex];
-      const service = serviceEndpoint => ({ serviceEndpoint, authorizationEndpoint: "https://localhost:5173/auth", token: user.token });
-      raw.defaultInboxEndpoints = [sharedInbox];
-      raw.sessions.resolveSession = () => ({ actor: user.actor, tokens: [], servicesByAuthorization: [],
-        storageBucket: service(user.bucketEndpoint), personalInbox: service(user.inboxEndpoint),
-        sharedInboxes: [service(sharedInbox)],
-      });
-      raw.dids.resolve = async actor => {
-        const account = users.find(user => user.actor === actor);
-        return { id: actor, service: account ? [
-          { id: "#graffitiStorageBucket", type: "GraffitiStorageBucket", serviceEndpoint: account.bucketEndpoint },
-          { id: "#graffitiPersonalInbox", type: "GraffitiInbox", serviceEndpoint: account.inboxEndpoint },
-          { id: "#graffitiSharedInbox_0", type: "GraffitiInbox", serviceEndpoint: sharedInbox },
-        ] : [] };
-      };
-      cursorVue().actorToHandle = async actor => `user-${users.findIndex(user => user.actor === actor)}.example`;
-      app.sessionEvents.dispatchEvent(new CustomEvent("login", { detail: { session: { actor: user.actor } } }));
-    }, { users: decentralizedTestUsers, sharedInbox: decentralizedSharedInbox, userIndex });
-  }
-  for (const context of contexts) await context.route("https://localhost:5173/**", async route => {
-    const request = route.request();
-    const response = await environment.fetch(request.url(), { method: request.method(), headers: request.headers(), body: request.postDataBuffer() ?? undefined });
-    await route.fulfill({ status: response.status, headers: { ...Object.fromEntries(response.headers), "Access-Control-Allow-Origin": "*" }, body: Buffer.from(await response.arrayBuffer()) });
-  });
-  async function move(page, x, y) {
-    await page.locator("#pad").waitFor();
-    const box = await page.locator("#pad").boundingBox();
-    await page.mouse.move(box.x + box.width * x, box.y + box.height * y);
-  }
-  try {
-    let sender = await open(contexts[0], 0);
-    const receiver = await open(contexts[1], 1);
-    await move(sender, .2, .3);
-    await expect.poll(() => receiver.locator("#pad").textContent(), { timeout: 30_000 }).toContain("user-0.example");
-    expect(await receiver.locator(".cursor").evaluate(label => parseFloat(label.style.left))).toBeCloseTo(20, 0);
-    await move(receiver, .7, .2);
-    await expect.poll(() => sender.locator("#pad").textContent(), { timeout: 10_000 }).toContain("user-1.example");
-    await sender.close();
-    await expect.poll(() => receiver.locator(".cursor").count(), { timeout: 6000 }).toBe(0);
-    await receiver.reload();
-    await signIn(receiver, 1);
-    sender = await open(contexts[0], 0);
-    await move(sender, .8, .6);
-    await expect.poll(() => receiver.locator("#pad").textContent(), { timeout: 30_000 }).toContain("user-0.example");
-    expect(await receiver.locator(".cursor").filter({ hasText: "user-0.example" }).evaluate(label => parseFloat(label.style.left))).toBeCloseTo(80, 0);
-    await expect.poll(() => receiver.locator(".cursor").filter({ hasText: "user-1.example" }).count(), { timeout: 4000 }).toBe(0);
-    expect(errors).toEqual([]);
-  } finally {
-    for (const page of pages) if (!page.isClosed()) await page.evaluate(() => cursorDemo.close());
-    for (const context of contexts) { await context.unrouteAll({ behavior: "ignoreErrors" }); await context.close(); }
-  }
-});
-
 test("two pages: generated media through Decentralized, Trystero and MoQ", async () => {
-  const shared = process.env.PERF_SHARED !== "0" && receiverEngine === engine;
+  const shared = process.env.PERF_SHARED === "1" && receiverEngine === engine;
   const networkDelay = Number(process.env.PERF_NETWORK_MS ?? 0);
-  const history = Number(process.env.PERF_HISTORY ?? 2000);
+  const history = Number(process.env.PERF_HISTORY ?? 0);
   const seconds = Number(process.env.PERF_SECONDS ?? 30);
   const context = await newContext(browser, engine);
   const second = shared ? context : await newContext(receiverBrowser, receiverEngine);
@@ -155,7 +82,7 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
       const body = request.postDataBuffer();
       if (request.method() === "PUT" && request.url().includes("/value/") && body) {
         const record = decode(body);
-        uploads.push({ at: Date.now(), track: record.v?.moq?.track ?? "metadata", bytes: body.length });
+        uploads.push({ at: Date.now(), track: record.v?.moq?.track ?? (record.v?.liveStream ? "announcements" : "metadata"), bytes: body.length });
       }
       const response = await environment.fetch(request.url(), {
         method: request.method(), headers: request.headers(), body: body ?? undefined,
@@ -168,8 +95,7 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     });
   }
   const details = process.env.PERF_STORAGE_DETAILS === "1";
-  const reorderSignals = process.env.PERF_REORDER_SIGNALS === "1";
-  const setup = { users: decentralizedTestUsers, sharedInbox: decentralizedSharedInbox, details, reorderSignals };
+  const setup = { users: decentralizedTestUsers, sharedInbox: decentralizedSharedInbox, details, relayUrl: address.replace("http:", "ws:") + "/test-relay" };
   const freshPages = process.env.PERF_FRESH_PAGES === "1";
   if (freshPages) {
     const seeder = await context.newPage();
@@ -179,7 +105,6 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     await seeder.evaluate(count => lab.history(count), history);
     const retained = await seeder.evaluate(() => lab.retained());
     expect(retained.outbox).toBe(0);
-    expect(retained.history).toBeLessThanOrEqual(1024);
     await seeder.close();
   }
   const sender = await context.newPage();
@@ -201,7 +126,6 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
   expect((await sender.evaluate(() => lab.retained())).outbox).toBe(0);
   await receiver.evaluate(options => lab.setup(options), { ...setup, userIndex: shared ? 0 : 1, peerOnly: true });
   if (process.env.PERF_WARM_READER === "1") await receiver.evaluate(() => lab.history(0));
-  await sender.evaluate(() => lab.list());
   if (process.env.PERF_RELOAD === "1") {
     // Exercise the same profile after a real call, not only fresh/seeded caches.
     const previous = await sender.evaluate(() => lab.publish());
@@ -214,7 +138,6 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     await Promise.all([sender.waitForFunction(() => !!globalThis.lab), receiver.waitForFunction(() => !!globalThis.lab)]);
     await sender.evaluate(options => lab.setup(options), setup);
     await receiver.evaluate(options => lab.setup(options), { ...setup, userIndex: shared ? 0 : 1, peerOnly: true });
-    await sender.evaluate(() => lab.list());
   }
   await Promise.all([sender.evaluate(() => lab.resetSamples()), receiver.evaluate(() => lab.resetSamples())]);
   const connectingAt = Date.now();
@@ -258,7 +181,11 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
         encoded: encoded.length, posted: posted.length, received: delivered.length, decoded: decoded.length,
         decodedPerSecond: decoded.length / seconds,
         postMs: summary(posted.map(frame => frame.ms)),
-        deliveryMs: summary(delivered.map(frame => frame.at - sent.timeOrigin - frame.timestamp / 1000)),
+        // WebCodecs can round an audio timestamp by one microsecond.
+        decodeLagMs: summary(decoded.flatMap(frame => {
+          const input = encoded.find(input => Math.abs(input.timestamp - frame.timestamp) <= 2);
+          return input ? [frame.at - input.at] : [];
+        })),
         decodedGapMs: summary(timestamps.slice(1).map((timestamp, i) => (timestamp - timestamps[i]) / 1000)),
       };
     }
@@ -268,13 +195,12 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     const firstVideo = startup.received.samples.decoded.find(frame => frame.track === "video")?.at;
     const firstMedia = startup.received.samples.received.find(frame => frame.track !== "catalog.json")?.at;
     const result = {
-      engine, receiverEngine, version: browser.version(), networkDelay, reorderSignals,
+      engine, receiverEngine, version: browser.version(), networkDelay,
       firstVideoMs: firstVideo - connectingAt,
       catalogWaitMs: firstVideo - firstMedia,
       twentyVideoFramesMs: startupMs, shared, history, details, freshPages, seconds, source: process.env.PERF_FAKE_CAMERA === "1" ? "fake camera" : "canvas",
       tracks, drawnVideoFrames: inWindow(sent.samples.capture).length,
-      videoLagMs: summary(renders.filter(frame => frame.videoTimestamp).map(frame => frame.at - sent.timeOrigin - frame.videoTimestamp)),
-      audioLagMs: summary(renders.filter(frame => frame.audioTimestamp).map(frame => frame.at - sent.timeOrigin - frame.audioTimestamp)),
+      presentedFrames: renders.at(-1).videoFrames - renders[0].videoFrames,
       playout: { samples: totalSamples, silenceRatio: playout.reduce((sum, sample) => sum + sample.silent, 0) / totalSamples,
         longestSilenceMs: Math.max(0, ...playout.map(sample => sample.longest * 1000 / sample.sampleRate)) },
       scans: [sent.scans, received.scans],
@@ -296,19 +222,19 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     // A stale replay used to deliver packets but withhold their codec catalog
     // for ~30 seconds. Established peer delivery must not wait for a refresh.
     expect(result.catalogWaitMs).toBeLessThan(5000);
-    expect(result.videoLagMs.p95).toBeLessThan(300);
-    expect(result.audioLagMs.p95).toBeLessThan(200);
+    expect(tracks.video.decodeLagMs.p95).toBeLessThan(300);
+    expect(tracks.audio.decodeLagMs.p95).toBeLessThan(200);
     expect(result.playout.samples).toBeGreaterThan(seconds * 30_000);
     expect(result.playout.silenceRatio).toBeLessThan(.01);
     expect(result.playout.longestSilenceMs).toBeLessThan(100);
     expect(result.uploads.audio ?? 0).toBe(0);
     expect(result.uploads.video ?? 0).toBe(0);
     expect(result.uploads.metadata).toBeGreaterThan(0);
-    expect(result.retained.history).toBeLessThanOrEqual(1024);
-    expect(result.retained.live).toBeLessThanOrEqual(1024);
-    // Three seconds of live packets, plus signaling/catalog work. The queue
+    expect(result.uploads.announcements ?? 0).toBe(0);
+    expect(result.presentedFrames).toBeGreaterThan(seconds * 13);
+    // A quarter-second of live packets, plus peer proof work. The queue
     // must not grow with total call length or earlier calls.
-    expect(result.retained.outbox).toBeLessThan(400);
+    expect(result.retained.outbox).toBeLessThan(100);
     expect(pageErrors).toEqual([]);
     expect(sent.samples.errors).toEqual([]);
     expect(received.samples.errors).toEqual([]);

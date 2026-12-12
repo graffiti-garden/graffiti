@@ -999,3 +999,95 @@ Trystero browser test, six Streaming browser tests, and two combined integration
 tests passed. A separate smoke check loaded the actual device demo, passed its
 Cache Storage probe, and observed no page errors. Final review found no further
 simplification that would preserve the agreed contracts and improve clarity.
+
+## Native streams and short-lived objects — 2026-12-11
+
+The public API is now `postStream` and continuous `discoverStreams`; a source's
+`receive()` returns a native MediaStream. The adapter uses MoQ's public decoders,
+canvas capture for video, and a Web Audio stream destination. Frames and renewing
+announcements carry Blob payloads and are deleted after 250 ms. Codec catalogs
+are held once in memory and repeated in announcements, with no flushed metadata.
+
+Findings during implementation:
+
+- Removing the old initial storage write exposed a MoQ setup race: subscribing
+  before encoders had registered their tracks waited indefinitely. Awaiting the
+  encoders' public catalog readiness fixes startup without an arbitrary delay.
+- The first full Local/outbox run caught seven frame uploads. The isolated run
+  did not reproduce them. The batch collector nevertheless had an avoidable
+  dependency: one stalled delete delayed every later batch. Independent deletion
+  tasks remove that dependency and simplify cleanup. A regression deliberately
+  stalls one delete and checks that later frames still get removed. The full
+  suite then passed with zero outbox publication calls.
+- A renewal already available at its deadline is applied before lease expiry.
+  Expiry still runs while a storage read is stalled, without attaching a new
+  completion handler to that read on every timer tick.
+
+Updated the existing two-page performance harness to use the public API and a
+local Nostr relay from the realtime tests. It exercises real WebRTC and the
+Decentralized test server in isolated browser contexts, with the default
+one-second outbox grace. Removed the obsolete cursor UI test from this streaming
+harness; realtime has its own suite. Historical results above describe the old
+API, signaling, retention and measurement methods.
+
+```sh
+PERF_SECONDS=30 PERF_HISTORY=0 PERF_RELOAD=1 PERF_LABEL=native-streams-final npm run test:performance -w @graffiti-garden/streaming
+```
+
+After a completed call and reload, the 30-second Chromium run measured:
+
+- 448 decoded video frames (14.93/s), 449 frames presented by the native video
+  element, and all 1,500 audio packets decoded (50/s).
+- Zero measured silent audio samples in 1,440,000 observed samples. The continuity
+  probe now reads the returned MediaStream, not a private MoQ playback node.
+- Encoded-output to decoded-output latency: video median 8.5 ms / p95 51.6 ms;
+  audio median 6.4 ms / p95 51.1 ms. These measurements **exclude capture and
+  presentation buffering** and are not end-to-end call latency. The 120 ms MoQ
+  jitter buffer remains unchanged.
+- First decoded video after reload: 674 ms. This uses a local signaling relay,
+  not the public Nostr servers used by the device demo.
+- No audio, video or announcement storage uploads. Two small peer-proof records
+  were uploaded across the original call and reload.
+- Pending outbox: 17 at sample start, 18 after 30 seconds; no network errors.
+
+Raw report: `/tmp/graffiti-performance-native-streams-final.json`. The run still
+logs MoQ's pre-existing audio-capture disconnect warning on teardown; no library
+fork or console suppression was added. These are synthetic Chromium measurements,
+not a physical Safari/Firefox device test or a long-duration soak.
+
+## Review before updating the PR — 2026-12-12
+
+Repeated the full review after each change, stopping after a pass with no further
+production changes. Discovery now scopes its pending read to one loop iteration,
+without a separate reading flag. Encoders enter the cleanup stack immediately,
+and stopped receivers clear any frames still waiting for a missing packet.
+Announcements always include their codec catalog, including the first one; there
+is no separate incomplete-announcement state. The public API is unchanged.
+
+Type checks and all eight browser tests passed. The independent-receiver test now
+uses video alone, complementing the existing audio-only and combined A/V tests.
+
+The first integration run failed the 1% audio-silence threshold at 1.69%. Its log
+shows concurrent posting and receiving stalls, with posting delays up to 118 ms.
+An unchanged repeat passed at 0.94% silence. Neither uploaded media or announcements.
+These runs show scheduling sensitivity; the catalog simplification does not
+establish a fix for those stalls. No buffer increase or relaxed assertion was added.
+
+The final run, after the catalog simplification, passed:
+
+```sh
+PERF_SECONDS=30 PERF_HISTORY=0 PERF_RELOAD=1 PERF_LABEL=streaming-review-final npm run test:performance -w @graffiti-garden/streaming
+```
+
+- 449 decoded video frames (14.97/s) and all 1,500 audio packets decoded.
+- Zero measured silence over 1,440,000 audio samples.
+- Encoded-output to decoded-output latency: video median 8.4 ms / p95 50.5 ms;
+  audio median 7.0 ms / p95 49.9 ms. Capture and presentation buffering are excluded.
+- First decoded video after reload: 682 ms using the local relay.
+- No audio, video or announcement uploads; two peer-proof uploads, no network errors.
+- Pending outbox decreased from 21 objects to 17 during the 30-second sample.
+
+Raw reports: `/tmp/graffiti-performance-streaming-review.json`,
+`/tmp/graffiti-performance-streaming-review-repeat.json`, and
+`/tmp/graffiti-performance-streaming-review-final.json`. The existing MoQ teardown
+warning remains; these measurements do not replace device or WAN testing.

@@ -1,62 +1,62 @@
-import type { GraffitiObject, JSONSchema } from "@graffiti-garden/api";
+import { GraffitiBytesJSONSchema, type GraffitiObject, type JSONSchema } from "@graffiti-garden/api";
 
-/** Discover live streams using the ordinary Graffiti discovery API. */
-export const streamSchema = {
-  properties: {
-    value: {
+const integer = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
+const catalogSchema = {
+  type: "object",
+  properties: { group: integer, payload: GraffitiBytesJSONSchema },
+  required: ["group", "payload"],
+} as const;
+
+// Wire metadata is private to this package. Applications filter ordinary actor/value fields.
+export const announcementSchema = {
+  properties: { value: {
+    properties: { liveStream: {
+      type: "object",
       properties: {
-        liveStream: {
-          type: "object",
-          properties: {
-            format: { const: "moq-hang/1" },
-            id: { type: "string" },
-            audio: { type: "boolean" },
-            video: { type: "boolean" },
-            expires: { type: "number" },
-          },
-          required: ["format", "id", "audio", "video", "expires"],
-        },
+        format: { const: "moq-hang/2" }, id: { type: "string" },
+        audio: { type: "boolean" }, video: { type: "boolean" },
+        expires: { type: "number" }, catalog: catalogSchema,
       },
-      required: ["liveStream"],
-    },
-  },
+      required: ["format", "id", "audio", "video", "expires", "catalog"],
+    } },
+    required: ["liveStream"],
+  } },
 } as const satisfies JSONSchema;
+export type Announcement = GraffitiObject<typeof announcementSchema>;
+export type Description = Announcement["value"]["liveStream"];
+export type Catalog = Description["catalog"];
 
-export type StreamObject = GraffitiObject<typeof streamSchema>;
+// Include the actor so even identical IDs chosen by different authors stay separate.
+export const streamId = (object: Announcement) => JSON.stringify([object.actor, object.value.liveStream.id]);
+export const trackNames = (description: Pick<Description, "audio" | "video">) => [
+  "catalog.json", ...(description.audio ? ["audio"] : []), ...(description.video ? ["video"] : []),
+];
 
-export function trackNames(object: StreamObject) {
-  return [
-    "catalog.json",
-    ...(object.value.liveStream.audio ? ["audio"] : []),
-    ...(object.value.liveStream.video ? ["video"] : []),
-  ];
-}
-
-/** A MoQ frame, addressed by track, group, and position within that group. */
-export const frameSchema = (stream: StreamObject) => ({
+export const frameSchema = (source: Announcement) => ({
   properties: {
-    actor: { const: stream.actor },
+    actor: { const: source.actor },
     value: {
-      properties: {
-        moq: {
-          type: "object",
-          properties: {
-            // Announcements renew at new immutable URLs; the broadcast keeps
-            // the same actor and random ID so existing players keep receiving.
-            stream: { const: stream.value.liveStream.id },
-            track: { enum: ["catalog.json", "audio", "video"] },
-            group: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
-            frame: { type: "integer", minimum: 0, maximum: 1023 },
-            timestamp: { type: "number", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
-            payload: { type: "string", maxLength: 2 * 1024 * 1024 },
-            expires: { type: "number", minimum: Date.now() - 3000 },
-          },
-          required: ["stream", "track", "group", "frame", "timestamp", "payload", "expires"],
+      properties: { moq: {
+        type: "object",
+        properties: {
+          stream: { const: source.value.liveStream.id },
+          track: { enum: ["audio", "video"] },
+          group: integer, frame: { type: "integer", minimum: 0, maximum: 1023 },
+          timestamp: { type: "number", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+          payload: GraffitiBytesJSONSchema, expires: { type: "number" },
         },
-      },
+        required: ["stream", "track", "group", "frame", "timestamp", "payload", "expires"],
+      } },
       required: ["moq"],
     },
   },
 }) as const satisfies JSONSchema;
+export type FrameObject = GraffitiObject<ReturnType<typeof frameSchema>>;
+export type Frame = FrameObject["value"]["moq"];
 
-export type Frame = GraffitiObject<ReturnType<typeof frameSchema>>["value"]["moq"];
+export const sourceSchema = (source: Announcement) => ({
+  allOf: [announcementSchema, { properties: {
+    actor: { const: source.actor },
+    value: { properties: { liveStream: { properties: { id: { const: source.value.liveStream.id } } } } },
+  } }],
+}) as const satisfies JSONSchema;

@@ -6,6 +6,7 @@ export default defineConfig({
   // PouchDB's Node shims are included in Local's browser build.
   resolve: { alias: {
     "@graffiti-garden/implementation-local": fileURLToPath(new URL("../../implementations/local/dist/browser/index.js", import.meta.url)),
+    "@graffiti-garden/wrapper-outbox": fileURLToPath(new URL("../../wrappers/outbox/dist/browser/index.js", import.meta.url)),
     "@graffiti-garden/streaming": fileURLToPath(new URL("./dist/browser/index.js", import.meta.url)),
   } },
   test: {

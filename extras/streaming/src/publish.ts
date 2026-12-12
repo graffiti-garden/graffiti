@@ -1,20 +1,17 @@
-import type { Graffiti, GraffitiSession } from "@graffiti-garden/api";
+import { cloneGraffitiData } from "@graffiti-garden/api/utilities";
+import type { Graffiti, GraffitiPostObject, GraffitiSession, JSONSchema } from "@graffiti-garden/api";
 import { Origin, Time } from "@moq/net";
 import * as Publish from "@moq/publish";
-import { Effect } from "@moq/signals";
+import { Effect, Signal } from "@moq/signals";
 import { prepareAudio } from "./audio.js";
-import { abortable, broadcastName, defined, encode, remove, retentionMs } from "./common.js";
-import { type StreamObject, streamSchema, trackNames } from "./schema.js";
+import { abortable, broadcastName, defined, remove, objectLifetimeMs, announceIntervalMs, presenceMs, bufferMs, pause } from "./common.js";
+import { type Catalog, trackNames } from "./schema.js";
 
-export interface PublishOptions {
-  channels: string[];
-  allowed?: string[];
-  signal?: AbortSignal;
-}
+export type PostStreamOptions<Schema extends JSONSchema = {}> = GraffitiPostObject<Schema> & { signal?: AbortSignal };
 
-export interface PublishedStream {
-  /** Latest announcement. Its URL changes on renewal; liveStream.id stays fixed. */
-  object: StreamObject;
+export interface PostedStream {
+  /** Stable logical identity, also returned by discoverStreams. It is not an object URL. */
+  id: string;
   /** Resolves after stopping and cleanup; rejects if publication fails. */
   done: Promise<void>;
   stop(): Promise<void>;
@@ -25,12 +22,21 @@ export interface PublishedStream {
  * codecs and framing; each encoded frame is posted as soon as it is available.
  * The caller owns the input MediaStream and remains responsible for stopping it.
  */
-export async function publishStream(
+export async function postStream<Schema extends JSONSchema = {}>(
   graffiti: Graffiti,
   stream: MediaStream,
-  options: PublishOptions,
+  options: PostStreamOptions<Schema>,
   session: GraffitiSession,
-): Promise<PublishedStream> {
+): Promise<PostedStream> {
+  const { value, channels, allowed } = cloneGraffitiData({ value: options.value, channels: options.channels, allowed: options.allowed });
+  if ("liveStream" in value) throw new TypeError("liveStream is reserved for stream metadata");
+  const description = {
+    format: "moq-hang/2",
+    id: crypto.randomUUID(),
+    audio: !!stream.getAudioTracks().length,
+    video: !!stream.getVideoTracks().length,
+  } as const;
+  const id = JSON.stringify([session.actor, description.id]);
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
   signal.throwIfAborted();
@@ -40,8 +46,13 @@ export async function publishStream(
 
   const resources: { close(): void }[] = [];
   const close = () => { while (resources.length) resources.pop()!.close(); };
-  const owned = new Map<string, number>();
-  let object: StreamObject;
+  const pendingDeletes = new Set<Promise<void>>();
+  let failure: unknown;
+  function fail(error: unknown) {
+    failure ??= error;
+    controller.abort();
+  }
+  const latestCatalog = new Signal<Catalog | undefined>(undefined);
   let broadcast: Publish.Broadcast;
   try {
     const origin = new Origin.Producer();
@@ -55,7 +66,7 @@ export async function publishStream(
       await abortable(prepareAudio(), signal);
     }
     broadcast = new Publish.Broadcast({
-      origin, name: broadcastName, display: video?.out.display, maxAge: Time.Milli(retentionMs), announce: false,
+      origin, name: broadcastName, display: video?.out.display, maxAge: Time.Milli(bufferMs), announce: false,
     });
     resources.push(broadcast);
     // Broadcast's default catalogs retain every revision. Serve just the latest
@@ -64,113 +75,91 @@ export async function publishStream(
     const catalog = new Effect();
     resources.push(catalog);
     broadcast.catalog.serve(net.createTrack("catalog.json", { maxAge: Time.Milli(0) }), catalog);
-    if (video) resources.push(new Publish.Video.Encoder("video", {
-      broadcast, capture: video,
-      config: { codec: "avc1.42", maxBitrate: 600_000, keyframeInterval: Time.Milli(500) },
-    }));
-    if (audio) resources.push(new Publish.Audio.Encoder("audio", {
-      broadcast, capture: audio, codec: { mime: "opus", bitrate: 32_000, frameDuration: Time.Milli(20) },
-    }));
-    object = await graffiti.post<typeof streamSchema>({
-      value: { liveStream: { format: "moq-hang/1", id: crypto.randomUUID(), audio: !!audio, video: !!video, expires: Date.now() + 30_000 } },
-      channels: options.channels,
-      allowed: options.allowed,
-    }, session);
-    owned.set(object.url, Infinity);
+    const encoders = [];
+    if (video) {
+      const encoder = new Publish.Video.Encoder("video", {
+        broadcast, capture: video,
+        config: { codec: "avc1.42", maxBitrate: 600_000, keyframeInterval: Time.Milli(500) },
+      });
+      resources.push(encoder);
+      encoders.push(encoder);
+    }
+    if (audio) {
+      const encoder = new Publish.Audio.Encoder("audio", {
+        broadcast, capture: audio, codec: { mime: "opus", bitrate: 32_000, frameDuration: Time.Milli(20) },
+      });
+      resources.push(encoder);
+      encoders.push(encoder);
+    }
+    // Registration/configuration is asynchronous. Subscribe only after the
+    // encoders have installed their tracks; an earlier subscription can stall.
+    await Promise.all(encoders.map(encoder => defined(encoder.out.catalog, signal)));
     signal.throwIfAborted();
   } catch (error) {
     close();
-    await Promise.all([...owned.keys()].map(url => remove(graffiti, url, session)));
     throw error;
   }
   // Stop capture/encoding promptly even if an accepted Graffiti write is still
   // finishing. The tasks below still account for that write before cleanup.
   signal.addEventListener("abort", close, { once: true });
 
+  async function post(value: GraffitiPostObject<{}>["value"]) {
+    signal.throwIfAborted();
+    const object = await graffiti.post({ value, channels, allowed }, session);
+    // Schedule each deletion independently: one slow delete must not delay the rest.
+    const deletion = (async () => {
+      try { await pause(objectLifetimeMs, signal); }
+      catch { /* Stopping skips the remaining delay, but still deletes the object. */ }
+      await remove(graffiti, object.url, session);
+    })().catch(fail).finally(() => pendingDeletes.delete(deletion));
+    pendingDeletes.add(deletion);
+    if (pendingDeletes.size > 1024) throw new Error("Stream cleanup is falling behind");
+  }
+
   async function forward(name: string) {
     const net = await defined(broadcast.net, signal);
-    // Durable writes occasionally stall for 100–200 ms. Preserve those packets
-    // so playback can catch up, while bounding stale media after a longer stall.
-    // This is a queue limit, not a delay added to every frame.
     const subscription = net.track(name).subscribe({ maxAge: Time.Milli(250) }).ordered();
-    let previousCatalog: string | undefined;
     try {
       while (true) {
         const frame = await abortable(subscription.readFrame(), signal);
         if (!frame) throw new Error(`The ${name} encoder ended`);
-        const expires = name === "catalog.json" ? Number.MAX_SAFE_INTEGER : Date.now() + retentionMs;
-        const posted = await graffiti.post({
-          value: { moq: {
-            stream: object.value.liveStream.id, track: name, group: frame.group, frame: frame.frame,
-            timestamp: frame.timestamp.asMicros(), payload: encode(frame.payload), expires,
-          } },
-          channels: options.channels,
-          allowed: options.allowed,
-        }, session);
-        owned.set(posted.url, expires);
-        // An unavailable deletion path must not grow a call-length work queue.
-        if (owned.size > 1024) throw new Error("Stream cleanup is falling behind");
+        const payload = new Blob([frame.payload as Uint8Array<ArrayBuffer>]);
         if (name === "catalog.json") {
-          // Keep the latest codec configuration for viewers who join later.
-          if (previousCatalog) owned.set(previousCatalog, 0);
-          previousCatalog = posted.url;
+          // Keep one codec catalog in memory and repeat it in announcements for late joins.
+          latestCatalog.set({ group: frame.group, payload });
+        } else {
+          await post({ moq: {
+            stream: description.id, track: name, group: frame.group, frame: frame.frame,
+            timestamp: frame.timestamp.asMicros(), payload, expires: Date.now() + presenceMs,
+          } });
         }
       }
-    } finally {
-      subscription.close();
-    }
-  }
-
-  async function collect(kind: "frames" | "metadata") {
-    while (true) {
-      await abortable(new Promise(resolve => setTimeout(resolve, 1000)), signal);
-      for (const [url, expires] of owned) {
-        // Replaced catalogs/announcements use 0; live frames have a deadline.
-        if (expires > Date.now() || (expires === 0) !== (kind === "metadata")) continue;
-        signal.throwIfAborted();
-        await remove(graffiti, url, session);
-        owned.delete(url);
-      }
-    }
+    } finally { subscription.close(); }
   }
 
   async function announce() {
-    let previous: string | undefined;
     while (true) {
-      // Announcements must survive the underlying write grace period. Frames
-      // continue independently while this small presence record is flushed.
-      await graffiti.flush(object.url, session);
-      if (previous) owned.set(previous, 0);
-      await abortable(new Promise(resolve => setTimeout(resolve, 10_000)), signal);
-      const next = await graffiti.post<typeof streamSchema>({
-        value: { liveStream: { ...object.value.liveStream, expires: Date.now() + 30_000 } },
-        channels: options.channels, allowed: options.allowed,
-      }, session);
-      owned.set(next.url, Infinity);
-      previous = object.url;
-      object = next;
+      // Every announcement is sufficient to configure a new receiver.
+      const catalog = await defined(latestCatalog, signal);
+      await post({ ...value, liveStream: {
+        ...description, catalog, expires: Date.now() + presenceMs,
+      } });
+      await pause(announceIntervalMs, signal);
     }
   }
 
-  // Stop every task before deleting their publications, including any post that
-  // was already in flight. A source AbortError is still a failure, not a stop().
-  let failure: unknown;
-  // Deleting persisted metadata may need a network read. Its separate collector
-  // cannot hold up local frame cancellation, even when that network is offline.
-  const tasks = [...trackNames(object).map(forward), collect("frames"), collect("metadata"), announce()].map(task => task.catch(error => {
-    if (!signal.aborted) {
-      failure = error;
-      controller.abort();
-    }
+  // Let in-flight posts finish so their deletions are included in cleanup.
+  // A source AbortError is still a failure, not a stop().
+  const tasks = [...trackNames(description).map(forward), announce()].map(task => task.catch(error => {
+    if (!signal.aborted) fail(error);
   }));
   const done = (async () => {
     await Promise.all(tasks);
     signal.removeEventListener("abort", close);
     close();
-    await Promise.all([...owned.keys()].map(url => remove(graffiti, url, session)));
-    owned.clear();
+    await Promise.all(pendingDeletes);
     if (failure) throw failure;
   })();
   void done.catch(() => {});
-  return { get object() { return object; }, done, async stop() { controller.abort(); await done; } };
+  return { id, done, async stop() { controller.abort(); await done; } };
 }

@@ -1,7 +1,7 @@
 import { GraffitiDecentralized } from "/decentralized/index.js";
 import { GraffitiOutbox } from "/outbox/index.js";
 import { GraffitiRealtime } from "/realtime/index.js";
-import { publishStream, playStream } from "/streaming/index.js";
+import { postStream, discoverStreams } from "/streaming/index.js";
 
 // Test instrumentation only. Timestamp every stage without modifying the wire
 // format or requesting hardware permissions.
@@ -76,8 +76,8 @@ function traceCache() {
   };
 }
 
-let storage, graffiti, session, publishing, playing, input, interval, audio, poll;
-let polling = true;
+let storage, graffiti, session, publishing, playing, input, interval, audio, monitorContext, video;
+const watching = new AbortController();
 const channel = "performance";
 const cacheName = "graffiti-performance-outbox-v1";
 const seen = new Set();
@@ -101,14 +101,14 @@ function observe(iterator) {
 }
 
 globalThis.lab = {
-  async setup({ users, sharedInbox, userIndex = 0, peerOnly = false, details = false, reorderSignals = false }) {
+  async setup({ users, sharedInbox, relayUrl, userIndex = 0, peerOnly = false, details = false }) {
     if (details) traceCache();
     const user = users[userIndex];
     session = { actor: user.actor };
     const backend = new GraffitiDecentralized({ defaultInboxEndpoints: [sharedInbox] });
     const raw = backend.graffiti;
     storage = new GraffitiOutbox({
-      graffiti: backend, cacheName, gracePeriod: 5000,
+      graffiti: backend, cacheName,
       preparePost: backend.preparePost, postPrepared: backend.postPrepared,
     });
     const service = endpoint => ({ serviceEndpoint: endpoint, authorizationEndpoint: "https://localhost:5173/auth", token: user.token });
@@ -128,16 +128,6 @@ globalThis.lab = {
         { id: "#graffitiSharedInbox_0", type: "GraffitiInbox", serviceEndpoint: sharedInbox },
       ] : [] };
     };
-    if (reorderSignals) {
-      // Graffiti makes no delivery-order promise. Let ICE candidate writes
-      // overtake their offer, as independent storage requests can in practice.
-      const post = storage.post.bind(storage);
-      storage.post = async (object, session) => {
-        if (object.value.protocol === "graffiti-realtime/v1" && typeof object.value.payload === "string"
-          && JSON.parse(object.value.payload).offer) await new Promise(resolve => setTimeout(resolve, 5000));
-        return post(object, session);
-      };
-    }
     for (const method of ["post", "delete"]) {
       const original = storage[method].bind(storage);
       storage[method] = async (...args) => {
@@ -162,7 +152,7 @@ globalThis.lab = {
         })();
       }
     }
-    graffiti = new GraffitiRealtime(storage);
+    graffiti = new GraffitiRealtime(storage, { relayUrls: [relayUrl], iceServers: [] });
     const post = graffiti.post.bind(graffiti);
     graffiti.post = async (...args) => {
       const start = now();
@@ -190,10 +180,7 @@ globalThis.lab = {
   },
   async retained() {
     return {
-      outbox: (await (await caches.open(`${cacheName}:posts`)).keys()).length,
-      history: (await (await caches.open(`${cacheName}:changes`)).keys())
-        .filter(key => new URL(key.url).searchParams.get("key") !== "clock").length,
-      live: [...graffiti.accounts.values()].reduce((sum, account) => sum + account.entries.size, 0),
+      outbox: (await (await caches.open(`${cacheName}:writes`)).keys()).length,
     };
   },
   async publish(fakeCamera = false) {
@@ -225,61 +212,50 @@ globalThis.lab = {
       }, 1000 / 15);
       input.addTrack(canvas.captureStream(15).getVideoTracks()[0]);
     }
-    publishing = await publishStream(graffiti, input, { channels: [channel] }, session);
+    publishing = await postStream(graffiti, input, { channels: [channel], value: {} }, session);
     void publishing.done.catch(error => samples.errors.push(String(error)));
-    return publishing.object;
+    return publishing.id;
   },
-  async play(object) {
-    const connect = AudioNode.prototype.connect;
-    const contexts = new WeakSet();
-    AudioNode.prototype.connect = function (destination, ...args) {
-      const result = connect.call(this, destination, ...args);
-      if (destination instanceof AudioDestinationNode && !contexts.has(this.context)) {
-        contexts.add(this.context);
-        void this.context.audioWorklet.addModule("/monitor.mjs").then(() => {
-          const monitor = new AudioWorkletNode(this.context, "continuity-monitor");
-          monitor.port.onmessage = event => samples.playout.push({ at: now(), ...event.data });
-          connect.call(this, monitor);
-          connect.call(monitor, destination);
-        }).catch(error => samples.errors.push(String(error)));
-      }
-      return result;
-    };
-    const canvas = document.createElement("canvas");
-    document.body.append(canvas);
-    playing = await playStream(graffiti, object, canvas, { session });
+  async play(id) {
+    // Public discovery, including source setup, is part of the measured startup.
+    for await (const source of discoverStreams(graffiti, [channel], {}, { signal: watching.signal })) {
+      if (source.error) { samples.errors.push(String(source.error)); continue; }
+      if (source.tombstone || source.id !== id) continue;
+      playing = await source.receive();
+      break;
+    }
     void playing.done.catch(error => samples.errors.push(String(error)));
-    interval = setInterval(() => samples.renders.push({ at: now(), ...playing.getStats() }), 50);
+    video = document.createElement("video");
+    video.muted = true; video.playsInline = true; video.srcObject = playing.stream;
+    document.body.append(video);
+    await video.play();
+    interval = setInterval(() => samples.renders.push({ at: now(), videoFrames: video.getVideoPlaybackQuality().totalVideoFrames }), 50);
   },
-  unmute() { return playing.setMuted(false); },
-  list() {
-    poll = (async () => {
-      let cursor;
-      while (polling) {
-        const iterator = cursor === undefined
-          ? graffiti.discover([channel], { properties: { value: { required: ["liveStream"] } } }, session)
-          : graffiti.continueDiscover(cursor, session);
-        while (true) {
-          const result = await iterator.next();
-          if (result.done) { cursor = result.value.cursor; break; }
-          if (result.value.error) samples.errors.push(String(result.value.error));
-        }
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    })().catch(error => samples.errors.push(String(error)));
+  async unmute() {
+    // Probe the returned native stream, not MoQ's private audio graph.
+    monitorContext = new AudioContext();
+    await monitorContext.resume();
+    await monitorContext.audioWorklet.addModule("/monitor.mjs");
+    const source = monitorContext.createMediaStreamSource(playing.stream);
+    const monitor = new AudioWorkletNode(monitorContext, "continuity-monitor");
+    monitor.port.onmessage = event => samples.playout.push({ at: now(), ...event.data });
+    source.connect(monitor); monitor.connect(monitorContext.destination);
+    video.muted = false;
+    await video.play();
   },
-  status() { return { ...playing?.getStats(), connections: pcs.map(pc => pc.status()), errors: samples.errors }; },
+  status() { return { videoFrames: video?.getVideoPlaybackQuality().totalVideoFrames ?? 0,
+    connections: pcs.map(pc => pc.status()), errors: samples.errors }; },
   resetSamples() { for (const [name, values] of Object.entries(samples)) if (name !== "errors") values.length = 0; },
   snapshot() { return { samples, scans, timeOrigin: performance.timeOrigin, at: now(), visibility: document.visibilityState }; },
   async stop() {
-    polling = false;
+    watching.abort();
     clearInterval(interval);
     await playing?.stop();
     await publishing?.stop();
     input?.getTracks().forEach(track => track.stop());
     await audio?.close();
-    await poll;
+    await monitorContext?.close();
+    video?.remove();
     await graffiti.close();
-
   },
 };

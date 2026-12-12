@@ -1,3 +1,3 @@
-export { publishStream, type PublishOptions, type PublishedStream } from "./publish.js";
-export { playStream, type PlayOptions, type PlayingStream } from "./play.js";
-export { streamSchema, type StreamObject } from "./schema.js";
+export { postStream, type PostStreamOptions, type PostedStream } from "./publish.js";
+export { discoverStreams, type DiscoverStreamsOptions, type StreamResult } from "./discover.js";
+export type { ReceivedStream } from "./receive.js";
