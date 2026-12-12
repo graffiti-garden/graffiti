@@ -56,7 +56,7 @@ The repository also contains three relatively simple example apps that demonstra
                       └──────────┘ └──────────┘ └──────────┘
 ```
 
-[Extras](./extras/) provide additional capabilities alongside the Graffiti API.
+[Extras](./extras/) provide additional capabilities alongside the Graffiti API. [Streaming](./extras/streaming/) publishes and plays live audio/video through ordinary Graffiti objects, over any implementation. It is independent of the realtime wrapper and frontend frameworks.
 
 ## Development
 
