@@ -14,24 +14,32 @@ declare global {
   }
 }
 
-// Only forward presentation attributes. The file determines the source, and
-// the caller can't remove the sandbox on HTML documents.
-const presentation = [
-  "alt", "width", "height", "loading", "decoding", "title", "lang",
-  "aria-label", "aria-labelledby", "aria-describedby", "download",
-  "autoplay", "loop", "muted", "playsinline", "preload", "poster",
-];
+const readAttributes = ["url", "accept", "max-bytes", "refresh"];
 
 function setAttribute(element: Element, name: string, value?: string | null) {
   if (value == null) element.removeAttribute(name);
   else element.setAttribute(name, value);
 }
 
-function forward(child: Element, name: string, value: string | null) {
-  // Muting a playing video requires updating the property too.
-  if (name === "muted" && child instanceof HTMLMediaElement) child.muted = value !== null;
-  if (name === "download" && child instanceof HTMLAnchorElement) child.download = value ?? "";
-  else setAttribute(child, name, value);
+function forwardAttributes(host: HTMLElement, child: HTMLElement) {
+  // Removing an override restores the native element's initial value.
+  const defaults = new Map(Array.from(child.attributes, attr => [attr.name, attr.value]));
+  function forward(name: string) {
+    if (readAttributes.includes(name)) return;
+    const value = host.getAttribute(name) ?? defaults.get(name);
+    setAttribute(child, name, value);
+    // The muted attribute alone only sets the initial playback state.
+    if (name === "muted" && child instanceof HTMLMediaElement) child.muted = value != null;
+  }
+
+  host.getAttributeNames().forEach(forward);
+  const observer = new MutationObserver(changes => {
+    for (const { attributeName } of changes) {
+      if (attributeName) forward(attributeName);
+    }
+  });
+  observer.observe(host, { attributes: true });
+  return observer;
 }
 
 function render({ file, actor }: GraffitiFile, url: string) {
@@ -71,9 +79,9 @@ function render({ file, actor }: GraffitiFile, url: string) {
 /** Register <graffiti-get-file> once per page. */
 export function defineGraffitiGetFile(graffiti: Graffiti) {
   class GraffitiGetFile extends HTMLElement {
-    static observedAttributes = ["url", "accept", "max-bytes", "refresh", ...presentation];
+    static observedAttributes = readAttributes;
     #session?: GraffitiSession | null;
-    #objectUrl?: string;
+    #release?: () => void;
     #version = 0;
 
     get url() { return this.getAttribute("url") ?? ""; }
@@ -108,17 +116,15 @@ export function defineGraffitiGetFile(graffiti: Graffiti) {
     connectedCallback() { this.#update(); }
     disconnectedCallback() { this.#update(); }
 
-    attributeChangedCallback(name: string, previous: string | null, value: string | null) {
-      if (!this.isConnected || previous === value) return;
-      if (!presentation.includes(name)) this.#update();
-      else if (this.firstElementChild) forward(this.firstElementChild, name, value);
+    attributeChangedCallback(_name: string, previous: string | null, value: string | null) {
+      if (this.isConnected && previous !== value) this.#update();
     }
 
     async #update() {
       // Immediately clear the previous file, including when the session changes.
       const version = ++this.#version;
-      if (this.#objectUrl) URL.revokeObjectURL(this.#objectUrl);
-      this.#objectUrl = undefined;
+      this.#release?.();
+      this.#release = undefined;
       const url = this.isConnected && this.url;
       this.textContent = url ? "Loading…" : "";
       if (!url) return;
@@ -131,11 +137,13 @@ export function defineGraffitiGetFile(graffiti: Graffiti) {
           session: this.session, refresh: this.refresh,
         });
         if (version !== this.#version) return;
-        this.#objectUrl = URL.createObjectURL(result.file);
-        const child = render(result, this.#objectUrl);
-        for (const name of presentation) {
-          if (this.hasAttribute(name)) forward(child, name, this.getAttribute(name));
-        }
+        const objectUrl = URL.createObjectURL(result.file);
+        const child = render(result, objectUrl);
+        const observer = forwardAttributes(this, child);
+        this.#release = () => {
+          observer.disconnect();
+          URL.revokeObjectURL(objectUrl);
+        };
         this.replaceChildren(child);
       } catch (error) {
         if (version !== this.#version) return;

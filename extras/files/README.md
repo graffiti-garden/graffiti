@@ -1,7 +1,6 @@
 # Graffiti Files
 
-Store a Blob as an ordinary Graffiti object and share its URL. This is the file
-helper prototype for [#63](https://github.com/graffiti-garden/graffiti/issues/63#issuecomment-7536449897).
+Store a Blob as an ordinary Graffiti object and share its URL.
 
 ```ts
 import { postFile, getFile, deleteFile } from "@graffiti-garden/files";
@@ -37,8 +36,7 @@ including metadata. Import `GraffitiErrorNotAcceptable` and `GraffitiErrorTooLar
 from `@graffiti-garden/files` when checking these errors with `instanceof`.
 
 **Current limit** — Decentralized caps the encoded object at 32 KiB, including
-metadata. Larger files work with Local. Large object support in Decentralized
-is separate work in [#63](https://github.com/graffiti-garden/graffiti/issues/63).
+metadata. Larger files work with Local.
 
 ## Display a file
 
@@ -61,11 +59,11 @@ Use the URL returned by `postFile` in place of `…`.
 ></graffiti-get-file>
 ```
 
-The element renders images, audio, video, sandboxed HTML and PDFs, with a
-download link for other types. Presentation attributes such as `alt`, `title`,
-`aria-label`, `width`, `muted` and `playsinline` go to the native element.
-Changing them keeps the current file loaded. Use `alt=""` for a decorative
-image ([#28](https://github.com/graffiti-garden/graffiti/issues/28)).
+The element renders images, audio, video, HTML and PDFs, with a download link
+for other types. It uses `url`, `accept`, `max-bytes` and `refresh` to read the
+file. All other attributes pass through to the native element. Use `alt=""`
+for a decorative image. HTML files open in an iframe with `sandbox=""` by
+default. Set `sandbox` on `<graffiti-get-file>` to choose the permissions.
 
 In JavaScript, set `element.url` and, for private files, `element.session`.
 `element.accept` takes the same object as `getFile`. Use the boolean `refresh`
