@@ -14,6 +14,7 @@ const props = withDefaults(defineProps<{
     session?: GraffitiSession | null;
     refresh?: boolean;
     autopoll?: boolean;
+    maxSize?: number;
 }>(), { refresh: undefined });
 
 defineSlots<{
@@ -28,7 +29,7 @@ defineSlots<{
 const { objects, error, poll, isFirstPoll } = useGraffitiDiscover<Schema>(
     toRef(() => props.channels),
     toRef(() => props.schema),
-    { session: toRef(() => props.session), refresh: toRef(() => props.refresh), autopoll: toRef(() => props.autopoll) },
+    { session: toRef(() => props.session), refresh: toRef(() => props.refresh), autopoll: toRef(() => props.autopoll), maxSize: toRef(() => props.maxSize) },
 );
 </script>
 

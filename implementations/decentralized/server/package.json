@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",
+    "@graffiti-garden/api": "^1.9.0",
     "@hono/swagger-ui": "^0.6.1",
     "@hono/zod-openapi": "^1.2.0",
     "@ipld/dag-cbor": "^10.0.2",
@@ -35,7 +36,7 @@
     "hono": "^4.11.4",
     "lru-cache": "^11.2.4",
     "multiformats": "^14.0.5",
-    "vue": "3.5.45",
+    "vue": "3.5.47",
     "vue-router": "^5.3.0",
     "zod": "^4.2.1"
   },
@@ -43,13 +44,13 @@
     "@cloudflare/workers-types": "^5.20260830.1",
     "@types/http-proxy": "^1.17.17",
     "@vitejs/plugin-basic-ssl": "2.3.0",
-    "@vitejs/plugin-vue": "6.0.8",
-    "@vue/typescript-plugin": "3.3.11",
+    "@vitejs/plugin-vue": "6.0.11",
+    "@vue/typescript-plugin": "3.3.14",
     "concurrently": "^10.0.5",
     "http-proxy": "^1.18.1",
     "typescript": "7.0.2",
-    "vite": "8.2.2",
-    "vue-tsc": "3.3.11",
+    "vite": "8.4.0",
+    "vue-tsc": "3.3.14",
     "wrangler": "^4.59.3"
   }
 }

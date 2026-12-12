@@ -63,6 +63,7 @@ export function sessionTests() {
       get manager() { return this.sessions; }
       get didService() { return this.dids; }
       get bucketService() { return this.storageBuckets; }
+      get history() { return this.inboxHistory; }
       protected override async login_(attempt: LoginAttempt, handle?: string) {
         this.shown.push({ attempt, handle });
       }
@@ -327,6 +328,40 @@ export function sessionTests() {
       const nextLoad = sessionFixture();
       await nextLoad.ready;
       expect(nextLoad.events).toEqual(unauthorized ? [] : [{ session: { actor: "did:example:alice" } }]);
+    });
+
+    it.each(["get", "getMedia"] as const)("forgets the session inside read options when %s is unauthorized", async method => {
+      await savedLogin();
+      const graffiti = new Probe();
+      vi.spyOn(graffiti, "actorToHandle").mockResolvedValue("alice");
+      await new Promise<void>(resolve => graffiti.sessionEvents.addEventListener("initialized", () => resolve(), { once: true }));
+      const failure = new GraffitiErrorUnauthorized("Expired token");
+      vi.spyOn(graffiti.history, "query").mockImplementation(async function* () { throw failure; });
+      const logout = vi.fn();
+      graffiti.sessionEvents.addEventListener("logout", logout);
+      await expect(graffiti[method]("graffiti:missing", {}, { session: { actor: "did:example:alice" }, refresh: true }))
+        .rejects.toBe(failure);
+      expect(logout.mock.calls.map(([event]) => event.detail)).toEqual([{ actor: "did:example:alice" }]);
+      const restored = sessionFixture();
+      await restored.ready;
+      expect(restored.events).toEqual([]);
+    });
+
+    it("announces an invalid session before yielding a discovery error", async () => {
+      await savedLogin();
+      const graffiti = new Probe();
+      vi.spyOn(graffiti, "actorToHandle").mockResolvedValue("alice");
+      await new Promise<void>(resolve => graffiti.sessionEvents.addEventListener("initialized", () => resolve(), { once: true }));
+      const failure = new GraffitiErrorUnauthorized("Expired token");
+      vi.spyOn(graffiti.history, "query").mockImplementation(async function* () { throw failure; });
+      const logout = vi.fn();
+      graffiti.sessionEvents.addEventListener("logout", logout);
+      const stream = graffiti.discover(["session-test"], {}, { session: { actor: "did:example:alice" } });
+      try {
+        expect(await stream.next()).toMatchObject({ done: false, value: { error: failure } });
+        // Consumers may stop at this error without asking for another result.
+        expect(logout.mock.calls.map(([event]) => event.detail)).toEqual([{ actor: "did:example:alice" }]);
+      } finally { await stream.return({ cursor: "" }); }
     });
 
     it("does not erase a newer login when an old tab discovers its token was revoked", async () => {

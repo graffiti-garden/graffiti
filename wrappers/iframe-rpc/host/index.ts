@@ -7,6 +7,8 @@ import type {
   GraffitiPostMedia,
   GraffitiSession,
 } from "@graffiti-garden/api";
+import { GraffitiErrorNotFound } from "@graffiti-garden/api";
+import { cloneGraffitiData } from "@graffiti-garden/api/utilities";
 import { connect as connectRpc, WindowMessenger } from "penpal";
 import { statePrefix } from "../client/session-relay.js";
 export { createGraffitiRelay } from "../client/session-relay.js";
@@ -23,14 +25,14 @@ type ConnectionState = {
 };
 
 type SerializedPostMedia = Omit<GraffitiPostMedia, "data"> & {
-  data: { buffer: ArrayBuffer; type: string };
+  data: { buffer: Blob | ArrayBuffer; type: string };
 };
 
 const simpleMethods = [
   "post",
-  "get",
   "delete",
   "flush",
+  "sizeOf",
   "deleteMedia",
   "actorToHandle",
   "handleToActor",
@@ -93,9 +95,9 @@ export function serveGraffiti(graffiti: Graffiti) {
   const rpcSimpleMethods = Object.fromEntries(
     simpleMethods.map((method) => [
       method,
-      (...args: unknown[]) => {
+      async (...args: unknown[]) => {
         const call = graffiti[method] as (...args: unknown[]) => unknown;
-        return call.apply(graffiti, args);
+        return cloneGraffitiData(await call.apply(graffiti, args));
       },
     ]),
   );
@@ -140,6 +142,17 @@ export function serveGraffiti(graffiti: Graffiti) {
         logout(session: GraffitiSession, options?: Parameters<Graffiti["logout"]>[1]) {
           return graffiti.logout(session, scopeState(options));
         },
+        async get(...args: Parameters<Graffiti["get"]>) {
+          try {
+            return cloneGraffitiData(await graffiti.get<{}>(...args));
+          } catch (error) {
+            // Penpal sends the stack to the caller. Hide where the read failed.
+            if (error instanceof Error && error.name === "GraffitiErrorNotFound") {
+              throw new GraffitiErrorNotFound("Object not found");
+            }
+            throw error;
+          }
+        },
         async postMedia(media: SerializedPostMedia, session: GraffitiSession) {
           const data = new Blob([media.data.buffer], { type: media.data.type });
           return graffiti.postMedia({ ...media, data }, session);
@@ -161,8 +174,10 @@ export function serveGraffiti(graffiti: Graffiti) {
         ) {
           await replaceStream(id, graffiti.continueDiscover<{}>(...args));
         },
-        streamNext(id: string) {
-          return streams.get(id)?.next();
+        async streamNext(id: string) {
+          const result = await streams.get(id)?.next();
+          if (!result || result.done || result.value.error) return result;
+          return cloneGraffitiData(result);
         },
         async streamReturn(id: string) {
           await streams.get(id)?.return({ cursor: "" });

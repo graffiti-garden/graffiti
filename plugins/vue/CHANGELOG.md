@@ -1,5 +1,40 @@
 # @graffiti-garden/wrapper-vue
 
+## 1.6.0
+
+### Minor Changes
+
+- bc81953: Add a per-object `maxSize` to object reads and discovery. Discovery defaults to 32 KiB and silently skips oversized objects and tombstones. Start a fresh discovery with a larger limit to include previously skipped objects. Direct reads are unlimited by default and throw `GraffitiErrorNotFound` when the object exceeds the requested limit. Both measure the object after masking, exactly as `graffiti.sizeOf` does.
+  
+  Realtime peers advertise their channel size limit and send metadata for oversized updates. A larger read can request the body while the sender still has it. This changes the realtime wire protocol, so peers need the same protocol version for live updates.
+
+### Patch Changes
+
+- c4c8427: Add `graffiti.sizeOf(object, session?)` to measure a visible object or estimate its posted size from a draft. Blob payloads are counted without reading them.
+  
+  Move utility imports from `@graffiti-garden/api` to `@graffiti-garden/api/utilities`. The new standalone `objectSize(object)` function is also available there.
+- Updated dependencies [c4c8427]
+- Updated dependencies [bc81953]
+  - @graffiti-garden/api@1.9.0
+  - @graffiti-garden/wrapper-synchronize@1.7.0
+
+## 1.5.2
+
+### Patch Changes
+
+- 9ca50db: Allow nested `Blob` byte strings in object values. Use `GraffitiBytesJSONSchema` in get and discover queries to match and infer byte strings.
+  
+  Preserve byte strings in storage, discovery, synchronization, and guard prompts. Iframe RPC forwards immutable Blobs for objects and media without reading their bytes at each hop.
+  
+  The outbox preserves byte strings across reloads. Realtime peers exchange binary object messages in version 3 rooms.
+  
+  Graffiti Local opens a fresh version 2 database and stores all values as base64-encoded DAG-CBOR. Older objects and media stay in the previous database. Existing discovery cursors expire.
+- Updated dependencies [9ca50db]
+- Updated dependencies [8e135ed]
+- Updated dependencies [6217372]
+  - @graffiti-garden/api@1.7.0
+  - @graffiti-garden/wrapper-synchronize@1.6.0
+
 ## 1.5.1
 
 ### Patch Changes

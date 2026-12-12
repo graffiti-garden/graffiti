@@ -32,7 +32,9 @@ afterEach(() => {
 
 it("uses one policy discovery per site and actor, and writes no policy for ordinary posts", async () => {
   const values = new Map<string, GraffitiObjectBase>();
-  const discover = vi.fn(async function* () { return { cursor: "cursor" }; });
+  const discover = vi.fn(async function* (_channels: string[]) { return { cursor: "cursor" }; });
+  const policyDiscoveries = () => discover.mock.calls.filter(([channels]) =>
+    channels[0]?.startsWith("guard:permissions:"));
   const post = vi.fn(async (input: object, session: { actor: string }) => {
     const object = { ...input, actor: session.actor, url: `graffiti:${crypto.randomUUID()}` } as GraffitiObjectBase;
     values.set(object.url, object);
@@ -64,10 +66,19 @@ it("uses one policy discovery per site and actor, and writes no policy for ordin
   try {
     const ordinaryPosts = Promise.all(Array.from({ length: 20 }, (_, i) =>
       guarded.post({ value: { message: i }, channels: ["chat"] }, Object.assign({}, { actor: "alice" }, { source: site }))));
-    await ordinaryPosts;
+    const ordinaryObjects = await ordinaryPosts;
     expect(discover).toHaveBeenCalledTimes(1);
     expect(post).toHaveBeenCalledTimes(20);
     expect(ask).not.toHaveBeenCalled();
+
+    // Streaming mixes discovery with ordinary calls. Their guard routing
+    // metadata must not make Vue reload this site's unchanged permissions.
+    const session = Object.assign({}, { actor: "alice" }, { source: site });
+    for (let i = 0; i < 3; i++) {
+      for await (const _ of guarded.discover(["chat"], {}, { session })) { /* Drain the query. */ }
+      await guarded.get(ordinaryObjects[0].url, {}, { session });
+    }
+    expect(policyDiscoveries()).toHaveLength(1);
 
     const foreign = await post({
       value: { "via site": { name: "Notes", id: '["https://notes.example"]' } },
@@ -85,7 +96,7 @@ it("uses one policy discovery per site and actor, and writes no policy for ordin
     await otherActor;
     const otherSite = guarded.post({ value: {}, channels: [] }, Object.assign({}, { actor: "alice" }, { source: [] }));
     await otherSite;
-    expect(discover).toHaveBeenCalledTimes(3);
+    expect(policyDiscoveries()).toHaveLength(3);
     expect(store.scopes).toHaveLength(3);
   } finally {
     app.unmount();
@@ -93,7 +104,7 @@ it("uses one policy discovery per site and actor, and writes no policy for ordin
 });
 
 it("loads once despite a partial discovery and synchronizes later rule changes", async () => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.spyOn(console, "error").mockImplementation(() => {});
   const source = {
     key: '["https://example.com","chat"]',
@@ -128,13 +139,11 @@ it("loads once despite a partial discovery and synchronizes later rule changes",
   app.mount({});
 
   try {
-    await vi.dynamicImportSettled();
-    await vi.advanceTimersByTimeAsync(50);
     await loading;
     expect(await store.permissions(source, session.actor, "get")).toEqual([]);
 
     // A different caller using the same Graffiti instance writes the rule.
-    const posting = graffiti.post({
+    await graffiti.post({
       value: {
         action: "Remember permission",
         "confirm with guard": true,
@@ -149,14 +158,14 @@ it("loads once despite a partial discovery and synchronizes later rule changes",
       channels: [`guard:permissions:site:${source.key}`, `guard:permissions:actor:${session.actor}`],
       allowed: [],
     }, session);
-    await vi.advanceTimersByTimeAsync(50);
-    await posting;
-    expect(await store.permissions(source, session.actor, "get")).toHaveLength(1);
+    await vi.waitFor(async () => {
+      expect(await store.permissions(source, session.actor, "get")).toHaveLength(1);
+    });
 
-    const deleting = graffiti.delete("graffiti:permission", session);
-    await vi.advanceTimersByTimeAsync(50);
-    await deleting;
-    expect(await store.permissions(source, session.actor, "get")).toEqual([]);
+    await graffiti.delete("graffiti:permission", session);
+    await vi.waitFor(async () => {
+      expect(await store.permissions(source, session.actor, "get")).toEqual([]);
+    });
     await vi.advanceTimersByTimeAsync(5000);
     expect(discover).toHaveBeenCalledTimes(1);
     expect(discover.mock.calls[0][0]).toEqual([`guard:permissions:site:${source.key}`]);

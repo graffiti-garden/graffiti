@@ -1,12 +1,12 @@
 import {
   Graffiti,
-  normalizeGraffitiReadOptions,
   type GraffitiReadOptions,
   type GraffitiLoginEvent,
   type GraffitiLogoutEvent,
   type GraffitiObjectStream,
   type GraffitiSession,
 } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import { requestLoginRedirect } from "../bootstrap/protocol.js";
 import { askLogin } from "../ui/ask-login.js";
 import { readOptionsArgumentIndex, type GuardLoginOptions, type GuardSession } from "../../../client/src/source.js";
@@ -43,6 +43,16 @@ export class GuardedGraffiti extends Graffiti {
     super();
     this.sessionEvents = loginAccess ? new EventTarget() : graffiti.sessionEvents;
     if (loginAccess && origin) {
+      guard.onLoginRequired = actor => {
+        if (!this.visibleActors.has(actor)) return;
+        const session = this.visibleSession(actor);
+        if (!session) this.visibleActors.delete(actor);
+        // Reuse site-logout routing when any authorization check detects lost
+        // login. Parents and siblings keep their remaining approvals.
+        this.sessionEvents.dispatchEvent(new CustomEvent("login", { detail: {
+          session: session ?? { actor, guardSites: [] }, guardLogout: true,
+        } }));
+      };
       graffiti.sessionEvents.addEventListener("login", (event) => {
         if (!loginAccess.available) return;
         if (!(event instanceof CustomEvent)) return;

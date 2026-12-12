@@ -1,10 +1,8 @@
 import type { JSONSchema } from "@graffiti-garden/api";
 import { verifyHTTPSEndpoint } from "../../1-services/utilities";
-import { Inboxes } from "../../1-services/4-inboxes";
-import {
-  compileGraffitiObjectSchema,
-  GraffitiErrorCursorExpired,
-} from "@graffiti-garden/api";
+import { Inboxes, PINNED_BY_ME_KEY, type InboxMessage } from "../../1-services/4-inboxes";
+import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
+import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import {
   type infer as infer_,
@@ -16,15 +14,6 @@ import {
   boolean,
   union,
 } from "zod/mini";
-import {
-  INBOX_MESSAGE_MESSAGE_KEY,
-  MESSAGE_OBJECT_KEY,
-  PINNED_BY_ME_KEY,
-} from "../../1-services/4-inboxes";
-import type {
-  InboxMessage,
-  Message,
-} from "../../1-services/4-inboxes";
 import {
   createMessageStore,
   replayQuery,
@@ -71,10 +60,6 @@ export class InboxHistory {
       this.store_ = this.openStore();
     }
     return this.store_;
-  }
-
-  send(inboxUrl: string, message: Message<{}>): Promise<string> {
-    return this.http.send(inboxUrl, message);
   }
 
   protected async withQueryLock<T>(
@@ -160,7 +145,7 @@ export class InboxHistory {
 
     type Page = {
       query: CacheQueryValue;
-      // Per-message pinnedByMe stay out of the shared cache because
+      // Per-message pin hints stay out of the shared cache because
       // they are account-specific. Reattach them on replay to skip
       // redundant pins. Absent when this page is reused from cache.
       pinnedByMe?: Map<string, boolean>;
@@ -186,7 +171,7 @@ export class InboxHistory {
               if (!firstPage) throw new GraffitiErrorCursorExpired("Cursor is stale");
               numSeen = 0;
             }
-            if (query?.generation && query.generation !== seenGeneration) {
+            if (query && query.generation !== seenGeneration) {
               return { query };
             }
 
@@ -226,38 +211,13 @@ export class InboxHistory {
               batch = await requestPage(undefined, signal);
             }
 
-            const { results, hasMore, cursor } = batch;
-            const messages: InboxMessage<Schema>[] = results.map(
-              (result) => {
-                const object =
-                  result[INBOX_MESSAGE_MESSAGE_KEY][MESSAGE_OBJECT_KEY];
-                if (!validator(object)) {
-                  throw new Error("Server returned data that does not match schema");
-                }
-                return {
-                  ...result,
-                  [INBOX_MESSAGE_MESSAGE_KEY]: {
-                    ...result[INBOX_MESSAGE_MESSAGE_KEY],
-                    [MESSAGE_OBJECT_KEY]: object,
-                  },
-                };
-              },
-            );
+            if (!batch.results.every(({ m }) => validator(m.o))) {
+              throw new Error("Server returned data that does not match schema");
+            }
 
-            query = await storeQueryPage(
-              store,
-              inboxUrl,
-              messageIdsCacheKey,
-              query,
-              {
-                messages: messages,
-                cursor,
-                hasMore,
-                waitTil: batch.waitTil,
-              },
-            );
+            query = await storeQueryPage(store, inboxUrl, messageIdsCacheKey, query, batch);
             const pinnedByMe = new Map<string, boolean>();
-            for (const { id, [PINNED_BY_ME_KEY]: pinned } of results) {
+            for (const { id, [PINNED_BY_ME_KEY]: pinned } of batch.results) {
               if (pinned !== undefined) pinnedByMe.set(id, pinned);
             }
             return { query, pinnedByMe };

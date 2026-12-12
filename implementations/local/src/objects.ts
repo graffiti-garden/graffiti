@@ -9,14 +9,9 @@ import type {
   GraffitiObjectStreamTombstone,
 } from "@graffiti-garden/api";
 import {
-  normalizeGraffitiReadOptions,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorForbidden,
-  unpackObjectUrl,
-  maskGraffitiObject,
-  isActorAllowedGraffitiObject,
-  compileGraffitiObjectSchema,
   GraffitiErrorCursorExpired,
 } from "@graffiti-garden/api";
 import {
@@ -25,6 +20,42 @@ import {
   encodeObjectUrl,
   stripGraffitiUrlAddendums,
 } from "./utilities.js";
+import {
+  isPostedObject,
+  graffitiToCBOR,
+  cborToGraffiti,
+  normalizeGraffitiReadOptions,
+  unpackObjectUrl,
+  maskGraffitiObject,
+  isActorAllowedGraffitiObject,
+  compileGraffitiObjectSchema,
+  cloneGraffitiData,
+  objectSize,
+  limitObjectSize,
+  fitsMaxSize,
+} from "@graffiti-garden/api/utilities";
+import { base64 } from "multiformats/bases/base64";
+
+const DATABASE_VERSION = 2;
+const DISCOVER_CURSOR_PREFIX = `discover:v${DATABASE_VERSION}:`;
+
+function localObject(
+  { value, channels, allowed }: Pick<GraffitiObjectBase, "value" | "channels" | "allowed">,
+  actor: string,
+  id: string,
+): GraffitiObjectBase {
+  return { value, channels, ...(allowed ? { allowed } : {}), actor, url: encodeObjectUrl(actor, id) };
+}
+
+function versionedDatabaseName(name: string) {
+  const versionedPath = (path: string) => `${path.replace(/\/+$/, "")}-v${DATABASE_VERSION}`;
+  if (/^https?:\/\//i.test(name)) {
+    const url = new URL(name);
+    url.pathname = versionedPath(url.pathname);
+    return url.href;
+  }
+  return versionedPath(name);
+}
 
 /**
  * Constructor options for the GraffitiPoubchDB class.
@@ -32,7 +63,8 @@ import {
 export interface GraffitiLocalOptions {
   /**
    * Options to pass to the PouchDB constructor.
-   * Defaults to `{ name: "graffitiDb" }`.
+   * The base name defaults to `graffitiDb`. The storage version is appended
+   * to the database name (for example, `graffitiDb-v2`).
    *
    * See the [PouchDB documentation](https://pouchdb.com/api.html#create_database)
    * for available options.
@@ -47,10 +79,10 @@ export interface GraffitiLocalOptions {
 
 type GraffitiObjectData = {
   // Internal storage metadata, never taken from the caller's object value.
-  // Unmarked records retain the legacy behavior for both APIs.
-  kind?: "object" | "media";
+  kind: "object" | "media";
   tombstone: boolean;
-  value: {};
+  // Base64-encoded DAG-CBOR.
+  value: string;
   channels: string[];
   allowed?: string[] | null;
   lastModified: number;
@@ -60,6 +92,15 @@ type ContinueDiscoverParams = {
   lastDiscovered: number;
   ifModifiedSince: number;
 };
+
+async function readObject(
+  doc: GraffitiObjectData & PouchDB.Core.IdMeta,
+): Promise<GraffitiObjectBase> {
+  const { _id: url, channels, allowed } = doc;
+  const { actor } = decodeObjectUrl(url);
+  const value = await cborToGraffiti<GraffitiObjectBase["value"]>(base64.baseDecode(doc.value));
+  return { url, actor, channels, allowed, value };
+}
 
 /**
  * An implementation of only the database operations of the
@@ -73,12 +114,9 @@ export class GraffitiLocalObjects {
     if (!this.db_) {
       this.db_ = (async () => {
         const { default: PouchDB } = await import("pouchdb");
-        const pouchDbOptions = {
-          name: "graffitiDb",
-          ...this.options.pouchDBOptions,
-        };
+        const { name = "graffitiDb", ...pouchDbOptions } = this.options.pouchDBOptions ?? {};
         const db = new PouchDB<GraffitiObjectData>(
-          pouchDbOptions.name,
+          versionedDatabaseName(name),
           pouchDbOptions,
         );
         await db
@@ -129,8 +167,10 @@ export class GraffitiLocalObjects {
     this.options = options ?? {};
   }
 
-  get = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) =>
-    this.getRecord<Schema>("object", ...args);
+  get = async <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) => {
+    const { maxSize } = normalizeGraffitiReadOptions(args[2]);
+    return limitObjectSize(await this.getRecord<Schema>("object", ...args), maxSize);
+  };
 
   async getRecord<Schema extends JSONSchema>(
     kind: "object" | "media",
@@ -140,35 +180,20 @@ export class GraffitiLocalObjects {
     const { session } = normalizeGraffitiReadOptions(options);
     const url = stripGraffitiUrlAddendums(unpackObjectUrl(urlObject));
 
-    let doc: GraffitiObjectData;
+    let doc: GraffitiObjectData & PouchDB.Core.IdMeta;
     try {
       doc = await (await this.db).get(url);
     } catch (error) {
-      throw new GraffitiErrorNotFound(
-        "The object you are trying to get either does not exist or you are not allowed to see it",
-      );
+      throw new GraffitiErrorNotFound("Object not found");
     }
 
-    if (doc.tombstone || (doc.kind !== undefined && doc.kind !== kind)) {
-      throw new GraffitiErrorNotFound(
-        "The object you are trying to get either does not exist or you are not allowed to see it",
-      );
+    if (doc.tombstone || doc.kind !== kind) {
+      throw new GraffitiErrorNotFound("Object not found");
     }
 
-    const { actor } = decodeObjectUrl(url);
-    const { value, channels, allowed } = doc;
-    const object: GraffitiObjectBase = {
-      value,
-      channels,
-      allowed,
-      url,
-      actor,
-    };
-
+    const object = await readObject(doc);
     if (!isActorAllowedGraffitiObject(object, session)) {
-      throw new GraffitiErrorNotFound(
-        "The object you are trying to get either does not exist or you are not allowed to see it",
-      );
+      throw new GraffitiErrorNotFound("Object not found");
     }
 
     // Mask out the allowed list and channels
@@ -202,7 +227,7 @@ export class GraffitiLocalObjects {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
-    if (doc.tombstone || (doc.kind !== undefined && doc.kind !== kind)) {
+    if (doc.tombstone || doc.kind !== kind) {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
@@ -215,60 +240,76 @@ export class GraffitiLocalObjects {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
-    // Return the output
-    const { value, channels, allowed } = doc;
-    const object: GraffitiObjectBase = {
-      value,
-      channels,
-      allowed,
-      url,
-      actor,
-    };
-    return object;
+    return readObject(doc);
   }
 
   post = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
     this.postRecord<Schema>("object", ...args);
 
+  /** Prepare an object's final identity without writing it to the database. */
+  async preparePost<Schema extends JSONSchema>(
+    ...[partial, session]: Parameters<typeof Graffiti.prototype.post<Schema>>
+  ) {
+    return {
+      object: localObject(cloneGraffitiData(partial), session.actor, randomBase64()) as GraffitiObject<Schema>,
+    };
+  }
+
+  /** Publish the object under its prepared URL. */
+  async postPrepared(
+    post: { object: GraffitiObjectBase },
+    session: GraffitiSession,
+  ) {
+    await this.storePrepared("object", post.object, session);
+  }
+
   async postRecord<Schema extends JSONSchema>(
     kind: "object" | "media",
     ...args: Parameters<typeof Graffiti.prototype.post<Schema>>
   ): Promise<GraffitiObject<Schema>> {
-    const [objectPartial, session] = args;
-
-    const actor = session.actor;
-    const id = randomBase64();
-    const url = encodeObjectUrl(actor, id);
-
-    const { value, channels, allowed } = objectPartial;
-    const object: GraffitiObjectData = {
-      kind,
-      value,
-      channels,
-      allowed,
-      lastModified: await this.getOperationClock(),
-      tombstone: false,
-    };
-
-    await (
-      await this.db
-    ).put({
-      _id: url,
-      ...object,
-    });
-
-    return {
-      channels: objectPartial.channels,
-      value: objectPartial.value,
-      ...(objectPartial.allowed
-        ? {
-            allowed: objectPartial.allowed,
-          }
-        : {}),
-      actor,
-      url,
-    } as GraffitiObject<Schema>;
+    const { object } = await this.preparePost<Schema>(...args);
+    await this.storePrepared(kind, object, args[1]);
+    return object;
   }
+
+  private async storePrepared(
+    kind: "object" | "media",
+    object: GraffitiObjectBase,
+    session: GraffitiSession,
+  ) {
+    if (
+      object.actor !== session.actor ||
+      decodeObjectUrl(object.url).actor !== session.actor
+    ) {
+      throw new GraffitiErrorForbidden("Cannot publish another actor's object");
+    }
+    const { value, channels, allowed } = object;
+    const db = await this.db;
+    try {
+      await db.put({
+        _id: object.url,
+        kind,
+        value: base64.baseEncode(await graffitiToCBOR(value)),
+        channels,
+        allowed,
+        lastModified: await this.getOperationClock(),
+        tombstone: false,
+      });
+    } catch (error) {
+      if (!(error && typeof error === "object" && "status" in error && error.status === 409)) {
+        throw error;
+      }
+      // Prepared data is unchanged between attempts. A conflict means this
+      // object is already stored; leave its existing revision alone.
+    }
+  }
+
+  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
+    if (isPostedObject(object)) return objectSize(object);
+    if (!session) return Infinity;
+    // All local IDs are unpadded base64url encodings of 32 bytes.
+    return objectSize(localObject(object, session.actor, "A".repeat(43)));
+  };
 
   protected async *discoverMeta<Schema extends JSONSchema>(
     args: Parameters<typeof Graffiti.prototype.discover<Schema>>,
@@ -296,7 +337,7 @@ export class GraffitiLocalObjects {
     }
 
     const [discoverChannels, schema, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
+    const { session, maxSize } = normalizeGraffitiReadOptions(options);
     const validate = await compileGraffitiObjectSchema(schema);
     const startKeySuffix = continueParams
       ? continueParams.ifModifiedSince.toString().padStart(15, "0")
@@ -322,7 +363,10 @@ export class GraffitiLocalObjects {
 
       for (const row of result.rows) {
         const doc = row.doc;
-        if (!doc || (doc.kind !== undefined && doc.kind !== "object")) continue;
+        if (!doc || doc.kind !== "object") continue;
+        // A publication arriving after the query's cutoff belongs to the next
+        // continuation, even if the view already includes it.
+        if (doc.lastModified >= startTime) continue;
 
         const url = doc._id;
 
@@ -332,17 +376,7 @@ export class GraffitiLocalObjects {
         // If this is not a continuation, skip tombstones
         if (!continueParams && doc.tombstone) continue;
 
-        const { tombstone, value, channels, allowed } = doc;
-        const { actor } = decodeObjectUrl(url);
-
-        const object: GraffitiObjectBase = {
-          url,
-          value,
-          allowed,
-          channels,
-          actor,
-        };
-
+        const object = await readObject(doc);
         if (!isActorAllowedGraffitiObject(object, session)) continue;
 
         const masked = maskGraffitiObject(
@@ -351,14 +385,8 @@ export class GraffitiLocalObjects {
           session?.actor,
         );
 
-        if (!validate(masked)) continue;
-
-        yield tombstone
-          ? {
-              tombstone: true,
-              object: masked,
-            }
-          : { object: masked };
+        if (!validate(masked) || !(await fitsMaxSize(masked, maxSize))) continue;
+        yield doc.tombstone ? { tombstone: true, object: masked } : { object: masked };
       }
     }
 
@@ -378,7 +406,7 @@ export class GraffitiLocalObjects {
     const [channels, schema, options] = args;
     const { session } = normalizeGraffitiReadOptions(options);
     return (
-      "discover:" +
+      DISCOVER_CURSOR_PREFIX +
       JSON.stringify({
         channels,
         schema,
@@ -415,13 +443,7 @@ export class GraffitiLocalObjects {
   }
 
   discover: Graffiti["discover"] = (...args) => {
-    const [channels, schema, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
-    const iterator = this.discoverMeta<(typeof args)[1]>([
-      channels,
-      schema,
-      { session },
-    ]);
+    const iterator = this.discoverMeta<(typeof args)[1]>(args);
 
     const this_ = this;
     return (async function* () {
@@ -443,10 +465,10 @@ export class GraffitiLocalObjects {
   continueDiscover: Graffiti["continueDiscover"] = (...args) => {
     const [cursor, options] = args;
     const { session } = normalizeGraffitiReadOptions(options);
-    if (cursor.startsWith("discover:")) {
+    if (cursor.startsWith(DISCOVER_CURSOR_PREFIX)) {
       // TODO: use AJV here
       const { channels, schema, actor, continueParams } = JSON.parse(
-        cursor.slice("discover:".length),
+        cursor.slice(DISCOVER_CURSOR_PREFIX.length),
       );
       if (actor && actor !== session?.actor) {
         return (async function* () {
@@ -456,7 +478,7 @@ export class GraffitiLocalObjects {
         })();
       }
       return this.discoverContinue<{}>(
-        [channels, schema, { session }],
+        [channels, schema, options],
         continueParams,
         session,
       );

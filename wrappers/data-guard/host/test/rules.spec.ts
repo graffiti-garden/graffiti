@@ -210,7 +210,7 @@ describe("Graffiti permission rules", () => {
         channels: [`guard:permissions:site:${source.key}`, `guard:permissions:actor:${session.actor}`],
         allowed: [],
       },
-      session,
+      { actor: session.actor },
     );
   });
 

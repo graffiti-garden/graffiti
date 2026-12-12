@@ -1,20 +1,22 @@
-import { it, expect, describe, beforeAll } from "vitest";
+import { it, expect, expectTypeOf, describe, beforeAll } from "vitest";
 import type {
   Graffiti,
   GraffitiSession,
   JSONSchema,
 } from "@graffiti-garden/api";
 import {
+  GraffitiBytesJSONSchema,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorInvalidSchema,
   GraffitiErrorForbidden,
 } from "@graffiti-garden/api";
+import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import { randomString, randomUrl } from "./utils.js";
 import { randomPostObject } from "@graffiti-garden/api/tests";
 
 export const graffitiCRUDTests = (
-  useGraffiti: () => Pick<Graffiti, "post" | "get" | "delete" | "flush">,
+  useGraffiti: () => Pick<Graffiti, "post" | "get" | "delete" | "flush" | "sizeOf">,
   useSession1: () => GraffitiSession | Promise<GraffitiSession>,
   useSession2: () => GraffitiSession | Promise<GraffitiSession>,
 ) => {
@@ -44,20 +46,21 @@ export const graffitiCRUDTests = (
       it("post, get, delete", async () => {
         const value = {
           something: "hello, world~ c:",
+          nested: { tags: ["hello", "world"] },
         };
         const channels = [randomString(), randomString()];
 
         // Post the object
-        const previous = await graffiti.post<{}>({ value, channels }, session);
+        const previous = await graffiti.post<{}>({ value: structuredClone(value), channels }, session);
         expect(URL.canParse(previous.url)).toBe(true);
-        expect(previous.value).toEqual(value);
+        expect(previous.value).toEqual(expect.objectContaining(value));
         expect(previous.channels).toEqual(channels);
         expect(previous.allowed).toEqual(undefined);
         expect(previous.actor).toEqual(session.actor);
 
         // Get it back
         const gotten = await graffiti.get(previous, {});
-        expect(gotten.value).toEqual(value);
+        expect(gotten.value).toEqual(previous.value);
         expect(gotten.channels).toEqual([]);
         expect(gotten.allowed).toBeUndefined();
         expect(gotten.url).toEqual(previous.url);
@@ -65,7 +68,7 @@ export const graffitiCRUDTests = (
 
         // Delete it
         const deleted = await graffiti.delete(gotten, session);
-        expect(deleted.value).toEqual(value);
+        expect(deleted.value).toEqual(previous.value);
         expect(deleted.channels).toEqual(channels);
         expect(deleted.allowed).toBeUndefined();
         expect(deleted.actor).toEqual(session.actor);
@@ -143,6 +146,32 @@ export const graffitiCRUDTests = (
         expect(gotten.value.another).toEqual(goodValue.another);
         expect(gotten.value.another[0]).toEqual(1);
         expect(gotten.value.deeper.deepProp).toEqual(goodValue.deeper.deepProp);
+      });
+
+      it("posts, gets, and deletes nested byte strings", async () => {
+        const parts = [
+          new Blob(),
+          new Blob([Uint8Array.of(1, 0, 255, 2)]).slice(1, 3, "application/octet-stream"),
+        ];
+        const schema = {
+          properties: {
+            value: {
+              properties: { parts: { type: "array", items: GraffitiBytesJSONSchema } },
+              required: ["parts"],
+            },
+          },
+        } as const satisfies JSONSchema;
+        const posted = await graffiti.post<typeof schema>({ value: { parts }, channels: [] }, session);
+        const gotten = await graffiti.get(posted, schema);
+        expectTypeOf(posted.value.parts[0]).toEqualTypeOf<Blob>();
+        expectTypeOf(gotten.value.parts[0]).toEqualTypeOf<Blob>();
+        const deleted = await graffiti.delete(gotten, session);
+        for (const value of [posted.value, gotten.value, deleted.value as typeof gotten.value]) {
+          expect(value.parts.map(part => part.type)).toEqual(["", ""]);
+          const bytes = await Promise.all(value.parts.map(part => part.arrayBuffer()));
+          expect(bytes.map(buffer => new Uint8Array(buffer))).toEqual([new Uint8Array(), Uint8Array.of(0, 255)]);
+        }
+        await expect(graffiti.get(gotten, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
       });
 
       it("post and get with invalid schema", async () => {
@@ -243,7 +272,8 @@ export const graffitiCRUDTests = (
         const gotten = await graffiti.get(posted, {}, { session: session1 });
         expect(gotten.url).toEqual(posted.url);
         expect(gotten.actor).toEqual(session1.actor);
-        expect(gotten.value).toEqual(value);
+        expect(posted.value).toEqual(expect.objectContaining(value));
+        expect(gotten.value).toEqual(posted.value);
         expect(gotten.allowed).toEqual(allowed);
         expect(gotten.channels).toEqual(channels);
 
@@ -277,7 +307,8 @@ export const graffitiCRUDTests = (
         const gotten = await graffiti.get(posted, {}, { session: session1 });
         expect(gotten.url).toEqual(posted.url);
         expect(gotten.actor).toEqual(session1.actor);
-        expect(gotten.value).toEqual(value);
+        expect(posted.value).toEqual(expect.objectContaining(value));
+        expect(gotten.value).toEqual(posted.value);
         expect(gotten.allowed).toEqual(allowed);
         expect(gotten.channels).toEqual(channels);
 
@@ -289,7 +320,7 @@ export const graffitiCRUDTests = (
         const gotten2 = await graffiti.get(posted, {}, { session: session2 });
         expect(gotten.url).toEqual(posted.url);
         expect(gotten.actor).toEqual(session1.actor);
-        expect(gotten2.value).toEqual(value);
+        expect(gotten2.value).toEqual(posted.value);
         // They should only see that is is private to them
         expect(gotten2.allowed).toEqual([session2.actor]);
         // And not see any channels
@@ -311,7 +342,7 @@ export const graffitiCRUDTests = (
         // Post the object
         const output = await graffiti.post<{}>(post, session);
         expect(output.actor).toEqual(session1.actor);
-        expect(output.value).toEqual(value);
+        expect(output.value).toEqual(expect.objectContaining(value));
         expect(output.allowed).toBeUndefined();
         expect(output.channels).toEqual(channels);
         expect(output).not.toHaveProperty("extra");
@@ -370,6 +401,76 @@ export const graffitiCRUDTests = (
         );
         expect(await graffiti.get(object.url, {}, session)).toEqual(object);
         await graffiti.delete(object.url, session);
+      });
+
+      it("sizeOf is exact for posted objects and upper bound for partial objects", async () => {
+        const channel = randomString();
+        const draft = {
+          value: { nested: [new Blob([new Uint8Array(256)]), 1.5, "é"] },
+          channels: [channel, channel],
+          allowed: [session2.actor, session.actor],
+        };
+
+        // Adding the session tightens the estimate
+        const estimateWithoutSession =
+          await graffiti.sizeOf(draft);
+        const estimateWithSession =
+          await graffiti.sizeOf(draft, session);
+        expect(estimateWithSession).toBeLessThanOrEqual(estimateWithoutSession);
+
+        const posted = await graffiti.post<{}>(draft, session);
+        try {
+          const size = (await graffitiToCBOR(posted)).byteLength;
+
+          // The estimated size from the partial object
+          // upper bounds the actual size of the posted object.
+          expect(size).toBeLessThanOrEqual(estimateWithoutSession);
+
+          // The size of the posted object is exactly the size
+          // of the CBOR representation.
+          expect(await graffiti.sizeOf(posted)).toBe(size);
+
+          // The size of an object reflects its masking
+          const masked = await graffiti.get(posted, {}, { session: session2 });
+          expect(await graffiti.sizeOf(masked, session)).toBe((await graffitiToCBOR(masked)).byteLength);
+        } finally {
+          await graffiti.delete(posted, session);
+        }
+      });
+
+      it.each(["public", "private"])("maxSize filters %s objects by size", async visibility => {
+        const posted = await graffiti.post<{}>({
+          value: { data: new Blob(["hello"]) },
+          channels: [randomString()],
+          allowed: visibility === "private" ? [session2.actor, session.actor] : null,
+        }, session);
+        try {
+          const visible = await graffiti.get(posted, {}, { session: session2 });
+          const size = await graffiti.sizeOf(visible);
+
+          // Size limits should apply whether or not the object
+          // is cached for consistency.
+          for (const refresh of [false, true]) {
+            const options = { session: session2, refresh, maxSize: size };
+
+            // Getting the object with a (just) smaller size limit should fail
+            await expect(graffiti.get(posted, {}, { ...options, maxSize: size - 1 }))
+              .rejects.toThrow(GraffitiErrorNotFound);
+
+            // Getting the object with the exact size limit should still succeed
+            expect(await graffiti.get(posted, {}, options)).toEqual(visible);
+          }
+
+          // Getting the object unmasked will be too large
+          await expect(graffiti.get(posted, {}, { session, maxSize: size })).rejects.toThrow(GraffitiErrorNotFound);
+
+          // If we try and fetch the object without a session,
+          // we get Not Found. Therefore maxSize: 0, does not
+          // inadvertently reveal the existence of any object.
+          await expect(graffiti.get(posted, {}, { maxSize: 0 })).rejects.toThrow(GraffitiErrorNotFound);
+        } finally {
+          await graffiti.delete(posted, session);
+        }
       });
     },
   );

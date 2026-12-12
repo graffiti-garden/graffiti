@@ -141,7 +141,7 @@ export function personalInboxPinTests() {
       pin.mockClear();
       const tombstone = structuredClone(original.message);
       tombstone.id = "deleted";
-      tombstone.m.m = dagCborEncode({ k: original.message.id, t: original.message.id });
+      tombstone.m.m = dagCborEncode({ d: true });
       read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
       fetch.mockImplementation(async () => new Response(dagCborEncode({
         results: [tombstone], cursor: "after-deletion", hasMore: false,
@@ -294,12 +294,55 @@ export function personalInboxPinTests() {
         expect((await collect(graffiti.continueDiscover<{}>(initial.cursor, { actor }))).entries)
           .toEqual([{ tombstone: true, object: item.message.m.o }]);
       } else {
-        if (change === "evicted") cache("graffiti-inbox-messages-v2").entries.clear();
+        if (change === "evicted") cache("graffiti-inbox-messages-v3").entries.clear();
         await expect(collect(graffiti.continueDiscover<{}>(initial.cursor,
           change === "reader changed" ? { actor: "did:web:other.test" } : { actor })))
           .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
       }
       expect(pin).toHaveBeenCalledOnce();
+    });
+
+    test.each(["queued", "in flight"])("allows a %s pin to outlive deletion without reviving the object", async stage => {
+      const graffiti = new PersonalPinGraffiti();
+      const removed = await graffiti.announcement("removed");
+      const kept = await graffiti.announcement("kept");
+      const { pin, read } = setup(graffiti, [removed, kept]);
+      const serverPins = new Set<string>();
+      let finishPin: (() => void) | undefined;
+      pin.mockImplementation(async (_endpoint, ids) => {
+        if (stage === "in flight") await new Promise<void>(resolve => { finishPin = resolve; });
+        ids.forEach(id => serverPins.add(id));
+      });
+      const unpin = vi.spyOn(graffiti.services.inboxes, "unpin").mockImplementation(async (_endpoint, ids) => {
+        ids.forEach(id => serverPins.delete(id));
+      });
+      const stream = graffiti.querySingleEndpoint<{}>(personal,
+        { tags: removed.message.m.t, objectSchema: {} }, "token", actor, { pin: true });
+      // Both objects have been delivered, but their pins have not been flushed.
+      for (const item of [removed, kept]) {
+        expect((await stream.next()).value).toMatchObject({ object: item.message.m.o });
+      }
+      expect(pin).not.toHaveBeenCalled();
+      const closing = stage === "in flight" ? stream.return("") : undefined;
+      if (closing) await vi.waitFor(() => expect(finishPin).toBeDefined());
+      try {
+        // Another operation confirms deletion and removes the old pin before
+        // this stream's delayed pin finishes.
+        await graffiti.services.verification.deleted(removed.message.m.o.url, removed.message.id);
+        await graffiti.services.inboxes.unpin(personal, [removed.message.id], "token");
+      } finally { finishPin?.(); }
+      await (closing ?? stream.return(""));
+      // Best-effort cleanup allows the late pin to remain; no compensating
+      // request or retry state is needed. It cannot make a deleted object live.
+      expect([...serverPins]).toEqual([removed.message.id, kept.message.id]);
+      expect(unpin).toHaveBeenCalledTimes(1);
+      pin.mockResolvedValue();
+      read.mockImplementation(async (_endpoint, key) => {
+        if (key === removed.message.id) throw new GraffitiErrorNotFound("Gone");
+        return kept.bytes;
+      });
+      await expect(graffiti.get<{}>(removed.message.m.o.url, {}, { session: { actor } }))
+        .rejects.toBeInstanceOf(GraffitiErrorNotFound);
     });
 
     test("early closure still pins delivered messages and handles a failed pin", async () => {

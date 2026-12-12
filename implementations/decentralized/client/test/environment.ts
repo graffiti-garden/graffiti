@@ -88,6 +88,8 @@ export class DecentralizedTestEnvironment {
       "0010_remove_inbox_labels.sql",
       "0011_inbox_arrival.sql",
       "0012_inbox_retention.sql",
+      "0013_inbox_object_cbor.sql",
+      "0014_finalize_inbox_objects.sql",
     ]) {
       const sql = await readFile(
         join(SERVER_ROOT, "migrations", migration),
@@ -156,6 +158,19 @@ export class DecentralizedTestEnvironment {
   async database() {
     if (!this.miniflare) throw new Error("Miniflare did not start");
     return this.miniflare.getD1Database("DB");
+  }
+
+  async inboxMessagesFor(url: string) {
+    const db = await this.database();
+    const { results } = await db.prepare(`
+      SELECT m.message_id AS id, m.metadata, i.inbox_id, i.account_id AS owner, p.account_id AS sponsor
+      FROM inbox_messages m JOIN inboxes i ON i.inbox_seq = m.inbox_seq
+      JOIN inbox_message_tags t ON t.message_seq = m.message_seq
+      LEFT JOIN inbox_message_pins p ON p.message_seq = m.message_seq
+      WHERE t.tag = ?
+      ORDER BY owner
+    `).bind(new TextEncoder().encode(url)).all<{ id: string; metadata: number[]; inbox_id: string; owner: number; sponsor: number | null }>();
+    return results;
   }
 
   async collectExpiredMessages() {

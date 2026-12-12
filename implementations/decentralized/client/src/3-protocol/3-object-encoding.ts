@@ -1,9 +1,11 @@
 import type { JSONSchema } from "json-schema-to-ts";
 import type {
+  Graffiti,
   GraffitiObject,
   GraffitiObjectBase,
   GraffitiPostObject,
 } from "@graffiti-garden/api";
+import { isPostedObject, graffitiToCBOR, cloneGraffitiData, objectSize } from "@graffiti-garden/api/utilities";
 import type { ChannelAttestations } from "../2-primitives/3-channel-attestations";
 import type { AllowedAttestations } from "../2-primitives/4-allowed-attestations";
 import {
@@ -40,6 +42,13 @@ import {
 // signal's group chat limit of 1000
 export const MAX_OBJECT_SIZE_BYTES = 32 * 1024;
 
+export interface EncodedObject<Schema extends JSONSchema = {}> {
+  object: GraffitiObject<Schema>;
+  tags: Uint8Array[];
+  objectBytes: Uint8Array;
+  allowedTickets?: Uint8Array[];
+}
+
 export class ObjectEncoding {
   constructor(
     protected readonly primitives: {
@@ -54,14 +63,8 @@ export class ObjectEncoding {
     partialObject: GraffitiPostObject<Schema>,
     actor: string,
     kind?: RecordKind,
-  ): Promise<{
-    object: GraffitiObject<Schema>;
-    tags: Uint8Array[];
-    objectBytes: Uint8Array;
-    allowedTickets: Uint8Array[] | undefined;
-  }> {
-    // Clean out any undefineds
-    partialObject = cleanUndefined(partialObject);
+  ): Promise<EncodedObject<Schema>> {
+    partialObject = cloneGraffitiData(partialObject);
 
     const uniqueChannels = [...new Set(partialObject.channels)];
 
@@ -119,10 +122,7 @@ export class ObjectEncoding {
     }
 
     // Encode the mixed JSON/binary data using CBOR
-    const objectBytes = dagCborEncode(objectData);
-    if (objectBytes.byteLength > MAX_OBJECT_SIZE_BYTES) {
-      throw new Error("The object is too large");
-    }
+    const objectBytes = await graffitiToCBOR(objectData, { maxBytes: MAX_OBJECT_SIZE_BYTES });
 
     // Compute a public identifier (hash) of the object data
     const objectContentAddressBytes =
@@ -157,7 +157,7 @@ export class ObjectEncoding {
       object,
       tags,
       objectBytes,
-      allowedTickets,
+      ...(allowedTickets ? { allowedTickets } : {}),
     };
   }
 
@@ -224,7 +224,7 @@ export class ObjectEncoding {
 
     // Validate that the object's value matches
     const valueBytes = dagCborEncode(value);
-    const expectedValueBytes = dagCborEncode(object.value);
+    const expectedValueBytes = await graffitiToCBOR(object.value, { maxBytes: MAX_OBJECT_SIZE_BYTES });
     if (
       valueBytes.length !== expectedValueBytes.length ||
       !valueBytes.every((b, i) => b === expectedValueBytes[i])
@@ -332,6 +332,19 @@ export class ObjectEncoding {
       throw new Error("Object is private but no recipient info provided");
     }
   }
+
+  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
+    if (isPostedObject(object)) return objectSize(object);
+    if (!session) return Infinity;
+    // The multibase prefix and unpadded base64url SHA-256 multihash occupy 47 bytes.
+    return objectSize({
+      value: object.value,
+      channels: [...new Set(object.channels)],
+      ...(object.allowed ? { allowed: object.allowed } : {}),
+      actor: session.actor,
+      url: encodeObjectUrl(session.actor, "u" + "A".repeat(46)),
+    });
+  };
 }
 
 // A compact data representation of the object data
@@ -400,22 +413,4 @@ export function decodeObjectUrl(objectUrl: string) {
     actor: decodeObjectUrlComponent(actor),
     contentAddress: decodeObjectUrlComponent(contentAddress),
   };
-}
-
-function cleanUndefined(value: any): any {
-  if (value === undefined) return null;
-
-  if (Array.isArray(value)) {
-    return value.map(cleanUndefined);
-  }
-
-  if (typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, v]) => v !== undefined)
-        .map(([k, v]) => [k, cleanUndefined(v)]),
-    );
-  }
-
-  return value;
 }

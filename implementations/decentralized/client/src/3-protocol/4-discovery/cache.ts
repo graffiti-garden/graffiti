@@ -2,7 +2,13 @@ import { encode, decode } from "@ipld/dag-cbor";
 
 // Safari can discard iframe IndexedDB on exit; its partitioned Cache API persists.
 // Each store stays on this origin and is separate for each embedding website.
-export async function createCache<T>(name: string) {
+export async function createCache<T>(
+  name: string,
+  codec: {
+    encode(value: T): Uint8Array | Promise<Uint8Array>;
+    decode(bytes: ArrayBuffer): T;
+  } = { encode, decode },
+) {
   const locks = globalThis.navigator?.locks;
   let cache: Cache | undefined;
   if (globalThis.caches && locks) {
@@ -19,11 +25,12 @@ export async function createCache<T>(name: string) {
     async get(key: string): Promise<T | undefined> {
       if (!cache) return structuredClone(memory.get(key));
       const response = await cache.match(url(key));
-      return response ? decode<T>(new Uint8Array(await response.arrayBuffer())) : undefined;
+      return response ? codec.decode(await response.arrayBuffer()) : undefined;
     },
     async set(key: string, value: T): Promise<void> {
       if (!cache) { memory.set(key, structuredClone(value)); return; }
-      await cache.put(url(key), new Response(new Uint8Array(encode(value)), {
+      const bytes = await codec.encode(value);
+      await cache.put(url(key), new Response(bytes as Uint8Array<ArrayBuffer>, {
         headers: { "Content-Type": "application/cbor" },
       }));
     },

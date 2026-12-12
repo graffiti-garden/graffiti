@@ -1,10 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { compileGraffitiObjectSchema, type GraffitiObjectBase, type JSONSchema } from "@graffiti-garden/api";
+import type { GraffitiObjectBase, JSONSchema } from "@graffiti-garden/api";
+import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { GraffitiSynchronize, type GraffitiObjectStreamSuccess } from "./index";
 
-vi.mock("@graffiti-garden/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@graffiti-garden/api")>();
+vi.mock("@graffiti-garden/api/utilities", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@graffiti-garden/api/utilities")>();
   return { ...actual, compileGraffitiObjectSchema: vi.fn(actual.compileGraffitiObjectSchema) };
 });
 afterEach(() => vi.mocked(compileGraffitiObjectSchema).mockReset());
@@ -26,7 +27,7 @@ function object(number: number): GraffitiObjectBase {
 }
 
 async function delayCompilation(schema: JSONSchema) {
-  const actual = await vi.importActual<typeof import("@graffiti-garden/api")>("@graffiti-garden/api");
+  const actual = await vi.importActual<typeof import("@graffiti-garden/api/utilities")>("@graffiti-garden/api/utilities");
   const validate = await actual.compileGraffitiObjectSchema(schema);
   let resolve!: (value: typeof validate) => void;
   let reject!: (error: Error) => void;
@@ -91,4 +92,19 @@ it("removes its early listener when compilation fails", async () => {
   compilation.reject(new Error("Invalid schema"));
   await failure;
   expect(sync.listenerCount).toBe(0);
+});
+
+it("applies the discovery limit to masked live updates", async () => {
+  const sync = new ObservableSynchronize(new GraffitiLocal());
+  const small = { ...object(1), channels: ["visible"] };
+  const maxSize = await sync.sizeOf(small);
+  const stream = sync.synchronizeDiscover(["visible"], {}, { maxSize });
+  const next = stream.next();
+  try {
+    await sync.dispatch({ object: { ...object(2), value: { data: new Blob([new Uint8Array(1024)]) } } });
+    await sync.dispatch({ object: object(1) });
+    await expect(next).resolves.toEqual({ done: false, value: { object: small } });
+  } finally {
+    await stream.return(null);
+  }
 });

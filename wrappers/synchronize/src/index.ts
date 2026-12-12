@@ -12,10 +12,13 @@ import type {
 import {
   normalizeGraffitiReadOptions,
   compileGraffitiObjectSchema,
+  cloneGraffitiData,
+  DEFAULT_DISCOVER_MAX_SIZE,
+  fitsMaxSize,
   isActorAllowedGraffitiObject,
   maskGraffitiObject,
   unpackObjectUrl,
-} from "@graffiti-garden/api";
+} from "@graffiti-garden/api/utilities";
 import { Repeater } from "@repeaterjs/repeater";
 export type * from "@graffiti-garden/api";
 
@@ -28,7 +31,7 @@ export type GraffitiObjectStreamSuccess<Schema extends JSONSchema> =
 
 export type GraffitiSynchronizeCallback = (
   object: GraffitiObjectStreamSuccess<{}>,
-) => void;
+) => void | Promise<void>;
 
 export interface GraffitiSynchronizeOptions {
   /**
@@ -140,21 +143,23 @@ export class GraffitiSynchronize implements Graffiti {
     channels: string[],
     schema: Schema,
     session?: GraffitiSession | null,
+    maxSize = Infinity,
   ): AsyncGenerator<GraffitiObjectStreamSuccess<Schema>> {
     const repeater = new Repeater<GraffitiObjectStreamSuccess<Schema>>(
       async (push, stop) => {
-        let validate: Awaited<ReturnType<typeof compileGraffitiObjectSchema<Schema>>> | undefined;
-        const pending: GraffitiObjectStreamSuccess<{}>[] = [];
-        const emit = (update: GraffitiObjectStreamSuccess<{}>) => {
-          if (!validate) {
-            pending.push(update);
+        type Update = GraffitiObjectStreamSuccess<{}>;
+        type Match = GraffitiObjectStreamSuccess<Schema>;
+        const pending: Update[] = [];
+        function deliver(update: Match) {
+          if (maxSize === Infinity) {
+            push(update);
             return;
           }
-          if (!validate(update.object)) return;
-          push(update.tombstone
-            ? { tombstone: true, object: update.object }
-            : { object: update.object });
-        };
+          return fitsMaxSize(update.object, maxSize).then(fits => {
+            if (fits) push(update);
+          }).catch(stop);
+        }
+        let matches: ((update: Update) => update is Match) | undefined;
         const callback: GraffitiSynchronizeCallback = (objectUpdate) => {
           if (
             !matchObject(objectUpdate.object) ||
@@ -163,30 +168,29 @@ export class GraffitiSynchronize implements Graffiti {
           )
             return;
 
-          // Deep clone the object to prevent mutation by a listener.
-          let object = JSON.parse(
-            JSON.stringify(objectUpdate.object),
-          ) as GraffitiObjectBase;
-          if (!this.options.omniscient) {
-            object = maskGraffitiObject(object, channels, session?.actor);
-          }
-          emit(
-            objectUpdate.tombstone
-              ? { tombstone: true, object }
-              : { object },
-          );
+          const object = this.options.omniscient
+            ? objectUpdate.object
+            : maskGraffitiObject(objectUpdate.object, channels, session?.actor);
+          const update: Update = objectUpdate.tombstone
+            ? { tombstone: true, object }
+            : { object };
+          if (!matches) pending.push(cloneGraffitiData(update));
+          else if (matches(update)) return deliver(cloneGraffitiData(update));
         };
 
         // Subscribe before awaiting compilation (which can load AJV). Fast
         // getters/discovery must not lose updates during that startup window.
         this.callbacks.add(callback);
         try {
-          validate = await Promise.race([
+          const validate = await Promise.race([
             compileGraffitiObjectSchema(schema),
             stop.then(() => undefined),
           ]);
           if (!validate) return;
-          for (const update of pending) emit(update);
+          matches = (update): update is Match => validate(update.object);
+          for (const update of pending) {
+            if (matches(update)) deliver(update);
+          }
           pending.length = 0;
           await stop;
         } finally {
@@ -222,11 +226,11 @@ export class GraffitiSynchronize implements Graffiti {
     schema: Schema,
     options?: GraffitiReadOptions | GraffitiSession | null,
   ): AsyncGenerator<GraffitiObjectStreamSuccess<Schema>> {
-    const { session } = normalizeGraffitiReadOptions(options);
+    const { session, maxSize = DEFAULT_DISCOVER_MAX_SIZE } = normalizeGraffitiReadOptions(options);
     function matchObject(object: GraffitiObjectBase) {
       return object.channels.some((channel) => channels.includes(channel));
     }
-    return this.synchronize<Schema>(matchObject, channels, schema, session);
+    return this.synchronize<Schema>(matchObject, channels, schema, session, maxSize);
   }
 
   /**
@@ -246,12 +250,12 @@ export class GraffitiSynchronize implements Graffiti {
     schema: Schema,
     options?: GraffitiReadOptions | GraffitiSession | null,
   ): AsyncGenerator<GraffitiObjectStreamSuccess<Schema>> {
-    const { session } = normalizeGraffitiReadOptions(options);
+    const { session, maxSize = Infinity } = normalizeGraffitiReadOptions(options);
     const url = unpackObjectUrl(objectUrl);
     function matchObject(object: GraffitiObjectBase) {
       return object.url === url;
     }
-    return this.synchronize<Schema>(matchObject, [], schema, session);
+    return this.synchronize<Schema>(matchObject, [], schema, session, maxSize);
   }
 
   /**
@@ -278,15 +282,18 @@ export class GraffitiSynchronize implements Graffiti {
     objectUpdate: GraffitiObjectStreamSuccess<{}>,
     waitForListeners = false,
   ) {
+    const deliveries: Promise<void>[] = [];
     for (const callback of this.callbacks) {
       try {
-        callback(objectUpdate);
+        const delivery = callback(objectUpdate);
+        if (delivery) deliveries.push(delivery);
       } catch (error) {
         // A broken listener must not make an already completed Graffiti
         // operation appear to have failed or prevent other listeners updating.
         console.error("Graffiti synchronize listener failed", error);
       }
     }
+    if (deliveries.length) await Promise.allSettled(deliveries);
     if (waitForListeners) {
       // Wait for the listeners to receive
       // their objects, before returning the operation
@@ -331,6 +338,8 @@ export class GraffitiSynchronize implements Graffiti {
     return oldObject;
   };
 
+  sizeOf: Graffiti["sizeOf"] = (...args) => this.graffiti.sizeOf(...args);
+
   protected objectStream<Schema extends JSONSchema>(
     iterator: GraffitiObjectStream<Schema>,
   ): GraffitiObjectStream<Schema> {
@@ -342,7 +351,7 @@ export class GraffitiSynchronize implements Graffiti {
           if (result.done) return result.value;
           if (!result.value.error) {
             const value = result.value as GraffitiObjectStreamSuccess<{}>;
-            this_.synchronizeDispatch(value);
+            await this_.synchronizeDispatch(value);
           }
           yield result.value;
         }

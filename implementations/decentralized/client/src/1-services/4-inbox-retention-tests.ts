@@ -1,12 +1,13 @@
-import { describe, expect, test } from "vitest";
+import { assert, describe, expect, test } from "vitest";
 import { readdir, readFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { looseObject, number, literal } from "zod/mini";
+import { GraffitiBytesJSONSchema, type JSONSchema } from "@graffiti-garden/api";
 import { Inboxes, MessageResultSchema } from "./4-inboxes";
 import { DecentralizedTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../test/environment";
 
-const Cursor = looseObject({ version: literal(1), createdAt: number(), sinceSeq: number() });
+const Cursor = looseObject({ version: literal(2), createdAt: number(), sinceSeq: number() });
 const decodeCursor = (cursor: string) => Cursor.parse(dagCborDecode(Buffer.from(cursor, "base64url")));
 const encodeCursor = (cursor: ReturnType<typeof decodeCursor>) => Buffer.from(dagCborEncode(cursor)).toString("base64url");
 
@@ -91,6 +92,36 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       }
     });
 
+    test("distinguishes byte strings from JSON records and preserves them in exports", async () => {
+      const tag = crypto.getRandomValues(new Uint8Array(32));
+      const send = (data: object) => {
+        const entry = message(tag);
+        entry.o.value = { data };
+        return inboxes.send(owner.inboxEndpoint, entry);
+      };
+      const emptyRecord = await send({});
+      const record = await send({ "0": 255, size: 1 });
+      const emptyBytes = await send(new Blob());
+      const bytes = await send(new Blob([Uint8Array.of(255)]));
+
+      const matching = (data: JSONSchema) => inboxes.query(owner.inboxEndpoint, {
+        tags: [tag], schema: { properties: { value: { properties: { data } } } },
+      }, owner.token);
+      const { results } = await matching(GraffitiBytesJSONSchema);
+      expect(results.map(result => result.id)).toEqual([emptyBytes, bytes]);
+      let page = await inboxes.export(owner.inboxEndpoint, owner.token);
+      while (page.hasMore && !page.results.some(result => result.id === bytes)) {
+        page = await inboxes.export(owner.inboxEndpoint, owner.token, page.cursor);
+      }
+      const exported = page.results.find(result => result.id === bytes);
+      for (const blob of [results[1].m.o.value.data, exported?.m.o.value.data]) {
+        assert(blob instanceof Blob);
+        expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(255));
+      }
+      const records = await matching({ not: GraffitiBytesJSONSchema });
+      expect(records.results.map(result => result.id)).toEqual([emptyRecord, record]);
+    });
+
     test("expires only old unpinned shared entries; preserves personal and recent entries", async () => {
       const shared = message();
       const pinned = message();
@@ -107,8 +138,8 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
       const backlogPrefix = crypto.randomUUID();
       await db.prepare(`WITH RECURSIVE backlog(n) AS (
         SELECT 1 UNION ALL SELECT n + 1 FROM backlog WHERE n < 1001
-      ) INSERT INTO inbox_messages (message_id, hash, inbox_seq, tags, object, metadata, created_at)
-        SELECT ? || n, randomblob(32), m.inbox_seq, m.tags, m.object, m.metadata, 0
+      ) INSERT INTO inbox_messages (message_id, hash, inbox_seq, tags, object_cbor, metadata, created_at)
+        SELECT ? || n, randomblob(32), m.inbox_seq, m.tags, m.object_cbor, m.metadata, 0
         FROM inbox_messages m CROSS JOIN backlog WHERE m.message_id = ?`)
         .bind(backlogPrefix, ids[0]).run();
       for (const id of ids.slice(0, 3)) await db.prepare("UPDATE inbox_messages SET created_at = ? WHERE message_id = ?")
@@ -227,7 +258,7 @@ export function inboxRetentionTests(environment: DecentralizedTestEnvironment) {
         WHEN NEW.tag = X'${hexTag}' BEGIN SELECT RAISE(ABORT, 'Test index failure'); END`).run();
       try {
         await expect(inboxes.send(decentralizedSharedInbox, sending)).rejects.toThrow();
-        expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE json_extract(object, '$.url') = ?").bind(sending.o.url).first()).toBeNull();
+        expect(await db.prepare("SELECT message_id FROM inbox_messages WHERE object_cbor = ?").bind(dagCborEncode(sending.o)).first()).toBeNull();
         expect(await db.prepare("SELECT message_seq FROM inbox_message_tags WHERE tag = ?")
           .bind(sending.t[0]).first()).toBeNull();
       } finally {

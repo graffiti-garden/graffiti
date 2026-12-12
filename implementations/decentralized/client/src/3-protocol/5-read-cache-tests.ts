@@ -3,18 +3,68 @@ import { GraffitiErrorNotFound, GraffitiErrorSchemaMismatch, type GraffitiSessio
 import { mockCacheStorage } from "./4-discovery/cache-tests";
 import { GraffitiDecentralized } from "./5-graffiti";
 import { StorageBuckets } from "../1-services/3-storage-buckets";
+import { Inboxes } from "../1-services/4-inboxes";
+import { decentralizedSharedInbox } from "../../test/environment";
 
 export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSessions: () => GraffitiSession[]) {
   describe("Read caching", () => {
+    test("explicit refresh notices deletion after its shared announcement was lost", async () => {
+      const writer = useGraffiti();
+      const reader = useGraffiti();
+      const session = useSessions()[0];
+      const posted = await writer.post({ value: {}, channels: [crypto.randomUUID()] }, session);
+      const cached = await reader.get<{}>(posted, {});
+
+      const originalSend = Inboxes.prototype.send;
+      const send = vi.spyOn(Inboxes.prototype, "send").mockImplementation(async function (this: Inboxes, endpoint, message) {
+        if (endpoint === decentralizedSharedInbox) throw new TypeError("Deletion announcement offline");
+        return originalSend.call(this, endpoint, message);
+      });
+      try {
+        // Storage is deleted. Only the author's own inbox receives the hint;
+        // an anonymous reader uses the shared inbox and never learns of it.
+        await writer.delete(posted, session);
+      } finally { send.mockRestore(); }
+
+      // Ordinary reads can use the old copy. Refresh must observe the same
+      // storage 404 as a new reader, even without a deletion hint in the inbox.
+      expect(await reader.get<{}>(posted, {})).toEqual(cached);
+      await expect(useGraffiti().get<{}>(posted, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      await expect(reader.get<{}>(posted, {}, { refresh: true })).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      // Once observed, deletion also invalidates ordinary cached reads.
+      await expect(reader.get<{}>(posted, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    });
+
+    test("reports a failed storage refresh without losing the cached object", async () => {
+      const writer = useGraffiti();
+      const reader = useGraffiti();
+      const session = useSessions()[0];
+      const posted = await writer.post<{}>({ value: {}, channels: [] }, session);
+      const cached = await reader.get<{}>(posted, {});
+      const failure = new TypeError("Storage offline");
+      const read = vi.spyOn(StorageBuckets.prototype, "get").mockRejectedValue(failure);
+      try {
+        // A failed refresh must surface the error, not silently return stale
+        // data or record a deletion. Ordinary cached reads remain available.
+        await expect(reader.get<{}>(posted, {}, { refresh: true }))
+          .rejects.toMatchObject({ cause: failure });
+        read.mockClear();
+        expect(await reader.get<{}>(posted, {})).toEqual(cached);
+        expect(read).not.toHaveBeenCalled();
+      } finally { read.mockRestore(); }
+      expect(await reader.get<{}>(posted, {}, { refresh: true })).toEqual(cached);
+      await writer.delete(posted, session);
+    });
+
     test("reuses object reads, preserves schema checks, and copies cached values", async () => {
       const graffiti = useGraffiti();
       const session = useSessions()[0];
       const posted = await graffiti.post({ value: { n: 1 }, channels: [] }, session);
       await graffiti.get(posted, {}, { session });
       const original = globalThis.fetch;
-      const calls: string[] = [];
+      const calls: { url: string; cache?: RequestCache }[] = [];
       globalThis.fetch = (input, init) => {
-        if (String(input).endsWith("/query")) calls.push(String(input));
+        calls.push({ url: String(input), cache: init?.cache });
         return original(input, init);
       };
       try {
@@ -25,7 +75,11 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
           .rejects.toBeInstanceOf(GraffitiErrorSchemaMismatch);
         expect(calls).toHaveLength(0);
         await graffiti.get(posted, {}, { session, refresh: true });
-        expect(calls.length).toBeGreaterThan(0);
+        // Refresh queries the inbox and revalidates storage through HTTP too.
+        expect(calls.some(call => call.url.endsWith("/query"))).toBe(true);
+        expect(calls.filter(call => call.url.includes("/value/"))).toEqual([
+          { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "no-cache" },
+        ]);
       } finally { globalThis.fetch = original; }
       await graffiti.delete(posted, session);
       await expect(graffiti.get(posted, {}, { session })).rejects.toBeInstanceOf(GraffitiErrorNotFound);
@@ -101,7 +155,7 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
         await writer.getMedia(url, {}, { session: owner });
         // Dropping query history must leave shared payloads available to
         // verified getters, even in another instance.
-        caches("graffiti-inbox-queries-v2").entries.clear();
+        caches("graffiti-inbox-queries-v3").entries.clear();
         const calls: { url: string; cache?: RequestCache }[] = [];
         globalThis.fetch = (input, init) => {
           calls.push({ url: String(input), cache: init?.cache });
@@ -185,8 +239,8 @@ export function readCacheTests(useGraffiti: () => GraffitiDecentralized, useSess
       try {
         expect((await collect(reader.discover<{}>(channels, {}, { session }))).objects).toEqual([]);
         storage.mockRestore();
-        // Deletion evidence is local; no remote label is needed even if
-        // old storage bytes become available again.
+        // A cached missing announcement stays omitted even if its old storage
+        // bytes become available again.
         expect((await collect(reader.discover<{}>(channels, {}, { session, refresh: false }))).objects).toEqual([]);
       } finally {
         storage.mockRestore();

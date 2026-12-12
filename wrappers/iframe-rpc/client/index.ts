@@ -8,16 +8,17 @@ import {
   GraffitiErrorSchemaMismatch,
   GraffitiErrorTooLarge,
   type GraffitiObjectStream,
+  type GraffitiObjectUrl,
   type GraffitiPostMedia,
   type GraffitiSession,
 } from "@graffiti-garden/api";
 import {
-  CallOptions,
   connect,
   type Connection,
   type RemoteProxy,
   WindowMessenger,
 } from "penpal";
+import { isPostedObject, cloneGraffitiData, objectSize, unpackObjectUrl } from "@graffiti-garden/api/utilities";
 import { rememberSessionEvents } from "./session-relay.js";
 export type * from "@graffiti-garden/api";
 
@@ -26,7 +27,7 @@ type MethodsOf<T> = {
 };
 
 type SerializedPostMedia = Omit<GraffitiPostMedia, "data"> & {
-  data: { buffer: ArrayBuffer; type: string };
+  data: { buffer: Blob; type: string };
 };
 
 type RPCMethods = MethodsOf<Graffiti> & {
@@ -57,7 +58,7 @@ const simpleMethods = [
   "handleToActor",
 ] as const;
 
-const graffitiErrors = [
+const graffitiErrors = new Map(Object.entries({
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorInvalidSchema,
@@ -65,7 +66,7 @@ const graffitiErrors = [
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorTooLarge,
-] as const;
+}));
 
 let instance: GraffitiRpcClient | undefined;
 
@@ -125,9 +126,13 @@ export class GraffitiRpcClient extends Graffiti {
 
     for (const method of simpleMethods) {
       (this as any)[method] = async (...args: unknown[]) => {
+        if (method === "get" || method === "delete") {
+          args[0] = unpackObjectUrl(args[0] as string | GraffitiObjectUrl);
+        }
+        const snapshot = cloneArgs(args);
         const remote = await this.remote();
         const call = remote[method] as (...args: unknown[]) => unknown;
-        return call(...cloneArgs(args));
+        return call(...snapshot);
       };
     }
 
@@ -156,19 +161,24 @@ export class GraffitiRpcClient extends Graffiti {
     }
   }
 
+  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
+    if (isPostedObject(object)) return objectSize(object);
+    const args = cloneArgs<Parameters<Graffiti["sizeOf"]>>([object, session]);
+    return (await this.remote()).sizeOf(...args);
+  };
+
   getMedia: Graffiti["getMedia"] = async (...args) => {
     return (await this.remote()).getMedia(...cloneArgs(args));
   };
 
-  postMedia: Graffiti["postMedia"] = async (media, session) => {
-    const buffer = await media.data.arrayBuffer();
+  postMedia: Graffiti["postMedia"] = async ({ data, ...metadata }, session) => {
     return (await this.remote()).postMedia(
       {
-        ...clone(media),
-        data: { buffer, type: media.data.type },
+        ...cloneGraffitiData(metadata),
+        // Released hosts already accept Blob parts in this envelope.
+        data: { buffer: new Blob([data]), type: data.type },
       },
-      clone(session),
-      new CallOptions({ transferables: [buffer] }),
+      cloneGraffitiData(session),
     );
   };
 
@@ -215,14 +225,9 @@ export class GraffitiRpcClient extends Graffiti {
   }
 }
 
-// Clone arguments separately: JSON turns undefined array entries into null,
-// but an omitted optional argument must stay undefined across nested RPC calls.
+// Optional positional arguments must stay undefined across nested RPC calls.
 function cloneArgs<Args extends unknown[]>(args: Args): Args {
-  return args.map(arg => arg === undefined ? undefined : clone(arg)) as Args;
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  return args.map(cloneGraffitiData) as Args;
 }
 
 function restoreErrors(remote: RemoteProxy<RPCMethods>) {
@@ -241,7 +246,7 @@ function restoreErrors(remote: RemoteProxy<RPCMethods>) {
 
 function restoreError(error: unknown): never {
   if (error instanceof Error) {
-    const ErrorType = graffitiErrors.find(({ name }) => name === error.name);
+    const ErrorType = graffitiErrors.get(error.name);
     if (ErrorType) Object.setPrototypeOf(error, ErrorType.prototype);
   }
   throw error;

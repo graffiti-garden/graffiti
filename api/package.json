@@ -1,6 +1,6 @@
 {
   "name": "@graffiti-garden/api",
-  "version": "1.6.0",
+  "version": "1.9.0",
   "description": "The heart of Graffiti",
   "types": "./dist/src/index.d.ts",
   "module": "./dist/esm/index.js",
@@ -16,6 +16,11 @@
         "types": "./dist/src/index.d.ts",
         "default": "./dist/cjs/index.js"
       }
+    },
+    "./utilities": {
+      "types": "./dist/src/4-utilities.d.ts",
+      "import": "./dist/esm/4-utilities.js",
+      "require": "./dist/cjs/4-utilities.js"
     },
     "./tests": {
       "import": {
@@ -59,7 +64,9 @@
     "vitest": "^4.0.17"
   },
   "dependencies": {
+    "@ipld/dag-cbor": "^10.0.2",
     "ajv": "^8.17.1",
+    "cborg": "^6.1.1",
     "json-schema-to-ts": "^3.1.1"
   }
 }

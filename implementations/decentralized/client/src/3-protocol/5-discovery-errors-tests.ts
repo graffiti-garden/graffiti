@@ -116,10 +116,12 @@ export function discoveryErrorTests() {
         vi.mocked(fetch).mockResolvedValueOnce(inboxPage([first.message, second.message]));
       }
       const failure = new TypeError("Connection lost");
-      const read = vi.spyOn(graffiti.services.buckets, "get")
-        .mockRejectedValueOnce(failure)
-        .mockResolvedValueOnce(second.bytes)
-        .mockResolvedValue(first.bytes);
+      const available = new Map([[second.message.id, second.bytes], [third.message.id, third.bytes]]);
+      const read = vi.spyOn(graffiti.services.buckets, "get").mockImplementation(async (_, key) => {
+        const bytes = available.get(key);
+        if (!bytes) throw failure;
+        return bytes;
+      });
       const result = await collectDiscovery(cursor
         ? graffiti.continueDiscover<{}>(cursor)
         : graffiti.discover<{}>([channel], {}));
@@ -137,7 +139,6 @@ export function discoveryErrorTests() {
       // A poll before the retry is due still returns new objects and completes
       // without waiting or replaying the already delivered second object.
       vi.mocked(fetch).mockResolvedValueOnce(inboxPage([third.message]));
-      read.mockResolvedValueOnce(third.bytes);
       const deferred = await collectDiscovery(graffiti.continueDiscover<{}>(result.cursor));
       expect(deferred.entries).toEqual([
         { object: third.message.m.o },
@@ -147,6 +148,7 @@ export function discoveryErrorTests() {
       expect(read).toHaveBeenCalledTimes(3);
 
       // Only the failed message is replayed when a later poll finds it due.
+      available.set(first.message.id, first.bytes);
       now += 1000;
       const recovered = await collectDiscovery(graffiti.continueDiscover<{}>(deferred.cursor));
       expect(recovered.entries).toEqual([{ object: first.message.m.o }]);
@@ -197,7 +199,7 @@ export function discoveryErrorTests() {
       // The failed retries are cooling down, so the next poll can attempt the
       // two previously deferred reads. No messages are lost to the retry budget.
       cursor = await finishDiscovery(graffiti.continueDiscover<{}>(cursor));
-      expect(read.mock.calls.slice(-2).map(([, key]) => key)).toEqual(["32", "33"]);
+      expect(read.mock.calls.slice(-2).map(([, key]) => key).sort()).toEqual(["32", "33"]);
       expect(read).toHaveBeenCalledTimes(34 + 34);
       expect(checkpoint(cursor).pending).toHaveLength(34);
     });
@@ -229,7 +231,7 @@ export function discoveryErrorTests() {
 
       // Either half being lost must expire the cursor, rather than silently
       // dropping a retry or applying verification to unknown content.
-      caches(missing === "payload" ? "graffiti-inbox-messages-v2" : "graffiti-verification-state-v3").entries.clear();
+      caches(missing === "payload" ? "graffiti-inbox-messages-v3" : "graffiti-verification-state-v4").entries.clear();
       await expect(finishDiscovery(new ValidationGraffiti().continueDiscover<{}>(cursor)))
         .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
     });
@@ -247,7 +249,7 @@ export function discoveryErrorTests() {
         scope: null, inbox: inboxEndpoint, id: message.id,
         digest: expect.any(String), storageKey: message.id, status: "verified", verified: true,
       }]);
-      const cache = caches("graffiti-inbox-messages-v2");
+      const cache = caches("graffiti-inbox-messages-v3");
       expect(cache.entries.size).toBe(1);
       // Only the payload is lost. The surviving verification must remain
       // bound to its original body, even if a server later reuses the ID.
@@ -270,7 +272,7 @@ export function discoveryErrorTests() {
       const { message, bytes } = await graffiti.announcement("failed-write");
       serveMessages(graffiti, [message]);
       const read = vi.spyOn(graffiti.services.buckets, "get").mockRejectedValueOnce(new TypeError("Offline")).mockResolvedValue(bytes);
-      const write = caches("graffiti-verification-state-v3").put;
+      const write = caches("graffiti-verification-state-v4").put;
       write.mockRejectedValueOnce(new DOMException("Write failed", "QuotaExceededError"));
       const failed = await collectDiscovery(graffiti.discover<{}>([channel], {}));
       expect(write).toHaveBeenCalled();

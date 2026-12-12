@@ -1,9 +1,10 @@
-import { normalizeGraffitiReadOptions } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import type { Graffiti } from "@graffiti-garden/api";
 import {
   looseObject,
   array,
   boolean,
+  literal,
   string,
   url,
   union,
@@ -43,6 +44,7 @@ export const GraffitiOptionalSessionSchema = optional(
 export const GraffitiReadOptionsSchema = looseObject({
   session: GraffitiOptionalSessionSchema,
   refresh: optional(boolean()),
+  maxSize: optional(union([int().check(nonnegative()), literal(Infinity)])),
 });
 
 export const GraffitiJSONSchemaSchema = union([boolean(), looseObject({})]);
@@ -126,6 +128,14 @@ export class GraffitiRuntimeTypes implements Graffiti {
   flush: Graffiti["flush"] = (...args) => {
     const typedArgs = tuple([url(), GraffitiSessionSchema]).parse(args);
     return this.graffiti.flush(...typedArgs);
+  };
+
+  sizeOf: Graffiti["sizeOf"] = (...args) => {
+    const typedArgs = tuple([
+      GraffitiPostObjectSchema,
+      optional(GraffitiSessionSchema),
+    ]).parse(args);
+    return this.graffiti.sizeOf(...typedArgs);
   };
 
   postMedia: Graffiti["postMedia"] = (...args) => {

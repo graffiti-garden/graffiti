@@ -1,3 +1,4 @@
+import { byteArraysToBlobs, graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import type { JSONSchema, GraffitiObject } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "./utilities";
@@ -10,6 +11,7 @@ import {
   nullable,
   strictObject,
   looseObject,
+  overwrite,
   custom,
   object,
   boolean,
@@ -31,11 +33,10 @@ export class Inboxes {
       headers: {
         "Content-Type": "application/cbor",
       },
-      body: new Uint8Array(dagCborEncode({ m: message })),
+      body: await graffitiToCBOR({ m: message }),
     });
 
-    const blob = await response.blob();
-    const cbor = dagCborDecode(await blob.arrayBuffer());
+    const cbor = dagCborDecode(await response.arrayBuffer());
     const parsed = SendResponseSchema.parse(cbor);
     return parsed.id;
   }
@@ -113,13 +114,14 @@ export class Inboxes {
         ? Date.now() + retryAfter * 1000
         : undefined;
 
-    const decoded = dagCborDecode(new Uint8Array(await response.arrayBuffer()));
+    const decoded = dagCborDecode(await response.arrayBuffer());
     return { ...MessageResultSchema.parse(decoded), waitTil };
   }
 }
 
 const GraffitiObjectSchema = strictObject({
-  value: looseObject({}),
+  // Only object values expose CBOR byte strings as Blobs. Tags and metadata keep their bytes.
+  value: looseObject({}).check(overwrite(byteArraysToBlobs)),
   channels: array(string()),
   allowed: optional(nullable(array(url()))),
   url: url(),
@@ -143,11 +145,10 @@ type MessageBase = infer_<typeof MessageBaseSchema>;
 export const INBOX_MESSAGE_ID_KEY = "id";
 export const INBOX_MESSAGE_MESSAGE_KEY = "m";
 export const PINNED_BY_ME_KEY = "p";
-// Strip legacy envelope fields so this client can precede the server upgrade.
 export const InboxMessageBaseSchema = object({
   [INBOX_MESSAGE_ID_KEY]: string(),
   [INBOX_MESSAGE_MESSAGE_KEY]: MessageBaseSchema,
-  // Absent on older servers and cached announcements.
+  // A response hint for the current account; omitted from cached announcements.
   [PINNED_BY_ME_KEY]: optional(boolean()),
 });
 export type InboxMessageBase = infer_<typeof InboxMessageBaseSchema>;

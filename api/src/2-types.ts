@@ -8,8 +8,8 @@ import type { JSONSchema, FromSchema } from "json-schema-to-ts";
  * Object content and metadata are static but an object may be deleted by
  * its creating {@link actor | `actor`}.
  *
- * An object's content is stored in its {@link value | `value`} property, which can be any JSON
- * object. However, it is recommended to use properties from the
+ * An object's content is stored in its {@link value | `value`} property. It can contain
+ * JSON values and byte strings. It is recommended to use properties from the
  * [Activity Vocabulary](https://www.w3.org/TR/activitystreams-vocabulary/)
  * or properties that emerge in the Graffiti [folksonomy](https://en.wikipedia.org/wiki/Folksonomy)
  * to promote interoperability.
@@ -21,7 +21,12 @@ import type { JSONSchema, FromSchema } from "json-schema-to-ts";
  */
 export interface GraffitiObjectBase {
   /**
-   * The object's content as freeform JSON. We recommend using properties from the
+   * A record of arbitrary properties and values. The values may include
+   * typical JSON values (strings, numbers, booleans, arrays, objects, null)
+   * or immutable `Blob` byte strings. A byte string stores only its bytes.
+   * Store a media type or filename in a separate field if needed.
+   *
+   * We recommend using properties from the
    * [Activity Vocabulary](https://www.w3.org/TR/activitystreams-vocabulary/)
    * or properties that emerge in the Graffiti [folksonomy](https://en.wikipedia.org/wiki/Folksonomy)
    * to promote interoperability.
@@ -98,12 +103,12 @@ export interface GraffitiObjectBase {
  * This type constrains the {@link GraffitiObjectBase} type to adhere to a
  * particular [JSON schema](https://json-schema.org/).
  * This allows for static type-checking of an object's {@link GraffitiObjectBase.value | `value`}
- * which is otherwise a freeform JSON object.
+ * which is otherwise contains arbitrary properties and values.
  *
  * Schema-aware objects are returned by {@link Graffiti.get} and {@link Graffiti.discover}.
  */
 export type GraffitiObject<Schema extends JSONSchema> = GraffitiObjectBase &
-  FromSchema<Schema & typeof GraffitiPostObjectJSONSchema>;
+  GraffitiPostObject<Schema>;
 
 /**
  * A JSON Schema equivalent to the {@link GraffitiObjectBase} type.
@@ -122,6 +127,28 @@ export const GraffitiObjectJSONSchema = {
   additionalProperties: false,
   required: ["value", "channels", "actor", "url"],
 } as const satisfies JSONSchema;
+
+/**
+ * A JSON Schema for a byte string within a Graffiti object's
+ * {@link GraffitiObjectBase.value | `value`} property.
+ * Matching fields are inferred as `Blob`.
+ *
+ * The result of `const`, `enum`, or `uniqueItems` is unspecified when a
+ * compared value is or contains a byte string.
+ *
+ * @example
+ * ```ts
+ * const ImageSchema = { properties: { value: {
+ *   properties: {
+ *     title: { type: "string" },
+ *     alt: { type: "string" },
+ *     image: GraffitiBytesJSONSchema
+ *   },
+ *   required: ["alt", "image"]
+ * } } } as const satisfies JSONSchema;
+ * ```
+ */
+export const GraffitiBytesJSONSchema = { $ref: "graffiti:bytes" } as const;
 
 /**
  * This is an object containing only the {@link GraffitiObjectBase.url | `url`}
@@ -146,7 +173,13 @@ export type GraffitiPostObject<Schema extends JSONSchema> = Pick<
   GraffitiObjectBase,
   "value" | "channels" | "allowed"
 > &
-  FromSchema<Schema & typeof GraffitiPostObjectJSONSchema>;
+  FromSchema<
+    Schema & typeof GraffitiPostObjectJSONSchema,
+    {
+      references: [{ $id: typeof GraffitiBytesJSONSchema.$ref }];
+      deserialize: [{ pattern: typeof GraffitiBytesJSONSchema; output: Blob }];
+    }
+  >;
 
 /**
  * A JSON Schema equivalent to the {@link GraffitiPostObject} type.
@@ -166,12 +199,8 @@ export const GraffitiPostObjectJSONSchema = {
  *
  * At a minimum the `session` object must contain the
  * {@link GraffitiSession.actor | `actor`} URI to authenticate with.
- * However it is likely that the `session` object must contain other
- * implementation-specific properties.
- * For example, a Solid implementation might include a
- * [`fetch`](https://docs.inrupt.com/developer-tools/api/javascript/solid-client-authn-browser/functions.html#fetch)
- * function. A distributed implementation may include
- * a cryptographic signature.
+ * Sessions must be serializable. They may include implementation-specific
+ * data, such as internal account identifiers and tokens.
  *
  * As to why the `session` object is passed as an argument to every method
  * rather than being an internal property of the {@link Graffiti} instance,
@@ -203,6 +232,18 @@ export interface GraffitiReadOptions {
    * invalidate saved results. A failed refresh is reported, not hidden by reuse.
    */
   refresh?: boolean;
+  /**
+   * A limit on the size of object ouputs,
+   * as measured by {@link Graffiti.sizeOf}. Any masking of
+   * {@link GraffitiObjectBase.allowed | `allowed`} or {@link GraffitiObjectBase.channels | `channels`}
+   * is applied before measuring the size.
+   *
+   * Defaults to Infinity for {@link Graffiti.get | `get`}
+   * and 32 KiB for
+   * {@link Graffiti.discover | `discover`} and
+   * {@link Graffiti.continueDiscover | `continueDiscover`}.
+   */
+  maxSize?: number;
 }
 
 /**

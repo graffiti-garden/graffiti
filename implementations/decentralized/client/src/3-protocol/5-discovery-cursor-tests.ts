@@ -18,6 +18,25 @@ export function discoveryCursorTests() {
   describe("Discovery cursors", () => {
     afterEach(() => vi.restoreAllMocks());
 
+    test.each(["discovery", "inbox checkpoint"])("expires a pre-migration %s cursor", async (level) => {
+      const graffiti = new CursorGraffiti({ defaultInboxEndpoints: [inboxEndpoint] });
+      const query = vi.spyOn(graffiti.inboxService, "query")
+        .mockImplementation(async function* () { return "completed"; });
+      const continueQuery = vi.spyOn(graffiti.inboxService, "continueQuery");
+      const cursor = JSON.parse(await finishDiscovery(graffiti.discover([channel], {})));
+      // Both layers can retain progress tied to the old announcement IDs.
+      if (level === "discovery") cursor.protocol = 4;
+      else {
+        const checkpoint = JSON.parse(cursor.cursors[inboxEndpoint]);
+        cursor.cursors[inboxEndpoint] = JSON.stringify({ ...checkpoint, version: 4 });
+      }
+      query.mockClear();
+      await expect(finishDiscovery(graffiti.continueDiscover(JSON.stringify(cursor), { refresh: false })))
+        .rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+      expect(query).not.toHaveBeenCalled();
+      expect(continueQuery).not.toHaveBeenCalled();
+    });
+
     test.each([
       { schema: { properties: { value: { required: ["text"] } } } },
       { schema: false },

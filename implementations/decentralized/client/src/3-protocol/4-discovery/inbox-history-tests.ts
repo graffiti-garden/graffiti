@@ -10,6 +10,7 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 export function inboxTests(inboxEndpoint: string, inboxToken: string) {
   describe("InboxHistory", async () => {
     const inboxes = new InboxHistory();
+    const http = new Inboxes();
 
     test("send and query", async () => {
       const tags = [randomBytes(), randomBytes()];
@@ -31,7 +32,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
         o: object,
         t: tags,
       };
-      const messageId = await inboxes.send(inboxEndpoint, sending);
+      const messageId = await http.send(inboxEndpoint, sending);
 
       const iterator = inboxes.query<{}>(inboxEndpoint, tags, {}, inboxToken);
 
@@ -57,7 +58,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
 
       const metadata = randomBytes();
 
-      const messageId = await inboxes.send(inboxEndpoint, {
+      const messageId = await http.send(inboxEndpoint, {
         o: {
           url: "url:example",
           actor: "did:example",
@@ -109,14 +110,16 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
       expect(limited.status).toBe(429);
       const decoded = dagCborDecode(Buffer.from(cursor, "base64url")) as
         Record<string, unknown>;
-      // Bulk cleanup invalidates old histories, even before their age limit.
+      // Cleanup invalidates old histories, even before their age limit.
       const { version, ...legacy } = decoded;
       const oldCursor = Buffer.from(dagCborEncode({ ...legacy, waitTil: 0 })).toString("base64url");
+      const beforeMigration = Buffer.from(dagCborEncode({ ...decoded, version: 1, waitTil: 0 })).toString("base64url");
       const expired = Buffer.from(dagCborEncode({ ...decoded, createdAt: 0, waitTil: 0 }))
         .toString("base64url");
       for (const [body, status] of [
         [{ cursor: "invalid-cursor" }, 410],
         [{ cursor: oldCursor }, 410],
+        [{ cursor: beforeMigration }, 410],
         [{ cursor: expired }, 410],
         [{ cursor: "" }, 400],
         [{ unexpected: true }, 400],
@@ -127,7 +130,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
         });
         expect(response.status).toBe(status);
       }
-      expect(version).toBe(1);
+      expect(version).toBe(2);
       const unauthorized = await fetch(`${inboxEndpoint}/query`, {
         method: "POST", headers: { ...headers, Authorization: "Bearer invalid-token" },
         body: dagCborEncode({ cursor }).slice(),
@@ -145,11 +148,12 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
         "Content-Type": "application/cbor",
         Authorization: `Bearer ${inboxToken}`,
       };
-      const encodeCursor = (createdAt: number, waitTil: number, version: number | null = 1) =>
+      const encodeCursor = (createdAt: number, waitTil: number, version: number | null = 2) =>
         Buffer.from(dagCborEncode({ ...(version === null ? {} : { version }), sinceSeq: 0, createdAt, waitTil })).toString("base64url");
       for (const [body, status] of [
         [{ cursor: "invalid-cursor" }, 410],
         [{ cursor: encodeCursor(Date.now(), 0, null) }, 410],
+        [{ cursor: encodeCursor(Date.now(), 0, 1) }, 410],
         [{ cursor: encodeCursor(0, 0) }, 410],
         [{ cursor: encodeCursor(Date.now(), Date.now() + 60_000) }, 429],
         [{ cursor: "" }, 400],
@@ -169,7 +173,7 @@ export function inboxTests(inboxEndpoint: string, inboxToken: string) {
       const numSends = 211;
       const sentIds = new Set<string>();
       for (let i = 0; i < numSends; i++) {
-        sentIds.add(await inboxes.send(inboxEndpoint, {
+        sentIds.add(await http.send(inboxEndpoint, {
           t: tags,
           m: randomBytes(),
           o: {
@@ -326,8 +330,7 @@ export function inboxUnitTests() {
       const first = { ...message, [PINNED_BY_ME_KEY]: true };
       const second = { ...message, id: "message-2", [PINNED_BY_ME_KEY]: false };
       const fetch = vi.fn<typeof globalThis.fetch>()
-        // Old servers still include labels; the client strips them on receipt.
-        .mockResolvedValueOnce(queryPage([{ ...first, l: 2 }], "first", true))
+        .mockResolvedValueOnce(queryPage([first], "first", true))
         .mockResolvedValueOnce(queryPage([second], "second"))
         .mockResolvedValueOnce(queryPage([], "third"));
       vi.stubGlobal("fetch", fetch);

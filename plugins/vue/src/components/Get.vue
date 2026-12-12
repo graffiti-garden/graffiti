@@ -14,6 +14,7 @@ const props = withDefaults(defineProps<{
     schema: Schema;
     session?: GraffitiSession | null;
     refresh?: boolean;
+    maxSize?: number;
 }>(), { refresh: undefined });
 
 defineSlots<{
@@ -27,7 +28,7 @@ defineSlots<{
 const { object, error, poll } = useGraffitiGet<Schema>(
     toRef(() => props.url),
     toRef(() => props.schema),
-    { session: toRef(() => props.session), refresh: toRef(() => props.refresh) },
+    { session: toRef(() => props.session), refresh: toRef(() => props.refresh), maxSize: toRef(() => props.maxSize) },
 );
 </script>
 

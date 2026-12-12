@@ -46,6 +46,7 @@ import { personalInboxPinTests } from "./3-protocol/5-personal-inbox-pin-tests";
 import { verificationStateTests } from "./3-protocol/4-discovery/verification-state-tests";
 import { objectEncodingTests } from "./3-protocol/3-object-encoding-tests";
 import { GraffitiDecentralized } from "./3-protocol/5-graffiti";
+import { preparedPostTests } from "./3-protocol/5-prepared-post-tests";
 import { discoveryAsyncTests } from "./3-protocol/5-discovery-async-tests";
 import {
   DecentralizedTestEnvironment,
@@ -151,6 +152,7 @@ describe("GraffitiDecentralized Tests", () => {
   objectEncodingTests();
   readCacheTests(() => useGraffiti(), () => sessions);
   publicationPinIntegrationTests(environment, () => useGraffiti(), () => sessions);
+  preparedPostTests(() => useGraffiti(), () => sessions);
   unpinCleanupIntegrationTests(environment, () => useGraffiti(), () => sessions);
 
   test("encodes the record kind in announcement metadata", async () => {

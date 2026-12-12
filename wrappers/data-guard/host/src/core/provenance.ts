@@ -1,10 +1,11 @@
 import { GraffitiErrorForbidden } from "@graffiti-garden/api";
+import { cloneGraffitiData, isGraffitiByteString } from "@graffiti-garden/api/utilities";
 import type { Source } from "./source.js";
 
 type RecordValue = Record<string, unknown>;
 
 function isRecord(value: unknown): value is RecordValue {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !ArrayBuffer.isView(value) && !isGraffitiByteString(value);
 }
 
 /** Browser-verified origin followed by the IDs assigned by each parent to its child. */
@@ -30,7 +31,7 @@ export type SiteProvenance = { id: string[]; name?: string };
  * Its stored ID is a JSON-encoded path; decode it so we can compare ancestors.
  * The name is only a display label, and the URL is not needed for access checks.
  * Missing or malformed stamps mean unknown origin. This parses the stamp;
- * preparePost prevents apps using the guard from supplying their own.
+ * stampPost prevents apps using the guard from supplying their own.
  */
 export function viaSite(object: unknown): SiteProvenance | undefined {
   if (!isRecord(object) || !isRecord(object.value)) return undefined;
@@ -66,13 +67,12 @@ export function siteStamp(source: Source) {
  * requests approval of this exact post and stays in its value after approval.
  * This function does not approve the post; the caller handles that decision.
  */
-export function preparePost(object: unknown, source: Source) {
+export function stampPost(object: unknown, source: Source) {
   if (!isRecord(object) || !isRecord(object.value)) {
     throw new TypeError("A Graffiti post needs an object value.");
   }
-  // Graffiti values are JSON. Snapshot the exact payload so the app cannot
-  // change it while the person is reviewing a permission dialog.
-  const snapshot = JSON.parse(JSON.stringify(object)) as RecordValue;
+  // Snapshot the payload before the person reviews it.
+  const snapshot = cloneGraffitiData(object);
   if (!isRecord(snapshot.value)) {
     throw new TypeError("A Graffiti post needs an object value.");
   }

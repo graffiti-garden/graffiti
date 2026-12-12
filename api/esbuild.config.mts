@@ -1,7 +1,7 @@
 import * as esbuild from "esbuild";
 
 await esbuild.build({
-  entryPoints: ["src/index.ts"],
+  entryPoints: { index: "src/index.ts", utilities: "src/4-utilities.ts" },
   platform: "browser",
   bundle: true,
   sourcemap: true,

@@ -1,4 +1,5 @@
-import { normalizeGraffitiReadOptions, type Graffiti, type GraffitiSession, type GraffitiReadOptions } from "@graffiti-garden/api";
+import type { Graffiti, GraffitiSession, GraffitiReadOptions } from "@graffiti-garden/api";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 
 export type GuardSourceSegment = { id: string; name: string; url?: string };
 
@@ -27,7 +28,7 @@ export const readOptionsArgumentIndex: Readonly<Record<string, number>> = {
 };
 
 export const sessionArgumentIndex: Readonly<Record<string, number>> = {
-  post: 1, delete: 1, flush: 1,
+  post: 1, delete: 1, flush: 1, sizeOf: 1,
   postMedia: 1, deleteMedia: 1, logout: 0,
 };
 

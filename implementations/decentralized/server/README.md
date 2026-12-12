@@ -73,13 +73,13 @@ For first time deployments:
 
 3. Update `BASE_HOST` and `[[routes]]` to reflect your production domain.
 
-4. Run `npm run deploy` to deploy the application.
+4. Apply the D1 schema with `npx wrangler d1 migrations apply graffiti-db --remote`, then run `npm run deploy`.
 
-In the future, simply run `npm run deploy` to update the application.
-
-For inbox label removal, deploy the updated client first: it accepts both old
-and new envelopes. Then deploy the server and apply migration 0010 to remove
-the unused label table. Older clients must upgrade before the server rollout.
+When upgrading a populated inbox, apply 0013 separately and backfill `object_cbor` with
+the DAG-CBOR encoding of each stored JSON object. Keep the dual-write Worker serving
+through 0014, or pause inbox writes until the upgrade is complete. Once
+`SELECT count(*) FROM inbox_messages WHERE object_cbor IS NULL` returns zero,
+apply 0014 to drop the JSON column, then deploy the CBOR-only Worker.
 
 ### Response compression
 

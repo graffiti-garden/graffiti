@@ -8,7 +8,7 @@ import { shallowReactive } from "vue";
 import type { GuardDB, Permission, SiteBlock } from "./db.js";
 import { matches } from "./permissions.js";
 import { siteStamp } from "./provenance.js";
-import { sourceFromContext, type Source } from "./source.js";
+import { snapshotSession, sourceFromContext, type Source } from "./source.js";
 
 export type StoredRuleValue = {
   action: "Remember permission";
@@ -146,7 +146,8 @@ export class GraffitiRuleStore implements GuardDB {
   }
 
   async load(source: Source, session: GraffitiSession) {
-    const scope = this.scope(source, session);
+    // Routing metadata varies between calls; it is not a change of account.
+    const scope = this.scope(source, snapshotSession(session)!);
     await scope.ready;
   }
 
