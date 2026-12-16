@@ -1,6 +1,6 @@
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import { mapConcurrent } from "../../../0-shared/map-concurrent.js";
-import type { RetryQueue } from "./retry.js";
+import type { RetryQueue } from "./discovery/index.js";
 
 const MAX_CONCURRENT_CHECKS = 32;
 

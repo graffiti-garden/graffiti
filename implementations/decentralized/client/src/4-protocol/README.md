@@ -20,7 +20,7 @@ To rotate a key, copy the bytes first, announce the new key under the same URL a
 
 ## Reading order
 
-Follow the service, primitive and encoder calls in [index.ts](index.ts). The [record helpers](src/records/index.ts) and [announcement helpers](src/announcements/) work on the data passed to them. The cache can answer what a reader already verified. Only the protocol decides when to go back to an inbox or bucket.
+Follow the service, primitive and encoder calls in [index.ts](index.ts). The [storage record helpers](src/storage-records.ts) describe the data prepared for a post. The [verification helpers](src/announcements/verification.ts) pair tickets with attestations and reconstruct the reader's object. The cache can answer what a reader already verified. Only the protocol decides when to go back to an inbox or bucket.
 
 1. **Find services.** `inboxesFor` selects the session's inboxes or the defaults for guests. `bucketFor` and `personalInboxFor` resolve an actor's DID and read the corresponding endpoint. [Accounts](src/accounts/) manages sessions, handles and login.
 2. **Post.** `prepareForStorage` creates the attestations, encodes the record and derives its URL. `storeAndAnnounce` writes the bytes under a random key. `announce` sends to the author first. Public posts need at least one successful shared send. Individual recipient delivery is best effort.
@@ -35,7 +35,7 @@ Follow the service, primitive and encoder calls in [index.ts](index.ts). The [re
 
 [`sendToInbox`](index.ts) chooses the index and payload for each inbox. The author keeps all tickets and channel names. Each other recipient gets one ticket. The protocol encodes the payload, sends it with the index and requests pins for the author's successful copies. The inbox service records these requests locally. Publication can finish before the provider applies them.
 
-On the way back, [AnnouncementQuery](src/announcements/index.ts) describes what to read and which verified objects the reader can see. Get and delete target a URL and record kind. Discovery targets channels or resumes an inbox cursor. All inboxes in a search share the same recipient, limits, selection rules and [deletion checks](src/announcements/deletion-checks.ts). A later message can establish a replacement key before the client checks for deletion.
+On the way back, [AnnouncementQuery](src/announcements/query.ts) describes what to read and which verified objects the reader can see. Get and delete target a URL and record kind. Discovery targets channels or resumes an inbox cursor. All inboxes in a search share the same recipient, limits, selection rules and [deletion checks](src/announcements/deletion-checks.ts). A later message can establish a replacement key before the client checks for deletion.
 
 [mapConcurrent](../0-shared/map-concurrent.ts) runs up to 128 checks per inbox. Each result can reach the app as soon as its check finishes, even if an earlier message is still waiting on storage. [DiscoveryCursor](src/announcements/discovery/cursor.ts) saves each inbox’s position together with any failed reads once the stream finishes. Later polls retry those reads when due, alongside new arrivals. Discovery requests retention as each eligible personal message reaches the local schema check. Closing a stream early leaves those requests in the inbox service.
 
@@ -44,7 +44,7 @@ On the way back, [AnnouncementQuery](src/announcements/index.ts) describes what 
 | Which messages match? | [Inboxes](../1-services/index.ts) | Return matching messages and a cursor. The service can reuse earlier results, including an empty query. |
 | Which copies have we verified? | [Cache](src/announcements/cache/index.ts) | Keep each reader’s verification result with the exact payload it covers. The bucket service can reuse the same bytes for several copies. |
 | Does the author's bucket support this announcement? | [`verifyAnnouncement`](index.ts) | Resolve the bucket with `bucketFor`, read the announced key within its size bound and check the content address, channel claims and recipient proofs. |
-| What if the read fails? | [Read failures](src/announcements/failures.ts) | A 404 rules out one storage key. A bad proof disqualifies one message. A temporary outage leaves discovery a retry. |
+| What if the read fails? | [Read failures](src/announcements/read-failures.ts) | A 404 rules out one storage key. A bad proof disqualifies one message. A temporary outage leaves discovery a retry. |
 | Which messages should we retain? | [Publication, reading and deletion](index.ts) | Pin the author’s copies and eligible personal messages before local schema filtering. Release known copies after confirmed deletion. |
 | What happens if a bucket is offline? | [Discovery cursor](src/announcements/discovery/cursor.ts) | Remember failed reads per inbox. Let other results through and retry when due. |
 | Which objects answer this channel query? | [`discoverFromInboxes`](index.ts) | Filter the visible objects. [Discovery helpers](src/announcements/discovery/) merge results across inboxes and keep a position for each source. |
@@ -53,7 +53,7 @@ A miss on an unverified key only disqualifies that message. The client checks wh
 
 The outbox saves the result of `preparePost` and passes it unchanged to `postPrepared`. A retry reuses the URL and bytes. Each attempt writes under its own random key so best-effort cleanup cannot erase a previous success. If an earlier attempt also succeeded, both keys can remain live until deletion.
 
-A DID lookup failure or an unavailable bucket leaves the object's status unknown. The discovery cursor remembers failed reads by message ID within each inbox and failed deletion checks by URL across all inboxes. Both use the same [retry queue](src/announcements/retry.ts). Each poll takes up to 32 eligible items from each queue. Failed attempts return to the back of the queue with a delay that doubles from one second up to one minute.
+A DID lookup failure or an unavailable bucket leaves the object's status unknown. The discovery cursor remembers failed reads by message ID within each inbox and failed deletion checks by URL across all inboxes. Both use the same [retry queue](src/announcements/discovery/retry-queue.ts). Each poll takes up to 32 eligible items from each queue. Failed attempts return to the back of the queue with a delay that doubles from one second up to one minute.
 
 The stream reports each failed attempt once. While a retry is waiting, new arrivals still come through. A repeated hint leaves the deadline unchanged. A 404 on the current key can settle a pending deletion immediately.
 

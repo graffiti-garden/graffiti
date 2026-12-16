@@ -65,21 +65,21 @@ import {
 import {
   type PreparedPost,
   type StoredRecord,
-  type DecodedAnnouncement,
   postFields,
+} from "./src/storage-records.js";
+import {
+  type DecodedAnnouncement,
+  InvalidAnnouncement,
   objectFromDecodedAnnouncement,
   pairTicketsWithAttestations,
-} from "./src/records/index.js";
-import {
-  AnnouncementCache,
-  InvalidAnnouncement,
-  handleReadFailure,
-  findCachedAnnouncement,
+  type InboxAccess,
   type AnnouncementQuery,
+  handleReadFailure,
   DeletionChecks,
   type DeletionHint,
   type DeletionEvidence,
-  type InboxAccess,
+  AnnouncementCache,
+  findCachedAnnouncement,
   DiscoveryCursor,
   mergeInboxStreams,
 } from "./src/announcements/index.js";

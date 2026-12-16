@@ -1,9 +1,7 @@
 import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";
 import type { CacheEntry } from "./cache/index.js";
 import type { DeletionHint } from "./deletion-checks.js";
-
-/** This message is untrustworthy. Other messages in the same inbox can still be read. */
-export class InvalidAnnouncement extends Error {}
+import { InvalidAnnouncement } from "./verification.js";
 
 /**
  * Decide how a single failed read affects this search and the next one.

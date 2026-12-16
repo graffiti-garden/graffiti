@@ -18,8 +18,8 @@ import {
   union,
   url,
 } from "zod/mini";
-import { RetryQueue } from "../retry.js";
-import { DISCOVERY_CACHE_VERSION } from "../version.js";
+import { RetryQueue } from "./retry-queue.js";
+import { DISCOVERY_CACHE_VERSION } from "../cache-version.js";
 
 const retry = {
   url: string(),

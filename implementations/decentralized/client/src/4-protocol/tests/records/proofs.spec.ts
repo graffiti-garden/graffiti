@@ -3,7 +3,7 @@ import { afterEach, assert, beforeEach, describe, expect, test, vi } from "vites
 import type { InboxPayload, RecordKind } from "../../../3-encodings/index.js";
 import { Protocol } from "../../index.js";
 import { InvalidAnnouncement } from "../../src/announcements/index.js";
-import type { PreparedPost } from "../../src/records/index.js";
+import type { PreparedPost } from "../../src/storage-records.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { encodingMethods, primitiveMethods } from "../../src/methods.js";
 import {

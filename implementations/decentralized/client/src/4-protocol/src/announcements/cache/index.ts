@@ -5,8 +5,9 @@ import {
   type Receipt,
 } from "./receipt-store.js";
 import { createCache } from "../../../../0-shared/cache.js";
-import { discoveryCacheName } from "../version.js";
+import { discoveryCacheName } from "../cache-version.js";
 
+export { findCachedAnnouncement } from "./lookup.js";
 export type { Message, Receipt } from "./receipt-store.js";
 
 type CheckResult = "pending" | "invalid" | "missing" | "verified";

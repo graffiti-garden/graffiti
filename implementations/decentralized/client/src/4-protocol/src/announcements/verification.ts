@@ -1,14 +1,8 @@
-import type {
-  GraffitiObject,
-  GraffitiObjectBase,
-  GraffitiPostObject,
-} from "@graffiti-garden/api";
-import type { JSONSchema } from "json-schema-to-ts";
-import type {
-  InboxPayload,
-  ObjectUrlEncoder,
-  RecordKind,
-} from "../../../3-encodings/index.js";
+import type { GraffitiObjectBase } from "@graffiti-garden/api";
+import type { InboxPayload, ObjectUrlEncoder } from "../../../3-encodings/index.js";
+
+/** This message is untrustworthy. Other messages in the same inbox can still be read. */
+export class InvalidAnnouncement extends Error {}
 
 /**
  * A regular announcement with the actor and content address decoded from its URL.
@@ -36,30 +30,6 @@ export function objectFromDecodedAnnouncement(
   else if (allowed === null) object.allowed = null;
   else if (allowed !== undefined) object.allowed = [allowed.actor];
   return object;
-}
-
-export interface PreparedPost<Schema extends JSONSchema = {}> {
-  object: GraffitiObject<Schema>;
-  objectBytes: Uint8Array;
-  allowedTickets?: Uint8Array[];
-}
-
-/** The location and proofs needed to announce a newly stored record. */
-export interface StoredRecord {
-  storageBucketKey: string;
-  size: number;
-  kind: RecordKind;
-  allowedTickets?: Uint8Array[];
-}
-
-// Posting and estimating the posted size must use exactly the same fields.
-// Channels are a set. An empty allowed list means only the author has access.
-export function postFields({ value, channels, allowed }: GraffitiPostObject<{}>) {
-  return {
-    value,
-    channels: [...new Set(channels)],
-    ...(allowed ? { allowed } : {}),
-  };
 }
 
 /**

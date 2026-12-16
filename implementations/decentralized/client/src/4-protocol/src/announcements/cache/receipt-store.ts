@@ -1,8 +1,8 @@
 import { GraffitiErrorCursorExpired } from "@graffiti-garden/api";
 import { cacheBatch, createCache } from "../../../../0-shared/cache.js";
 import { equalBytes } from "../../../../0-shared/equal-bytes.js";
-import { InvalidAnnouncement } from "../failures.js";
-import { discoveryCacheName } from "../version.js";
+import { InvalidAnnouncement } from "../verification.js";
+import { discoveryCacheName } from "../cache-version.js";
 
 export type Message = {
   scope: string | null;
