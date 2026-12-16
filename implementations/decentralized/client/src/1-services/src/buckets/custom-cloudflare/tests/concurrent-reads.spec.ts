@@ -59,7 +59,7 @@ test("batches only the missing values on a cacheable read", async () => {
       ],
     }).slice()));
   vi.stubGlobal("fetch", fetch);
-  const read = (key: string) => buckets.get(endpoint, key, { maxBytes: 1, cache: "default" });
+  const read = (key: string) => buckets.get(endpoint, key, { maxBytes: 1, refresh: false });
   await read("cached");
   fetch.mockClear();
 
@@ -116,7 +116,7 @@ test("a bucket without batch support checks the key without disturbing the HTTP 
   await expect(buckets.has(endpoint, "unknown")).rejects.toThrow("Unknown route");
 });
 
-test("different buckets, byte limits and explicit cache policies stay independent", async () => {
+test("shares reads only for the same bucket, key, byte limit and freshness", async () => {
   const buckets = new StorageBuckets();
   const fetch = vi.fn(async () => new Response(Uint8Array.of(1, 2)));
   vi.stubGlobal("fetch", fetch);
@@ -125,39 +125,40 @@ test("different buckets, byte limits and explicit cache policies stay independen
     buckets.get(endpoint, "key", { maxBytes: 2 }),
     buckets.get(endpoint, "key", { maxBytes: 1 }),
     buckets.get(endpoint + "-other", "key", { maxBytes: 2 }),
-    buckets.get(endpoint, "key", { maxBytes: 2, cache: "default" }),
-    buckets.get(endpoint, "key", { maxBytes: 2, cache: "no-cache" }),
+    buckets.get(endpoint, "key", { maxBytes: 2, refresh: false }),
+    // Explicit refresh and the default request the same fresh value.
+    buckets.get(endpoint, "key", { maxBytes: 2, refresh: true }),
   ]);
-  expect(fetch).toHaveBeenCalledTimes(5);
+  expect(fetch).toHaveBeenCalledTimes(4);
   expect(results[1]).toMatchObject({ reason: expect.any(GraffitiErrorTooLarge) });
   expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(4);
 });
 
-test.each(["default", "no-cache"] as const)(
-  "shares concurrent %s downloads but returns independent byte arrays",
-  async (cache) => {
+test.each([true, false])(
+  "shares concurrent downloads but returns independent byte arrays (refresh: %s)",
+  async (refresh) => {
     const buckets = new StorageBuckets();
     const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(Uint8Array.of(1)));
     vi.stubGlobal("fetch", fetch);
-    const read = () => buckets.get(endpoint, "large", { maxBytes: 1024 * 1024, cache });
+    const read = () => buckets.get(endpoint, "large", { maxBytes: 1024 * 1024, refresh });
     const [first, second] = await Promise.all([read(), read()]);
     expect(fetch).toHaveBeenCalledOnce();
-    expect(fetch.mock.calls[0][1]?.cache).toBe(cache);
+    expect(fetch.mock.calls[0][1]?.cache).toBe(refresh ? "no-cache" : "default");
     first[0] = 9;
     expect(second[0]).toBe(1);
     expect(await read()).toEqual(Uint8Array.of(1));
-    expect(fetch).toHaveBeenCalledTimes(cache === "default" ? 1 : 2);
+    expect(fetch).toHaveBeenCalledTimes(refresh ? 2 : 1);
   },
 );
 
-test("default reuses a missing value until a refresh finds it", async () => {
+test("refresh: false reuses a missing value until a refresh finds it", async () => {
   const buckets = new StorageBuckets();
   const fetch = vi.fn<typeof globalThis.fetch>()
     .mockResolvedValueOnce(new Response("Value not found", { status: 404 }))
     .mockResolvedValueOnce(new Response(Uint8Array.of(1)))
     .mockResolvedValueOnce(new Response(Uint8Array.of(1)));
   vi.stubGlobal("fetch", fetch);
-  const read = () => buckets.get(endpoint, "key", { cache: "default", maxBytes: 1 });
+  const read = () => buckets.get(endpoint, "key", { refresh: false, maxBytes: 1 });
   await Promise.all([read(), read()].map((result) =>
     expect(result).rejects.toBeInstanceOf(GraffitiErrorNotFound),
   ));
@@ -165,7 +166,7 @@ test("default reuses a missing value until a refresh finds it", async () => {
   expect(fetch).toHaveBeenCalledOnce();
   expect(fetch.mock.calls[0][1]?.cache).toBe("default");
 
-  const fresh = await buckets.get(endpoint, "key", { cache: "no-cache" });
+  const fresh = await buckets.get(endpoint, "key", { refresh: true });
   expect(fresh).toEqual(Uint8Array.of(1));
   expect(fetch.mock.calls[1][1]?.cache).toBe("no-cache");
   await expect(read()).resolves.toEqual(fresh);
@@ -178,7 +179,7 @@ test("cacheable misses expire and are scoped to the bucket and key", async () =>
     .mockImplementation(async () => new Response(Uint8Array.of(1)));
   vi.stubGlobal("fetch", fetch);
   const read = (bucket = endpoint, key = "key") =>
-    buckets.get(bucket, key, { cache: "default" });
+    buckets.get(bucket, key, { refresh: false });
   await expect(read()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
   await expect(read(endpoint, "other")).resolves.toEqual(Uint8Array.of(1));
   await expect(read(endpoint + "-other")).resolves.toEqual(Uint8Array.of(1));
@@ -198,7 +199,7 @@ test.each([false, true])("a write invalidates a miss (read still pending: %s)", 
     .mockResolvedValueOnce(new Response(null, { status: 204 }))
     .mockResolvedValueOnce(new Response(Uint8Array.of(1)));
   vi.stubGlobal("fetch", fetch);
-  const read = () => buckets.get(endpoint, "key", { cache: "default" });
+  const read = () => buckets.get(endpoint, "key", { refresh: false });
   const miss = expect(read()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
   const put = () => buckets.put(endpoint, "key", Uint8Array.of(1), "token");
   if (pending) {
@@ -215,7 +216,7 @@ test("a missing route is never a cached miss for a key", async () => {
   const buckets = new StorageBuckets();
   vi.stubGlobal("fetch", vi.fn()
     .mockResolvedValueOnce(new Response("Unknown route", { status: 404 })));
-  await expect(buckets.get(endpoint, "key", { cache: "default" })).rejects.toThrow(
+  await expect(buckets.get(endpoint, "key", { refresh: false })).rejects.toThrow(
     "Unknown route",
   );
 });
@@ -312,10 +313,10 @@ test("each key from a batch is reusable even after a deletion", async () => {
   );
   first[0] = 9;
   const previous = (key: string) =>
-    buckets.get(endpoint, key, { cache: "default", maxBytes: size });
+    buckets.get(endpoint, key, { refresh: false, maxBytes: size });
   expect((await previous("b"))[0]).toBe(2);
   await expect(
-    buckets.get(endpoint, "b", { maxBytes: size - 1, cache: "default" }),
+    buckets.get(endpoint, "b", { maxBytes: size - 1, refresh: false }),
   ).rejects.toBeInstanceOf(GraffitiErrorTooLarge);
   expect(fetch).toHaveBeenCalledOnce();
 

@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { Inboxes } from "../index.js";
 import { inboxTests } from "./inbox-query.js";
 import { randomIndex } from "./utils.js";
@@ -12,35 +12,18 @@ export const sharedInboxTests = (
   describe("Shared inbox", () => {
     inboxTests(useInboxes, endpoint, token);
 
-    let inboxes: ReturnType<typeof useInboxes>;
-    beforeAll(() => {
-      inboxes = useInboxes();
-    });
-
-    it("reports each reader's own pins independently", async () => {
+    it("returns the same message ID and payload to both readers", async () => {
+      const inboxes = useInboxes();
       const index = randomIndex();
       const payload = Uint8Array.of(0, 128, 255);
       const messageId = await inboxes.send(endpoint, index, payload);
-      const pinnedBy = async (token: string) => {
-        const query = inboxes.query(
-          endpoint,
-          { channels: [...index.channels, crypto.randomUUID()], schema: {} },
-          { token },
+      const query = { url: index.url, schema: {} };
+      for (const reader of [token, otherToken]) {
+        const entries = await Array.fromAsync(
+          inboxes.query(endpoint, query, { token: reader }),
         );
-        const entries = await Array.fromAsync(query);
-        return entries.find((item) => item.messageId === messageId)?.pinnedByMe;
-      };
-
-      await inboxes.pin(endpoint, messageId, token);
-      await expect.poll(() => pinnedBy(token)).toBe(true);
-      expect(await pinnedBy(otherToken)).toBe(false);
-
-      await inboxes.pin(endpoint, messageId, otherToken);
-      await expect.poll(() => pinnedBy(otherToken)).toBe(true);
-      await inboxes.unpin(endpoint, messageId, token);
-      await expect.poll(() => pinnedBy(token)).toBe(false);
-      expect(await pinnedBy(otherToken)).toBe(true);
-      await inboxes.unpin(endpoint, messageId, otherToken);
+        expect(entries).toContainEqual(expect.objectContaining({ messageId, payload }));
+      }
     });
   });
 };

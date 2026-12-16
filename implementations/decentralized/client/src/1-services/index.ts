@@ -6,17 +6,14 @@ export interface DecentralizedIdentifiers {
    * Resolve a [decentralized identifier (DID)](https://www.w3.org/TR/did-1.0/) into
    * its [DID document](https://www.w3.org/TR/did-1.0/#dfn-did-documents).
    *
-   * A resolver may reuse a document for up to an hour. If resolution fails,
-   * it may report the same error for up to one second before trying again.
-   * Even a missing document can be temporary. A resolution error says
-   * nothing about whether a service or one of its records still exists.
+   * Resolution results may be returned from a cache for no more than 1 hour
+   * to provide a fixed rollout period for migrating between services.
    *
    * @returns Returns the [DID document](https://www.w3.org/TR/did-1.0/#dfn-did-documents)
    *   associated with the DID.
+   * @throws If the DID document is missing or unavailable. // TODO: is there a simple place in the protocol to just make sure this is not returning Graffiti errors to avoid specifying it here?
    * @throws If the DID method is unrecognized. The DID method is embedded within the
    *   DID such as "did:my-method:".
-   * @throws An ordinary `Error` if the DID document is missing or unavailable.
-   *   A resolver must never report a lookup failure as `GraffitiErrorNotFound`.
    */
   resolve(
     /**
@@ -28,6 +25,7 @@ export interface DecentralizedIdentifiers {
 
 /**
  * A request that needs the user to visit another page before it can finish.
+ * Used by {@link AccountProviders} and {@link AuthorizationIssuers}.
  */
 export type Redirect = {
   /**
@@ -95,7 +93,7 @@ export interface AccountProviders {
 }
 
 /**
- * Obtain and revoke access to services from their issuer. A single grant can
+ * Obtain and revoke access to services from an issuer. A single grant can
  * cover several service endpoints that share an issuer.
  */
 export interface AuthorizationIssuers {
@@ -153,23 +151,18 @@ export interface AuthorizationIssuers {
  */
 export type StorageReadOptions = {
   /**
-   * Reject the read with `GraffitiErrorTooLarge` if the value exceeds this many bytes.
+   * Limit the size of the output in bytes. Values that exceed this return `GraffitiErrorTooLarge`.
    */
   maxBytes?: number;
   /**
-   * With `"default"`, a reader accepts a previous download or a cached miss.
-   * The previous bytes may still be available after deletion. This mode cannot
-   * establish that the key still exists.
-   * With `"no-cache"` or when omitted, check with the bucket for the current result.
-   * Concurrent reads may share work if each read's cache policy and byte
-   * limit are respected. Cache each eligible result individually, including
-   * results retrieved together. Eviction is allowed.
+   * Check the bucket for the current value. Defaults to true.
+   * If false, previously cached results may be returned.
    */
-  cache?: "default" | "no-cache";
+  refresh?: boolean;
 };
 
 /**
- * A storage bucket is a generic key value store.
+ * A storage bucket is a generic key-value store.
  *
  * Anyone who knows the bucket's endpoint and a key can {@link get | read}
  * the corresponding value. Writing, deleting and listing keys require
@@ -220,7 +213,7 @@ export interface StorageBuckets {
    * the presence of a value. Use {@link get} to check its contents.
    *
    * @returns True if a value is stored under the key, including an empty byte
-   *   string. Returns false only if the bucket confirms the key is absent.
+   *   string, and false if the key is absent.
    * @throws If the bucket cannot be checked.
    */
   has(
@@ -310,10 +303,8 @@ export interface InboxMessage {
    */
   payload: Uint8Array;
   /**
-   * Whether the inbox reported this message as pinned by the reader.
-   * This can lag behind a background pin or unpin. A fresh anonymous read
-   * reports false. A replay may omit this field because pins can change
-   * while the payload stays the same.
+   * Whether the message is pinned by the current reader,
+   * if known. This information may be stale.
    */
   pinnedByMe?: boolean;
 }
@@ -359,11 +350,6 @@ export interface Inboxes {
    * implementation, this matching may be lossy, and so inboxes may return
    * false positives. However, inboxes should not miss matches.
    *
-   * Resume with the same endpoint and token to receive only new arrivals
-   * since the cursor. Refreshing checks for arrivals. Previously returned
-   * messages may come from local history even if the inbox has since
-   * stopped retaining them.
-   *
    * A reader may see different `channels` or `allowed` fields than the index.
    * For example, suppose an object is posted to channels "A" and "B" and someone
    * queries `"channels": { "const": ["A"] }`. This schema will not match against
@@ -396,9 +382,8 @@ export interface Inboxes {
        */
       token?: string;
       /**
-       * Check the inbox for new arrivals, even if this query has run before.
-       * Defaults to true. Set to false to allow reuse of a completed query,
-       * including an empty result. A cache miss still queries the inbox.
+       * Check for new messages. Defaults to true.
+       * If false, cached results may be reused.
        */
       refresh?: boolean;
     },
@@ -425,13 +410,7 @@ export interface Inboxes {
 
   /**
    * Ask the inbox to keep a message available on this account's behalf.
-   * Resolves once the request is recorded locally. The inbox implementation
-   * applies it in the background and retries temporary failures. If local
-   * storage is unavailable, the request lasts only as long as this client.
-   * Retention is best effort. The message may already have expired.
-   *
-   * Repeated requests have the same effect as one. A subsequent unpin
-   * supersedes a pending pin for the same message and account.
+   * Retention is best effort. Repeated requests have the same effect as one.
    */
   pin(
     /** The endpoint of the inbox containing the message. */
@@ -443,11 +422,9 @@ export interface Inboxes {
   ): Promise<void>;
 
   /**
-   * Release this account's pin on a message. Other accounts' pins
-   * on the message are unaffected.
-   * Like {@link pin}, this records a request locally for best-effort
-   * background delivery. Unpinning a missing pin has no effect.
-   * The message can remain available after it is unpinned.
+   * Withdraw this account's request to retain the message.
+   * Other accounts' requests are unaffected.
+   * Like {@link pin}, unpinning is best effort and idempotent.
    */
   unpin(
     /** The endpoint of the inbox containing the message. */

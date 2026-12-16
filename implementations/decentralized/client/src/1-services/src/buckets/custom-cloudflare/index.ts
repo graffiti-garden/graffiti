@@ -117,7 +117,7 @@ export class StorageBuckets implements StorageBucketsAPI {
   async get(
     storageBucketEndpoint: string,
     key: string,
-    { maxBytes, cache }: StorageReadOptions = {},
+    { maxBytes, refresh = true }: StorageReadOptions = {},
   ): Promise<Uint8Array> {
     verifyHTTPSEndpoint(storageBucketEndpoint);
     // A key the worker cannot store must not invalidate a batch of other reads.
@@ -125,9 +125,9 @@ export class StorageBuckets implements StorageBucketsAPI {
       throw new GraffitiErrorNotFound("Value not found");
     // Share identical reads. A refresh must never join a request that can
     // reuse cached bytes, and each caller must keep its own byte limit.
-    const policy = `${cache ?? ""}:${maxBytes ?? ""}`;
+    const policy = `${refresh}:${maxBytes ?? ""}`;
     const url = valueUrl(storageBucketEndpoint, key);
-    if (cache === "default" && (this.misses.get(url) ?? 0) > Date.now())
+    if (!refresh && (this.misses.get(url) ?? 0) > Date.now())
       throw new GraffitiErrorNotFound("Value not found");
     let reads = this.inFlight.get(url);
     if (!reads) {
@@ -138,10 +138,11 @@ export class StorageBuckets implements StorageBucketsAPI {
     if (pending) return (await pending).slice();
 
     // Identical reads share the cache lookup as well as the download.
+    const options = { maxBytes, refresh };
     const read = this.downloads.read(
       url,
-      { maxBytes, cache },
-      () => this.download(storageBucketEndpoint, key, { maxBytes, cache }),
+      options,
+      () => this.download(storageBucketEndpoint, key, options),
       () => this.inFlight.get(url) === reads,
     );
     reads.set(policy, read);
@@ -154,7 +155,7 @@ export class StorageBuckets implements StorageBucketsAPI {
       // rebuild a deletion notice. Only remember misses for cacheable reads.
       if (error instanceof GraffitiErrorTooLarge) this.misses.delete(url);
       if (
-        cache === "default" &&
+        !refresh &&
         error instanceof GraffitiErrorNotFound &&
         this.inFlight.get(url) === reads
       ) {
@@ -170,7 +171,7 @@ export class StorageBuckets implements StorageBucketsAPI {
   }
 
   private download(endpoint: string, key: string, options: StorageReadOptions) {
-    const { maxBytes, cache } = options;
+    const { maxBytes, refresh = true } = options;
     if (
       maxBytes === undefined ||
       batchWidth(maxBytes) < 2 ||
@@ -180,11 +181,11 @@ export class StorageBuckets implements StorageBucketsAPI {
 
     // Cache misses can batch too. Keep refreshes separate and preserve
     // the caller's HTTP cache policy if we fall back to an individual GET.
-    const group = JSON.stringify([endpoint, maxBytes, cache]);
+    const group = JSON.stringify([endpoint, maxBytes, refresh]);
     const queue: BatchQueue = this.queues.get(group) ?? { requests: [] };
     const flush = () => {
       this.queues.delete(group);
-      void this.getBatch(endpoint, maxBytes, queue.requests, cache);
+      void this.getBatch(endpoint, maxBytes, queue.requests, refresh);
     };
     return new Promise<Uint8Array>((resolve, reject) => {
       queue.requests.push({ key, resolve, reject });
@@ -202,15 +203,15 @@ export class StorageBuckets implements StorageBucketsAPI {
     endpoint: string,
     maxBytes: number,
     requests: PendingGet[],
-    cache: StorageReadOptions["cache"],
+    refresh: boolean,
   ) {
     const getIndividually = () => {
       for (const { key, resolve, reject } of requests)
-        void this.getOne(endpoint, key, { maxBytes, cache }).then(resolve, reject);
+        void this.getOne(endpoint, key, { maxBytes, refresh }).then(resolve, reject);
     };
-    // has() uses a zero-byte limit without a cache policy. Even one such
+    // has() requests a fresh read with a zero-byte limit. Even one such
     // check can avoid downloading the value. Ordinary single reads use GET.
-    const checkingPresence = maxBytes === 0 && cache === undefined;
+    const checkingPresence = maxBytes === 0 && refresh;
     if (
       (requests.length === 1 && !checkingPresence) ||
       this.unsupportedBatchEndpoints.has(endpoint)
@@ -273,13 +274,13 @@ export class StorageBuckets implements StorageBucketsAPI {
   private async getOne(
     storageBucketEndpoint: string,
     key: string,
-    { maxBytes, cache }: StorageReadOptions = {},
+    { maxBytes, refresh = true }: StorageReadOptions,
   ): Promise<Uint8Array> {
     const url = valueUrl(storageBucketEndpoint, key);
     const response = await fetch(url, {
       // On older servers an existence check falls back to GET. Don't
       // replace previously cached bytes that may be needed for a tombstone.
-      cache: cache ?? (maxBytes === 0 ? "no-store" : "no-cache"),
+      cache: !refresh ? "default" : maxBytes === 0 ? "no-store" : "no-cache",
       // Small reads have the same deadline whether batched or sent alone.
       signal: maxBytes !== undefined && batchWidth(maxBytes) >= 2
         ? AbortSignal.timeout(VALIDATION_READ_TIMEOUT_MS) : undefined,

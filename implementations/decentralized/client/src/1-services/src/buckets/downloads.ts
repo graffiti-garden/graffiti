@@ -21,11 +21,11 @@ export class BucketDownloads {
 
   async read(
     url: string,
-    { maxBytes, cache }: StorageReadOptions,
+    { maxBytes, refresh = true }: StorageReadOptions,
     fetchBytes: () => Promise<Uint8Array>,
     isCurrent: () => boolean = () => true,
   ) {
-    if (cache === "default" && maxBytes !== 0) {
+    if (!refresh && maxBytes !== 0) {
       const previous = await (await this.values).get(url).catch(() => undefined);
       if (previous) {
         if (maxBytes !== undefined && previous.length > maxBytes)

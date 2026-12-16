@@ -84,6 +84,19 @@ test("a repeat request or replay does not send another successful pin", async ()
   expect(pin).toHaveBeenCalledExactlyOnceWith(endpoint, id, token);
 });
 
+test.each(["pin", "unpin"] as const)(
+  "accepts a %s request for an expired message without retrying it",
+  async (operation) => {
+    const service = setup();
+    const send = service[operation];
+    send.mockRejectedValue(new GraffitiErrorNotFound("expired"));
+
+    await service.inboxes[operation](endpoint, id, token);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(send).toHaveBeenCalledExactlyOnceWith(endpoint, id, token);
+  },
+);
+
 test("retries only transient failures without needing another read", async () => {
   const { inboxes, pin, unpin } = setup();
   pin

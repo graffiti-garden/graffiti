@@ -17,6 +17,30 @@ describe("Shared inbox pins", () => {
     other.token,
   );
 
+  test("fresh queries report each account's pins independently", async () => {
+    const adapter = new Inboxes();
+    const service = new InboxService(adapter);
+    const { object, payload } = message();
+    const endpoint = decentralizedSharedInbox;
+    const id = await service.send(endpoint, object, payload);
+    const pinnedBy = async (token: string) => {
+      const query = { url: object.url, schema: {} };
+      const entries = await Array.fromAsync(adapter.query(endpoint, query, { token }));
+      return entries.find((entry) => entry.messageId === id)?.pinnedByMe;
+    };
+
+    await service.pin(endpoint, id, owner.token);
+    await expect.poll(() => pinnedBy(owner.token)).toBe(true);
+    expect(await pinnedBy(other.token)).toBe(false);
+    await service.pin(endpoint, id, other.token);
+    await expect.poll(() => pinnedBy(other.token)).toBe(true);
+    await service.unpin(endpoint, id, owner.token);
+    await expect.poll(() => pinnedBy(owner.token)).toBe(false);
+    expect(await pinnedBy(other.token)).toBe(true);
+    await service.unpin(endpoint, id, other.token);
+    await expect.poll(() => pinnedBy(other.token)).toBe(false);
+  });
+
   test("Cloudflare permits public reads of its shared inbox only", async () => {
     const inboxes = new Inboxes();
     const { object, payload } = message();

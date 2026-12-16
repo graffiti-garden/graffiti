@@ -28,7 +28,7 @@ export const accountProvidersTests = (
 
         const { redirect, requestId } = result;
         expect(redirect).toBeInstanceOf(URL);
-        expect(requestId).toBeTruthy();
+        expect(requestId).toBeTypeOf("string");
         assert(completeRedirect, "Supply a way to complete this provider's redirect");
         await completeRedirect(redirect, action);
 

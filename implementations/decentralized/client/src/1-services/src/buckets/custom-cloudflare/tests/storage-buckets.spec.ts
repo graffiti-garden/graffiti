@@ -124,7 +124,7 @@ describe("Storage buckets", async () => {
     try {
       const read = () => storageBuckets.get(storageBucketEndpoint, key, {
         maxBytes: 3,
-        cache: "default",
+        refresh: false,
       });
       await expect(Promise.all([read(), read()])).resolves.toEqual([bytes, bytes]);
       expect(calls).toEqual([{ url, cache: "default", method: undefined }]);
@@ -213,9 +213,9 @@ describe("Storage buckets", async () => {
       try {
         const buckets = new StorageBuckets();
         await buckets.get(storageBucketEndpoint, "large", { maxBytes: 1024 * 1024 });
-        await buckets.get(storageBucketEndpoint, "media", { maxBytes: 1024 * 1024, cache: "default" });
+        await buckets.get(storageBucketEndpoint, "media", { maxBytes: 1024 * 1024, refresh: false });
         expect(timeout).not.toHaveBeenCalled();
-        await buckets.get(storageBucketEndpoint, "small", { maxBytes: 32 * 1024, cache: "default" });
+        await buckets.get(storageBucketEndpoint, "small", { maxBytes: 32 * 1024, refresh: false });
         expect(timeout).toHaveBeenCalledExactlyOnceWith(30_000);
       } finally { timeout.mockRestore(); }
     });
@@ -246,8 +246,12 @@ describe("Storage buckets", async () => {
         },
       });
       vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
-      expect(await storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: size, cache: "no-cache" }))
-        .toEqual(bytes);
+      const key = crypto.randomUUID();
+      const result = await storageBuckets.get(storageBucketEndpoint, key, {
+        maxBytes: size,
+        refresh: false,
+      });
+      expect(result).toEqual(bytes);
       expect(body.locked).toBe(false);
     });
 
@@ -305,7 +309,7 @@ describe("Storage buckets", async () => {
 
     await storageBuckets.put(storageBucketEndpoint, key, otherLarge, storageBucketToken);
     // A successful local overwrite invalidates the previous download.
-    expect(await storageBuckets.get(storageBucketEndpoint, key, { cache: "default" }))
+    expect(await storageBuckets.get(storageBucketEndpoint, key, { refresh: false }))
       .toEqual(otherLarge);
     expect(await storageBuckets.get(storageBucketEndpoint, key)).toEqual(otherLarge);
 

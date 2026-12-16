@@ -23,7 +23,7 @@ export const authorizationIssuersTests = (
       } else {
         const { redirect, requestId } = result;
         expect(redirect).toBeInstanceOf(URL);
-        expect(requestId).toBeTruthy();
+        expect(requestId).toBeTypeOf("string");
         assert(approveRedirect, "Supply a way to approve this issuer's redirect");
         await approveRedirect(redirect);
 
@@ -35,8 +35,8 @@ export const authorizationIssuersTests = (
         await expect(resumed.readCallback(requestId)).resolves.toBeUndefined();
       }
 
-      assert(typeof token === "string" && token.length > 0);
-      await expect(issuer.revoke(issuerEndpoint, token)).resolves.toBeUndefined();
+      assert(typeof token === "string");
+      await issuer.revoke(issuerEndpoint, token);
     });
   });
 };

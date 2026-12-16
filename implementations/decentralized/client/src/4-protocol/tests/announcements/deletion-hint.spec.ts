@@ -131,9 +131,12 @@ describe("Verified deletion hints", () => {
       });
       const found = await graffiti.get(object.url, {}, { refresh: true });
       expect(found.url).toBe(object.url);
-      expect(read).toHaveBeenLastCalledWith(serviceEndpoint, "key", {
-        maxBytes: bytes.byteLength,
-      });
+      expect(read).toHaveBeenLastCalledWith(
+        serviceEndpoint,
+        "key",
+        expect.objectContaining({ maxBytes: bytes.byteLength }),
+      );
+      expect(read.mock.lastCall?.[2]?.refresh).not.toBe(false);
     }
   });
 
@@ -720,9 +723,12 @@ describe("Verified deletion hints", () => {
     read.mockClear().mockResolvedValue(original.bytes);
     const retried = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
     expect(retried.entries).toEqual([{ object: original.object }]);
-    expect(read).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "rotated", {
-      maxBytes: original.bytes.byteLength,
-    });
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      bucketEndpoint,
+      "rotated",
+      expect.objectContaining({ maxBytes: original.bytes.byteLength }),
+    );
+    expect(read.mock.lastCall?.[2]?.refresh).not.toBe(false);
     read.mockClear();
     await expect(graffiti.get(original.object.url, {})).resolves.toEqual({
       ...original.object,
@@ -756,9 +762,12 @@ describe("Verified deletion hints", () => {
     read.mockResolvedValueOnce(new Uint8Array([0]));
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement("forged")]));
     const invalid = await collectDiscovery(graffiti.continueDiscover(missing.cursor));
-    expect(read).toHaveBeenLastCalledWith(bucketEndpoint, "forged", {
-      maxBytes: bytes.length,
-    });
+    expect(read).toHaveBeenLastCalledWith(
+      bucketEndpoint,
+      "forged",
+      expect.objectContaining({ maxBytes: bytes.length }),
+    );
+    expect(read.mock.lastCall?.[2]?.refresh).not.toBe(false);
     expect(invalid.entries.filter((item) => "object" in item)).toEqual([]);
     await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
@@ -767,9 +776,12 @@ describe("Verified deletion hints", () => {
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement("new")]));
     const moved = await collectDiscovery(graffiti.continueDiscover(invalid.cursor));
     expect(moved.entries).toEqual([{ object }]);
-    expect(read).toHaveBeenLastCalledWith(bucketEndpoint, "new", {
-      maxBytes: bytes.length,
-    });
+    expect(read).toHaveBeenLastCalledWith(
+      bucketEndpoint,
+      "new",
+      expect.objectContaining({ maxBytes: bytes.length }),
+    );
+    expect(read.mock.lastCall?.[2]?.refresh).not.toBe(false);
   });
 
   test("a false hint cannot delete an existing verified object", async () => {

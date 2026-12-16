@@ -437,9 +437,11 @@ test("discovers an object from its URL and bounded storage reference alone", asy
   const { graffiti, object, bytes, read } = await referenceOnlyInbox();
   const { entries } = await collectDiscovery(graffiti.discover<{}>([channel], {}));
   expect(entries).toEqual([{ object }]);
-  expect(read).toHaveBeenCalledWith(bucketEndpoint, "key", {
-    maxBytes: bytes.byteLength,
-  });
+  expect(read).toHaveBeenCalledWith(
+    bucketEndpoint,
+    "key",
+    expect.objectContaining({ maxBytes: bytes.byteLength }),
+  );
   expect((await graffiti.get<{}>(object.url, {})).value).toEqual(object.value);
   expect(read).toHaveBeenCalledTimes(1);
 
@@ -502,7 +504,7 @@ test("a small read skips a large record without losing it for a fresh query", as
   expect(read).toHaveBeenCalledTimes(2);
   expect(read).toHaveBeenLastCalledWith(bucketEndpoint, "large", {
     maxBytes: objectBytes.byteLength,
-    cache: "default",
+    refresh: false,
   });
 });
 
@@ -548,7 +550,11 @@ test("accepts channel matches in a different order with duplicates removed", asy
 test("rejects a bucket response larger than the size in the reference", async () => {
   const { graffiti, read } = await referenceOnlyInbox(1);
   const { entries } = await collectDiscovery(graffiti.discover<{}>([channel], {}));
-  expect(read).toHaveBeenCalledWith(bucketEndpoint, "key", { maxBytes: 1 });
+  expect(read).toHaveBeenCalledWith(
+    bucketEndpoint,
+    "key",
+    expect.objectContaining({ maxBytes: 1 }),
+  );
   expect(entries).toEqual([
     {
       error: expect.objectContaining({

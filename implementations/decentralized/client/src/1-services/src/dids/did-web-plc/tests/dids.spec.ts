@@ -30,7 +30,7 @@ describe("did:web and did:plc", () => {
   decentralizedIdentifiersTests(
     () => new DecentralizedIdentifiers(),
     identifiers,
-    "did:web:missing.example",
+    ["did:invalid:12345", "did:web:missing.example"],
   );
 });
 

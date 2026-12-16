@@ -262,7 +262,13 @@ export class Protocol implements Graffiti {
 
   /** Get an actor's bucket, which establishes authorship */
   async bucketFor(actor: string) {
-    const document = await this.dids.resolve(actor);
+    // A failed DID lookup tells us nothing about the contents of the bucket.
+    let document;
+    try {
+      document = await this.dids.resolve(actor);
+    } catch (cause) {
+      throw new Error(`Could not resolve ${actor}`, { cause });
+    }
     const endpoint = extractStorageBucketFromDID(document)?.serviceEndpoint;
     if (typeof endpoint !== "string")
       throw new Error(`Actor ${actor} has no valid storage bucket endpoint`);
@@ -671,7 +677,7 @@ export class Protocol implements Graffiti {
     /** The actor reading the announcement, if signed in. */
     recipient: string | null,
     /** Reuse a prior download only when this reader verified the announcement. */
-    cache?: Services.StorageReadOptions["cache"],
+    { refresh = true } = {},
   ) {
     const { actor: author, contentAddress, record } = decoded;
 
@@ -693,7 +699,7 @@ export class Protocol implements Graffiti {
     // asserts an object's validity - no signing keys or anything
     const objectBytes = await this.buckets.get(bucket, record.storageBucketKey, {
       maxBytes: record.size,
-      cache,
+      refresh,
     });
 
     // Keep DID and bucket errors separate from invalid announcements.
@@ -821,11 +827,9 @@ export class Protocol implements Graffiti {
     const { canUseCachedBytes, wasVerified } = entry;
     let verifiedRecord: Awaited<ReturnType<Protocol["verifyAnnouncement"]>>;
     try {
-      verifiedRecord = await this.verifyAnnouncement(
-        decoded,
-        recipient,
-        canUseCachedBytes ? "default" : undefined,
-      );
+      verifiedRecord = await this.verifyAnnouncement(decoded, recipient, {
+        refresh: !canUseCachedBytes,
+      });
     } catch (cause) {
       return handleReadFailure(cause, entry, isUrlLookup);
     }
@@ -1045,8 +1049,10 @@ export class Protocol implements Graffiti {
     }
     if (!hint.checkBucket && !mentions(currentKey)) return;
 
-    // A key can become valid after an earlier miss. Only a fresh 404
-    // lets us skip checking the current contents of the bucket.
+    // A cached miss is enough to retire a previously verified key. We don't
+    // expect that same key to come back, so there's no need to recheck it.
+    // Rotation announces a different key, which we verify with a fresh read.
+    // An inbox hint alone still requires checking the bucket.
     const { actor } = this.objectUrlEncoder.decode(url);
     if (!hint.missing.has(currentKey)) {
       // Only probe a key this reader knows. A confirmed 404 applies to every reader.
@@ -1305,11 +1311,9 @@ export class Protocol implements Graffiti {
     if (decoded.record.size > recordSizeLimit(query)) return;
     // The bucket may still have the last download. Verify the bytes to
     // reconstruct the original view without reviving the deleted key.
-    const verifiedRecord = await this.verifyAnnouncement(
-      decoded,
-      recipient,
-      "default",
-    ).catch(() => undefined);
+    const verifiedRecord = await this.verifyAnnouncement(decoded, recipient, {
+      refresh: false,
+    }).catch(() => undefined);
     if (!verifiedRecord)
       throw new GraffitiErrorCursorExpired("Missing value of deleted object");
 

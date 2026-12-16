@@ -166,9 +166,7 @@ describe("record preparation and announcement verification", async () => {
     expect(protocol.buckets.get).toHaveBeenCalledWith(
       bucketEndpoint,
       record.storageBucketKey,
-      {
-        maxBytes: record.size,
-      },
+      expect.objectContaining({ maxBytes: record.size }),
     );
   });
 

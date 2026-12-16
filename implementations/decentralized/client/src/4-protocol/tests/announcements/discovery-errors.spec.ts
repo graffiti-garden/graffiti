@@ -526,15 +526,18 @@ describe("Discovery object errors", () => {
     expect(read).toHaveBeenCalledTimes(3);
   });
 
-  test.each(["DID lookup", "missing service"])(
-    "does not cache a failed %s as a deletion",
-    async (failure) => {
+  test.each([
+    { problem: "a DID outage", error: new Error("Resolver offline") },
+    { problem: "a missing DID", error: new GraffitiErrorNotFound("DID not found") },
+    { problem: "a missing storage service", error: undefined },
+  ])(
+    "does not mistake $problem for a deletion",
+    async ({ error }) => {
       const graffiti = new ValidationGraffiti();
       const { object, message, bytes } = await graffiti.announcement("object");
       serveMessages(graffiti, [message]);
       const resolve = vi.mocked(graffiti.services.dids.resolve);
-      if (failure === "DID lookup")
-        resolve.mockRejectedValueOnce(new Error("Resolver offline"));
+      if (error) resolve.mockRejectedValueOnce(error);
       else resolve.mockResolvedValueOnce({ id: actor });
       mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(bytes);
 
@@ -713,10 +716,15 @@ describe("Discovery object errors", () => {
 
       graffiti.inboxes.query.mockImplementation(() => inboxStream([]));
       const failure = new TypeError(`${service} offline`);
-      if (service === "DID")
+      if (service === "DID") {
         vi.mocked(graffiti.dids.resolve).mockRejectedValueOnce(failure);
-      else read.mockRejectedValueOnce(failure);
-      await expect(graffiti.get(object.url, {})).rejects.toBe(failure);
+        await expect(graffiti.get(object.url, {})).rejects.toMatchObject({
+          cause: failure,
+        });
+      } else {
+        read.mockRejectedValueOnce(failure);
+        await expect(graffiti.get(object.url, {})).rejects.toBe(failure);
+      }
 
       // A temporary failure leaves the verified key available for another read.
       graffiti.inboxes.query.mockClear();

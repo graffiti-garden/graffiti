@@ -60,7 +60,7 @@ test.each([cutoff, cutoff + 1])(
     expect(await graffiti.get(object.url, {})).toEqual(visible);
     const [stored] = await caches("verified-readers").values();
     expect(stored).toBe(true);
-    expect(read.mock.calls[0][2]?.cache).not.toBe("default");
+    expect(read.mock.calls[0][2]?.refresh).not.toBe(false);
 
     const reopened = new ValidationGraffiti();
     serveMessages(reopened, []);
@@ -72,7 +72,7 @@ test.each([cutoff, cutoff + 1])(
     if (size > cutoff) {
       expect(download).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "file", {
         maxBytes: size,
-        cache: "default",
+        refresh: false,
       });
     } else expect(download).not.toHaveBeenCalled();
   },
@@ -112,7 +112,7 @@ test("a cached lookup uses just the current verified key even after inbox histor
   expect(has).not.toHaveBeenCalled();
   expect(read).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "other", {
     maxBytes: objectBytes.length,
-    cache: "default",
+    refresh: false,
   });
 });
 
@@ -191,7 +191,7 @@ test("a confirmed miss on a cacheable read retires the key without a second read
     GraffitiErrorNotFound,
   );
   expect(read).toHaveBeenCalledOnce();
-  expect(read.mock.calls[0][2]?.cache).toBe("default");
+  expect(read.mock.calls[0][2]?.refresh).toBe(false);
 });
 
 test("a false deletion hint needs no download of a large value", async () => {
@@ -214,13 +214,13 @@ test("a replay checks the bucket bytes against the URL, and refresh checks avail
     GraffitiErrorNotFound,
   );
   read.mockImplementation(async (_, __, options) => {
-    if (options?.cache === "default") return objectBytes;
+    if (options?.refresh === false) return objectBytes;
     throw new GraffitiErrorNotFound();
   });
   await expect(graffiti.get(object.url, {}, { refresh: true })).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
   );
-  expect(read.mock.calls.at(-1)?.[2]?.cache).not.toBe("default");
+  expect(read.mock.calls.at(-1)?.[2]?.refresh).not.toBe(false);
   // A stale browser response cannot revive a confirmed deletion.
   await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
@@ -236,7 +236,7 @@ test.each(["available", "evicted", "replaced"])(
     expect(initial.entries).toEqual([{ object: visible }]);
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
     read.mockImplementation(async (_, __, options) => {
-      if (options?.cache === "default") {
+      if (options?.refresh === false) {
         if (status === "available") return objectBytes;
         if (status === "replaced") return Uint8Array.of(1);
       }
@@ -273,7 +273,7 @@ test("independent bucket reads work without caching or request sharing", async (
   const other = { ...message, messageId: "second" };
   serveMessages(graffiti, [message, other]);
   // This bucket always returns a separate copy of the current value. Even
-  // cache: "default" has to go to storage, including after deletion.
+  // Even with refresh: false it goes to storage, including after deletion.
   let live = true;
   read.mockImplementation(async () => {
     if (!live) throw new GraffitiErrorNotFound();

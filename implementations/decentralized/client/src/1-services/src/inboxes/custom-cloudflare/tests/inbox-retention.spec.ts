@@ -147,16 +147,16 @@ describe("Inbox retention", () => {
       tags: [tag], schema: { properties: { value: { properties: { data } } } },
     }, owner.token);
     const { results } = await matching(GraffitiBytesJSONSchema);
-    expect(results.map(result => result.messageId)).toEqual([emptyBytes, bytes]);
+    expect(results.map(result => result.messageId).sort()).toEqual([emptyBytes, bytes].sort());
     const exported = (await Array.fromAsync(inboxes.export(owner.inboxEndpoint, owner.token)))
       .find(result => result.messageId === bytes);
     assert(exported);
     expect(exported).not.toHaveProperty("index");
-    for (const entry of [results[1], exported]) {
+    for (const entry of [...results, exported]) {
       expect(entry.payload).toEqual(new Uint8Array());
     }
     const records = await matching({ not: GraffitiBytesJSONSchema });
-    expect(records.results.map(result => result.messageId)).toEqual([emptyRecord, record]);
+    expect(records.results.map(result => result.messageId).sort()).toEqual([emptyRecord, record].sort());
   });
 
   test("expires only old unpinned shared entries; preserves personal and recent entries", async () => {
@@ -182,7 +182,8 @@ describe("Inbox retention", () => {
     for (const id of ids.slice(0, 3)) await db.prepare("UPDATE inbox_messages SET created_at = ? WHERE message_id = ?")
       .bind(0, id).run();
     const tags = [...shared.tags, ...pinned.tags, ...recent.tags];
-    expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.messageId)).toEqual([ids[1], ids[3]]);
+    const retained = await query(decentralizedSharedInbox, { tags, schema: {} });
+    expect(retained.results.map(m => m.messageId).sort()).toEqual([ids[1], ids[3]].sort());
     expect((await query(owner.inboxEndpoint, { tags: personal.tags, schema: {} }, owner.token)).results.map((m) => m.messageId)).toEqual([ids[2]]);
     // An expired entry cannot be rescued by a late pin, even before physical GC.
     // An expired entry does not prevent a concurrent live entry from being pinned.

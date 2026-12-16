@@ -4,7 +4,7 @@ import type { RetryQueue } from "./retry.js";
 
 const MAX_CONCURRENT_CHECKS = 32;
 
-/** A fresh 404 proves absence. A replay can only tell us which key to check. */
+/** A bucket miss rules out one key. A replay only tells us which key to check. */
 export interface DeletionHint {
   url: string;
   origin: string;
@@ -78,7 +78,7 @@ export class DeletionChecks {
       const evidence = this.take(url)!;
       const { origin } = evidence;
 
-      // Repeated hints must wait, but a fresh 404 on the current key
+      // Repeated hints must wait, but a bucket miss on the current key
       // can settle the question without another trip to the bucket.
       const waiting = retries.pending.has(url);
       if (waiting) {

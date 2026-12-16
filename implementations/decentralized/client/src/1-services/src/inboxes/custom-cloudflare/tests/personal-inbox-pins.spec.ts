@@ -12,6 +12,24 @@ describe("Personal inbox pins", () => {
 
   personalInboxTests(() => new InboxService(new Inboxes()), owner.inboxEndpoint, owner.token);
 
+  test("export reflects repeated pin and unpin requests", async () => {
+    const service = new InboxService(adapter);
+    const endpoint = owner.inboxEndpoint;
+    const id = await send(endpoint);
+    const pinned = async () => {
+      const messages = await Array.fromAsync(service.export(endpoint, owner.token));
+      return messages.find((entry) => entry.messageId === id)?.pinnedByMe;
+    };
+
+    expect(await pinned()).toBe(false);
+    await service.pin(endpoint, id, owner.token);
+    await service.pin(endpoint, id, owner.token);
+    await expect.poll(pinned).toBe(true);
+    await service.unpin(endpoint, id, owner.token);
+    await service.unpin(endpoint, id, owner.token);
+    await expect.poll(pinned).toBe(false);
+  });
+
   test("export preserves channel lookup across serialization and a fresh adapter", async () => {
     const channel = crypto.randomUUID();
     const { object, payload } = message();

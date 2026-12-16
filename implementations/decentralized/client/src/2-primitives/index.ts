@@ -156,8 +156,7 @@ export interface PersonalChannelMasks {
   /**
    * Derive a stable lookup identifier for a channel in one actor's personal inbox.
    * A sender and reader who know the channel can compute the same identifier
-   * across devices and inbox providers. Repeated channels are linkable for
-   * that actor, and anyone who knows the actor can test channel guesses.
+   * across devices and inbox providers.
    *
    * @returns The masked channel bytes, including the method identifier,
    * to encode for sending and querying.

@@ -32,13 +32,13 @@ export const storageBucketsTests = (
 
     it("a fresh read sees a write after a cacheable miss", async () => {
       const key = crypto.randomUUID();
-      await expect(buckets.get(endpoint, key, { cache: "default" })).rejects.toThrow(
+      await expect(buckets.get(endpoint, key, { refresh: false })).rejects.toThrow(
         GraffitiErrorNotFound,
       );
       const bytes = Uint8Array.of(42);
       await buckets.put(endpoint, key, bytes, token);
       try {
-        expect(await buckets.get(endpoint, key, { cache: "no-cache" })).toEqual(bytes);
+        expect(await buckets.get(endpoint, key, { refresh: true })).toEqual(bytes);
       } finally {
         await buckets.delete(endpoint, key, token);
       }
@@ -76,7 +76,7 @@ export const storageBucketsTests = (
       await buckets.put(endpoint, key, Uint8Array.of(1), token);
       try {
         const entries = await Array.fromAsync(buckets.export(endpoint, token));
-        expect(entries).toContainEqual({ key });
+        expect(entries.map((entry) => entry.key)).toContain(key);
       } finally {
         await buckets.delete(endpoint, key, token);
       }

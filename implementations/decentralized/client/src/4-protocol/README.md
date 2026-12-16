@@ -77,7 +77,7 @@ Concurrent discoveries can share bucket downloads while advancing independently.
 
 The protocol passes the inbox cursor back unchanged. It keeps the original announcement bytes in its own receipt so a URL lookup, a pending bucket read or a deletion check can use them even after the service drops the message. A missing inbox cursor still requires restarting discovery.
 
-The protocol can issue independent reads of the same key. Sharing those requests is optional. A bucket must honor each read's byte limit and freshness policy. `cache: "default"` permits cached bytes and cached misses. The Cloudflare adapter keeps at most 256 such misses for one minute. A fresh read bypasses that cache. Presence checks leave cached bytes available for a tombstone.
+The protocol can issue independent reads of the same key. Sharing those requests is optional. A bucket must honor each read's byte limit and freshness policy. Bucket reads are fresh by default. `refresh: false` permits cached bytes and cached misses. The protocol always checks a new announcement against fresh storage. A miss on a previously verified key can retire it without another request. Key rotation uses a different key. Presence checks leave cached bytes available for a tombstone.
 
 Test HTTP request counts and wire formats with the service implementation. Protocol tests can check when a service call is necessary, which objects a reader sees and how a query recovers from failure.
 

@@ -1,11 +1,10 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import type { DecentralizedIdentifiers } from "../index.js";
 
 export const decentralizedIdentifiersTests = (
   useDecentralizedIdentifiers: () => DecentralizedIdentifiers,
   identifiers: readonly string[],
-  missing: string,
+  unresolvable: readonly string[],
 ) => {
   describe.concurrent("Decentralized identifiers", () => {
     let dids: DecentralizedIdentifiers;
@@ -17,12 +16,10 @@ export const decentralizedIdentifiersTests = (
       expect((await dids.resolve(did)).id).toBe(did);
     });
 
-    it.each(["did:invalid:12345", missing])(
+    it.each(unresolvable)(
       "reports an unresolved DID as a resolution failure (%s)",
       async (did) => {
-        const lookup = dids.resolve(did);
-        await expect(lookup).rejects.toBeInstanceOf(Error);
-        await expect(lookup).rejects.not.toBeInstanceOf(GraffitiErrorNotFound);
+        await expect(dids.resolve(did)).rejects.toThrow();
       },
     );
   });

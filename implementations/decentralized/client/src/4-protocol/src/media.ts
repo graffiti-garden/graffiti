@@ -128,7 +128,7 @@ export class Media {
 
     const data = await this.protocol.buckets.get(storageBucketEndpoint, key, {
       maxBytes: size,
-      cache: refresh ? "no-cache" : "default",
+      refresh,
     });
 
     const blob = new Blob([data.slice()], { type });
