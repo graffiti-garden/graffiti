@@ -10,7 +10,7 @@
                 Log in to Graffiti
             </h1>
             <h1 v-else-if="isTrustedDataGuard && hasUnauthorizedRequestedScope">
-                Choose a Graffiti account
+                Connect an account with access
             </h1>
             <h1 v-else-if="isTrustedDataGuard">Could not connect to Graffiti</h1>
             <h1 v-else>
@@ -44,23 +44,6 @@
                     <Login class="secondary account-login">
                         Log in with another account
                     </Login>
-
-                    <template v-if="accountOptions.length">
-                        <p class="account-or">or</p>
-                        <ul class="account-handles">
-                            <li
-                                v-for="account in accountOptions"
-                                :key="account.id"
-                            >
-                                <button
-                                    :disabled="!account.did"
-                                    @click="handleSelectActor(account.did)"
-                                >
-                                    Continue as <code>{{ account.handle }}</code>
-                                </button>
-                            </li>
-                        </ul>
-                    </template>
 
                     <button class="secondary" @click="handleDeny">
                         Cancel
@@ -197,7 +180,6 @@ const userServiceEndpoints = ref<Array<string> | null | undefined>(undefined);
 const approving = ref(false);
 const approvalError = ref<string | null>(null);
 const endpointToActorName = ref(new Map<string, string>());
-const accountOptions = ref<Array<{ id: number; handle: string; did?: string }>>([]);
 
 async function serviceEndpointsForAccount(accountId: number) {
     const headers = { "X-Graffiti-Account": String(accountId) };
@@ -249,27 +231,11 @@ async function loadActorNames(accountId: number) {
     }
 }
 
-async function loadAccountOptions(accountId: number) {
-    const options = await Promise.all(
-        (accounts.value ?? []).map(async (account) => {
-            let did: string | undefined;
-            try {
-                did = (await actorsForAccount(account.id))[0]?.did;
-            } catch (error) {
-                console.error(error);
-            }
-            return { id: account.id, handle: accountHandle(account), did };
-        }),
-    );
-    if (selectedAccount.value === accountId) accountOptions.value = options;
-}
-
 async function loadUserServiceEndpoints() {
     const accountId = selectedAccount.value;
     if (accountId === undefined) return;
     userServiceEndpoints.value = undefined;
     endpointToActorName.value = new Map();
-    accountOptions.value = [];
 
     try {
         const serviceEndpoints = await serviceEndpointsForAccount(accountId);
@@ -300,10 +266,7 @@ async function loadUserServiceEndpoints() {
 
         if (selectedAccount.value !== accountId) return;
         userServiceEndpoints.value = serviceEndpoints;
-        // Actor details are only needed for display, not for checking access.
-        if (lacksRequestedService) {
-            void loadAccountOptions(accountId);
-        } else {
+        if (!lacksRequestedService) {
             void loadActorNames(accountId);
             if (isTrustedDataGuard && !autoApprovalAttempted) {
                 autoApprovalAttempted = true;
@@ -391,20 +354,10 @@ watch(
         } else {
             userServiceEndpoints.value = undefined;
             endpointToActorName.value = new Map();
-            accountOptions.value = [];
         }
     },
     { immediate: true },
 );
-
-function handleSelectActor(actorDid: string | undefined) {
-    if (!actorDid) return;
-    if (!redirectUriObject) return router.replace("/");
-    const redirectUrl = new URL(redirectUriObject.toString());
-    redirectUrl.searchParams.set("actor", encodeURIComponent(actorDid));
-    if (state) redirectUrl.searchParams.set("state", state);
-    window.location.replace(redirectUrl.toString());
-}
 
 async function handleApprove() {
     if (!redirectUriObject) return router.replace("/");
@@ -491,8 +444,7 @@ function handleDeny() {
     }
 }
 
-.account-login,
-.account-or {
+.account-login {
     margin: 0;
 }
 
@@ -532,24 +484,5 @@ function handleDeny() {
 
 .requested-scopes summary:hover {
     color: var(--pico-color);
-}
-
-.account-handles {
-    width: 100%;
-    text-align: left;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-}
-
-.account-handles li,
-.account-handles button {
-    margin: 0;
-}
-
-.account-handles li {
-    list-style: none;
 }
 </style>

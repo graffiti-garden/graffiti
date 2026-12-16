@@ -44,8 +44,9 @@
                 />
             </label>
 
-            <output id="handle-status" role="status" aria-live="polite">
-                <span v-if="availabilityStatus === 'checking'">
+            <output id="handle-status" role="status" aria-live="polite" :class="{ error: errorStatus }">
+                <span v-if="errorStatus">{{ errorStatus }}</span>
+                <span v-else-if="availabilityStatus === 'checking'">
                     Checking availability…
                 </span>
                 <span v-else-if="availabilityStatus === 'available'">
@@ -53,9 +54,6 @@
                 </span>
                 <span v-else-if="availabilityStatus === 'unavailable'">
                     Handle Not Available
-                </span>
-                <span v-else-if="availabilityStatus === 'error'">
-                    {{ errorStatus }}
                 </span>
             </output>
         </div>
@@ -127,6 +125,7 @@ let requestSeq = 0;
 watch(
     localName,
     (newLocalName) => {
+        errorStatus.value = null;
         props.onInput?.(newLocalName);
         const normalizedName = newLocalName.toLowerCase();
         if (normalizedName !== newLocalName) {
@@ -164,19 +163,21 @@ async function checkHandleAvailability(localName: string, mySeq: number) {
         if (mySeq !== requestSeq) return;
         availabilityStatus.value = available ? "available" : "unavailable";
     } catch (error) {
+        if (mySeq !== requestSeq) return;
         availabilityStatus.value = "error";
         errorStatus.value = String(error);
     }
 }
 
 async function registerHandle() {
+    errorStatus.value = null;
     registering.value = true;
     const name = localName.value;
     try {
         if ((await props.onRegister(name)) === false) return;
         registered.value = true;
     } catch (error) {
-        alert(error);
+        errorStatus.value = error instanceof Error ? error.message : String(error);
     } finally {
         registering.value = false;
     }
@@ -285,7 +286,7 @@ output {
 }
 
 /* Make error text read as error, but keep it subtle */
-.handle-control[data-status="error"] + output,
+output.error,
 .handle-control[data-status="unavailable"] + output {
     color: var(--pico-del-color);
 }

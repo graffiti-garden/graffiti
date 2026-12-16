@@ -1,4 +1,5 @@
 import * as esbuild from "esbuild";
+import { glob } from "node:fs/promises";
 
 await esbuild.build({
   entryPoints: ["src/index.ts"],
@@ -11,9 +12,13 @@ await esbuild.build({
   outdir: "dist/browser",
 });
 
+const entryPoints = await Array.fromAsync(glob("src/**/*.ts", {
+  exclude: ["**/tests/**", "**/*.spec.ts"],
+}));
+
 for (const format of ["esm", "cjs"] as const) {
   await esbuild.build({
-    entryPoints: ["src/**/*"],
+    entryPoints,
     platform: "neutral",
     sourcemap: true,
     format,

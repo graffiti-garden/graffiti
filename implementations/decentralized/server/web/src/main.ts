@@ -51,9 +51,10 @@ const routes = [
     meta: { title: "Add account" },
   },
   {
-    path: "/forgot-handle",
-    component: () => import("./auth/ForgotHandle.vue"),
-    meta: { title: "Forgot your handle?" },
+    path: "/choose",
+    alias: "/forgot-handle",
+    component: () => import("./auth/ChooseAccount.vue"),
+    meta: { title: "Choose a Graffiti account" },
   },
   {
     path: "/oauth",
