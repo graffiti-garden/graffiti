@@ -25,7 +25,7 @@ export const inboxTests = (
         },
       } as const;
 
-      // Inboxes can return extra candidates. Every true match must be present.
+      // The inbox may approximate the schema but must include every match.
       for (const query of [
         { url: index.url, schema: {} },
         { channels: [crypto.randomUUID(), channel], schema: {} },
@@ -40,6 +40,22 @@ export const inboxTests = (
           expect(match.pinnedByMe).toBeTypeOf("boolean");
         }
       }
+    });
+
+    it("distinguishes a post's URL from a channel named after it", async () => {
+      const post = randomIndex();
+      const reply = { ...randomIndex(), channels: [post.url] };
+      const postId = await inboxes.send(endpoint, post, Uint8Array.of(1));
+      const replyId = await inboxes.send(endpoint, reply, Uint8Array.of(2));
+
+      const byUrl = await Array.fromAsync(
+        inboxes.query(endpoint, { url: post.url, schema: {} }, { token }),
+      );
+      const byChannel = await Array.fromAsync(
+        inboxes.query(endpoint, { channels: [post.url], schema: {} }, { token }),
+      );
+      expect(new Set(byUrl.map((item) => item.messageId))).toEqual(new Set([postId]));
+      expect(new Set(byChannel.map((item) => item.messageId))).toEqual(new Set([replyId]));
     });
 
     it("accepts repeated pin and unpin requests for the same message", async () => {
@@ -63,12 +79,14 @@ export const inboxTests = (
         if (first !== undefined)
           expect(initial.messages.map((item) => item.messageId)).toContain(first);
 
+        const unrelated = await inboxes.send(endpoint, randomIndex(), Uint8Array.of(0));
         const second = await inboxes.send(endpoint, index, Uint8Array.of(43));
         const next = await readMessages(
           inboxes.query(endpoint, { cursor: initial.cursor }, { token }),
         );
-        if (first !== undefined)
-          expect(next.messages.map((item) => item.messageId)).not.toContain(first);
+        const ids = next.messages.map((item) => item.messageId);
+        expect(ids).not.toContain(unrelated);
+        if (first !== undefined) expect(ids).not.toContain(first);
         expect(next.messages).toContainEqual(
           expect.objectContaining({ messageId: second, payload: Uint8Array.of(43) }),
         );

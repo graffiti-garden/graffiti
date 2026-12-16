@@ -571,7 +571,7 @@ test("checks requested channels against the bucket on first discovery and on cac
   // This inbox returns the same reference for every query, with no routing tags or channel names.
   const discover = async (channels: string[]) =>
     (await collectDiscovery(graffiti.discover<{}>(channels, {}))).entries;
-  // Nonmatching channels are valid false positives from a coarse index.
+  // A sender can index a reference under a channel the author never attested.
   expect(await discover(["unrelated"])).toEqual([]);
   expect(await discover(["unrelated", channel])).toEqual([{ object }]);
   expect(await discover(["unrelated"])).toEqual([]);
@@ -632,13 +632,12 @@ test.each([true, false])(
     expect((await discover(onlyOne)).entries).toEqual([
       { error: expect.any(Error), origin: inboxEndpoint },
     ]);
-    expect(graffiti.inboxes.pin).not.toHaveBeenCalled();
-    expect((await discover({})).entries).toEqual([{ object }]);
     expect(graffiti.inboxes.pin).toHaveBeenCalledExactlyOnceWith(
       inboxEndpoint,
       "whole",
       "session-token",
     );
+    expect((await discover({})).entries).toEqual([{ object }]);
     await expect(graffiti.get(object.url, {}, { actor })).resolves.toEqual(object);
     await expect(
       graffiti.get(object.url, {}, { session: { actor }, refresh: true }),
@@ -845,7 +844,11 @@ test("all channels with a single ticket cannot narrow the author's allowed list"
     graffiti.discover([channel], schema, { actor }),
   );
   expect(result.entries).toEqual([{ error: expect.any(Error), origin: inboxEndpoint }]);
-  expect(graffiti.inboxes.pin).not.toHaveBeenCalled();
+  expect(graffiti.inboxes.pin).toHaveBeenCalledExactlyOnceWith(
+    inboxEndpoint,
+    "all",
+    "session-token",
+  );
 });
 
 test("a recipient's copy sent back to the author cannot block the original", async () => {
@@ -930,7 +933,11 @@ test("a late shared copy cannot narrow the author's view from an earlier poll", 
     graffiti.continueDiscover(first.cursor, { actor }),
   );
   expect(next.entries).toEqual([]);
-  expect(graffiti.inboxes.pin).not.toHaveBeenCalled();
+  expect(graffiti.inboxes.pin).toHaveBeenCalledExactlyOnceWith(
+    inboxEndpoint,
+    message.messageId,
+    "session-token",
+  );
 
   // Replay the same history with a schema that does match the author's view.
   const fresh = graffiti.discover(

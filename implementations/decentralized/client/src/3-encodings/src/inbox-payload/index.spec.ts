@@ -8,6 +8,11 @@ inboxPayloadEncoderTests(() => new InboxPayloadEncoder(), method);
 
 const inboxPayloads = new InboxPayloadEncoder();
 
+test("round-trips a zero size even though a framed record needs at least one byte", () => {
+  const payload = { objectUrl: "url", record: { storageBucketKey: "key", size: 0 } };
+  expect(inboxPayloads.decode(inboxPayloads.encode(method, payload))).toEqual(payload);
+});
+
 test("encodes a deletion as just the URL", () => {
   expect(inboxPayloads.encode(method, { objectUrl: "u" })).toEqual(
     Uint8Array.of(1, ...encode({ u: "u" })),

@@ -6,6 +6,16 @@ objectUrlEncoderTests(() => new ObjectUrlEncoder());
 
 const objectUrls = new ObjectUrlEncoder();
 
+test.each([
+  "did:example:a!b~c",
+  "did:example:alice/room?name=a%20b",
+  "did:example:someone👻",
+])("round-trips arbitrary escaped components (%s)", (actor) => {
+  const contentAddress = "address:/!~%#😀";
+  const url = objectUrls.encode(actor, contentAddress);
+  expect(objectUrls.decode(url)).toEqual({ actor, contentAddress });
+});
+
 test("escapes reserved characters in both parts of a Graffiti URL", () => {
   const actor = "did:web:example.com/!~?name=a";
   const contentAddress = "content#encoded!~";

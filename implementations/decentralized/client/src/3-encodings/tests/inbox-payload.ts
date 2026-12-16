@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { assert, beforeAll, describe, expect, it } from "vitest";
 import type { InboxPayload, InboxPayloadEncoder } from "../index.js";
 
 const objectUrl = "graffiti:actor:address";
@@ -7,14 +7,13 @@ const ticket = Uint8Array.of(0, 255);
 
 const examples: Record<string, InboxPayload> = {
   "a deletion hint": { objectUrl },
-  "a zero-byte reference": { objectUrl, record: { ...record, size: 0 } },
   "an empty channel list and public audience": {
     objectUrl,
     record: { ...record, channels: [], allowed: null },
   },
   "a record kind and its channels": {
     objectUrl,
-    record: { ...record, channels: ["a", "b"], kind: "object" },
+    record: { ...record, channels: ["b", "a"], kind: "object" },
   },
   "a private object without recipients": {
     objectUrl,
@@ -52,7 +51,19 @@ export const inboxPayloadEncoderTests = (
 
     it.each(Object.entries(examples))("round-trips %s", (_description, payload) => {
       const bytes = inbox.encode(method, payload);
-      expect(useInboxPayloadEncoder().decode(bytes)).toEqual(payload);
+      const decoded = useInboxPayloadEncoder().decode(bytes);
+      expect(decoded.objectUrl).toBe(payload.objectUrl);
+      if (!payload.record) {
+        expect(decoded.record).toBeUndefined();
+        return;
+      }
+
+      // Channels are a set. Tickets must stay in attestation order.
+      assert(decoded.record);
+      const { channels, ...expected } = payload.record;
+      const { channels: disclosed, ...actual } = decoded.record;
+      expect(new Set(disclosed)).toEqual(new Set(channels));
+      expect(actual).toEqual(expected);
     });
 
     it("requires a nonnegative safe integer size on stored references", () => {

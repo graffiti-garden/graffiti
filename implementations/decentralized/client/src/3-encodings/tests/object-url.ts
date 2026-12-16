@@ -8,19 +8,14 @@ export const objectUrlEncoderTests = (useObjectUrlEncoder: () => ObjectUrlEncode
       urls = useObjectUrlEncoder();
     });
 
-    it.each([
-      "did:example:alice",
-      "did:example:a!b~c",
-      "did:example:alice/room?name=a%20b",
-      "did:example:someone👻",
-    ])("round-trips an actor and content address (%s)", (actor) => {
-      const contentAddress = "address:/!~%#😀";
-      const url = urls.encode(actor, contentAddress);
-      expect(useObjectUrlEncoder().decode(url)).toEqual({
-        actor,
-        contentAddress,
-      });
-    });
+    it.each(["did:example:alice", "did:web:example.org%3A8443:alice"])(
+      "round-trips an actor and encoded content address (%s)",
+      (actor) => {
+        const contentAddress = "uEiBQ2FjgmF7Mf2BBiq8MxatYf0LCVwqIQJWp6Mys0PZUXA";
+        const url = urls.encode(actor, contentAddress);
+        expect(useObjectUrlEncoder().decode(url)).toEqual({ actor, contentAddress });
+      },
+    );
 
     it("rejects a malformed URL", () => {
       expect(() => urls.decode("not a URL")).toThrow();

@@ -14,10 +14,10 @@ export {
 } from "./discovery/index.js";
 
 /**
- * What to look for in one inbox and which verified objects to return.
+ * What to look for in one inbox and which verified objects the reader can see.
  * Each inbox uses the same recipient and selection rules.
  */
-export interface AnnouncementQuery<T extends GraffitiObjectBase = GraffitiObjectBase> {
+export interface AnnouncementQuery {
   /** Get and delete request a URL. Discovery starts with channels or resumes a cursor. */
   readonly target:
     | { url: string; kind: RecordKind }
@@ -28,11 +28,11 @@ export interface AnnouncementQuery<T extends GraffitiObjectBase = GraffitiObject
   readonly maxSize?: number;
   readonly refresh?: boolean;
   readonly signal?: AbortSignal;
-  /** Select a verified object for this operation, or return undefined to skip it. */
+  /** Select the reader's view before local schema filtering, or skip the object. */
   select(
     object: GraffitiObjectBase,
     channelAttestation: Uint8Array,
-  ): Promise<T | undefined> | T | undefined;
+  ): Promise<GraffitiObjectBase | undefined> | GraffitiObjectBase | undefined;
 }
 
 /** The endpoint and optional credentials for one inbox in the Inboxes service. */

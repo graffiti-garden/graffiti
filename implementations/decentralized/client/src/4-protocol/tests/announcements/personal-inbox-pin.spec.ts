@@ -2,6 +2,7 @@ import { mockBucketDownloads } from "./bucket-fixture.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   GraffitiErrorNotFound,
+  GraffitiErrorSchemaMismatch,
   type GraffitiObjectBase,
   type GraffitiObjectStream,
 } from "@graffiti-garden/api";
@@ -151,7 +152,7 @@ describe("Personal inbox pins", () => {
     expect(pin.mock.calls).toEqual([[personal, "fresh", "token"]]);
   });
 
-  test("pins only candidates matching the recipient's visible channel schema", async () => {
+  test("discovery pins both verified messages and returns only the schema match", async () => {
     const graffiti = new PersonalPinGraffiti();
     const kept = await graffiti.announcement("kept");
     const other = await graffiti.announcement("other");
@@ -179,13 +180,15 @@ describe("Personal inbox pins", () => {
       expect(matches(other.object)).toBe(false);
     }
     expect(result.entries).toEqual([{ object: kept.object }]);
-    expect(pin.mock.calls).toEqual([[personal, "kept", "token"]]);
+    expect(pin).toHaveBeenCalledTimes(2);
+    expect(pin).toHaveBeenCalledWith(personal, "kept", "token");
+    expect(pin).toHaveBeenCalledWith(personal, "other", "token");
   });
 
-  test("a schema false positive is neither delivered nor pinned", async () => {
+  test("a pinned schema false positive produces neither an object nor a tombstone", async () => {
     const graffiti = new PersonalPinGraffiti();
     const other = await graffiti.announcement("other");
-    const { pin, query } = setup(graffiti, [other]);
+    const { pin, query, read } = setup(graffiti, [other]);
     const schema = {
       properties: { value: { properties: { id: { const: "wanted" } } } },
     } as const;
@@ -195,10 +198,41 @@ describe("Personal inbox pins", () => {
       refresh: true,
     });
     expect(result.entries).toEqual([]);
+    expect(pin).toHaveBeenCalledExactlyOnceWith(personal, "other", "token");
+
+    const hint = { messageId: "deleted", payload: inboxPayload(other.object) };
+    read.mockRejectedValue(new GraffitiErrorNotFound("Deleted"));
+    query.mockImplementation(() => inboxStream([hint], "after-deletion"));
+    const next = await collect(graffiti.continueDiscover<{}>(result.cursor, { actor }));
+    expect(next.entries).toEqual([]);
+    expect(graffiti.inboxes.unpin).toHaveBeenCalledWith(personal, "other", "token");
+    expect(pin).toHaveBeenCalledOnce();
+  });
+
+  test("get pins a verified message even when it reports a schema mismatch", async () => {
+    const graffiti = new PersonalPinGraffiti();
+    const item = await graffiti.announcement("mismatch");
+    const { pin } = setup(graffiti, [item]);
+    await expect(
+      graffiti.get(item.object.url, false, { session: { actor }, refresh: true }),
+    ).rejects.toBeInstanceOf(GraffitiErrorSchemaMismatch);
+    expect(pin).toHaveBeenCalledExactlyOnceWith(personal, "mismatch", "token");
+  });
+
+  test("does not pin a valid record under an unrelated channel or URL", async () => {
+    const graffiti = new PersonalPinGraffiti();
+    const item = await graffiti.announcement("unrelated");
+    const wanted = await graffiti.announcement("wanted");
+    const { pin } = setup(graffiti, [item]);
+    const result = await collect(graffiti.discover(["unattested"], {}, { actor }));
+    expect(result.entries).toEqual([]);
+    await expect(graffiti.get(wanted.object.url, {}, { actor })).rejects.toBeInstanceOf(
+      GraffitiErrorNotFound,
+    );
     expect(pin).not.toHaveBeenCalled();
   });
 
-  test("does not pin objects rejected by size or by a URL lookup schema", async () => {
+  test("size limits prevent pinning until a later read allows the object", async () => {
     const graffiti = new PersonalPinGraffiti();
     const item = await graffiti.announcement("skipped");
     const { pin } = setup(graffiti, [item]);
@@ -208,13 +242,13 @@ describe("Personal inbox pins", () => {
     await expect(
       graffiti.get(item.object.url, {}, { ...options, refresh: true }),
     ).rejects.toThrow(GraffitiErrorNotFound);
-    await expect(
-      graffiti.get(item.object.url, false, { session: { actor }, refresh: true }),
-    ).rejects.toThrow("does not match");
     expect(pin).not.toHaveBeenCalled();
-    // A later successful cache hit still sponsors the message.
-    await graffiti.get(item.object.url, {}, { actor });
-    expect(pin).toHaveBeenCalledOnce();
+
+    // The cached message now fits, even though its value fails the local schema.
+    await expect(graffiti.get(item.object.url, false, { actor })).rejects.toBeInstanceOf(
+      GraffitiErrorSchemaMismatch,
+    );
+    expect(pin).toHaveBeenCalledExactlyOnceWith(personal, "skipped", "token");
   });
 
   test("anonymous get, discover and continuation query without a token or pins", async () => {
@@ -322,7 +356,7 @@ describe("Personal inbox pins", () => {
     expect(pin.mock.calls).toEqual([[personal, item.message.messageId, "token"]]);
   });
 
-  test("early closure sponsors only the personal messages actually delivered", async () => {
+  test("early closure leaves prefetched messages unpinned", async () => {
     const graffiti = new PersonalPinGraffiti();
     const first = await graffiti.announcement("first");
     const second = await graffiti.announcement("second");

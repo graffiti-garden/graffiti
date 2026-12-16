@@ -783,8 +783,8 @@ export class Protocol implements Graffiti {
    * An {@link InvalidAnnouncement} disqualifies this message.
    * Discovery can retry temporary failures on a later poll.
    */
-  private async readAnnouncement<T extends GraffitiObjectBase>(
-    query: AnnouncementQuery<T>,
+  private async readAnnouncement(
+    query: AnnouncementQuery,
     serviceEndpoint: string,
     { messageId, payload }: Services.InboxMessage,
     decoded: ReturnType<typeof this.decodeAnnouncementPayload>,
@@ -859,11 +859,27 @@ export class Protocol implements Graffiti {
   }
 
   /**
+   * Pin verified personal messages before applying the app's schema.
+   * Otherwise a pin could tell the inbox whether a local filter matched.
+   */
+  private async pinPersonalMessages(
+    { personalActor, serviceEndpoint, token }: InboxAccess,
+    messages: Omit<Services.InboxMessage, "payload">[],
+  ) {
+    if (!personalActor || !token) return;
+    await Promise.all(
+      messages
+        .filter((message) => !message.pinnedByMe)
+        .map(({ messageId }) => this.inboxes.pin(serviceEndpoint, messageId, token)),
+    );
+  }
+
+  /**
    * Read a cached announcement or query the inbox. Yield matches as soon as
    * they verify, along with any errors and evidence for deletion checks.
    */
-  protected async *readInbox<T extends GraffitiObjectBase>(
-    query: AnnouncementQuery<T>,
+  protected async *readInbox(
+    query: AnnouncementQuery,
     inbox: InboxAccess,
     {
       cursor,
@@ -874,7 +890,7 @@ export class Protocol implements Graffiti {
     } = {},
   ): AsyncGenerator<
     | {
-        object: T;
+        object: GraffitiObjectBase;
         storageBucketKey: string;
         message: Omit<Services.InboxMessage, "payload">;
       }
@@ -972,9 +988,8 @@ export class Protocol implements Graffiti {
       if (result.recheckedKey) yield { recheckedKey: result.recheckedKey };
       if (!result.object) continue;
 
-      // URL lookups check size and schema later, before requesting retention.
-      if (!isUrlLookup && inbox.personalActor && token && !message.pinnedByMe)
-        await this.inboxes.pin(serviceEndpoint, message.messageId, token);
+      // Get waits for deletion and size checks. Discovery can pin as it goes.
+      if (!isUrlLookup) await this.pinPersonalMessages(inbox, [message]);
 
       yield {
         object: result.object,
@@ -1169,22 +1184,12 @@ export class Protocol implements Graffiti {
       await throwIfDeleted();
 
       // A URL alone reveals no channels to a reader other than the author.
-      // Accept the messages only once the visible object passes both checks.
       const visibleObject = maskGraffitiObject(object, [], session?.actor);
       await limitObjectSize(visibleObject, maxSize);
+      await this.pinPersonalMessages(inbox, cached ?? messages);
       if (!matchesSchema(visibleObject)) {
         throw new GraffitiErrorSchemaMismatch(
           "Object exists but does not match the supplied schema",
-        );
-      }
-      const { serviceEndpoint, token } = inbox;
-      if (inbox.personalActor && token) {
-        await Promise.all(
-          (cached ?? messages)
-            .filter((message) => !message.pinnedByMe)
-            .map(({ messageId }) =>
-              this.inboxes.pin(serviceEndpoint, messageId, token),
-            ),
         );
       }
       return structuredClone(visibleObject);
@@ -1283,8 +1288,8 @@ export class Protocol implements Graffiti {
    * If the cache lost evidence needed to do that, expire the cursor. A hint
    * for a URL this reader never saw needs no tombstone.
    */
-  private async tombstone<T extends GraffitiObjectBase>(
-    query: AnnouncementQuery<T>,
+  private async tombstoneObject(
+    query: AnnouncementQuery,
     deletionCheck: NonNullable<Awaited<ReturnType<Protocol["checkDeletion"]>>>,
     expectReceipt: boolean,
   ) {
@@ -1317,11 +1322,7 @@ export class Protocol implements Graffiti {
     if (!verifiedRecord)
       throw new GraffitiErrorCursorExpired("Missing value of deleted object");
 
-    const visibleObject = await query.select(
-      verifiedRecord.object,
-      verifiedRecord.channelAttestation,
-    );
-    if (visibleObject) return { object: visibleObject, tombstone: true as const };
+    return query.select(verifiedRecord.object, verifiedRecord.channelAttestation);
   }
 
   /**
@@ -1356,8 +1357,8 @@ export class Protocol implements Graffiti {
     const { channels, schema, cursors: inboxCursors } = cursor;
 
     // The inbox filter only uses fields that look the same to every reader.
-    // For each verified record, select checks access, matches the requested
-    // channels against the attestation and applies the schema to the reader's view.
+    // Select the reader's view by access, attested channels and size. Apply
+    // the full schema only when returning objects or tombstones to the app.
     const matchesSchema = await compileGraffitiObjectSchema<Schema>(schema);
     const inboxFilter = { channels, schema: transformSchema(schema).schema };
     const requestedChannels = [...new Set(channels)];
@@ -1383,14 +1384,12 @@ export class Protocol implements Graffiti {
             ...maskGraffitiObject(object, [], recipient),
             channels: matchingChannels,
           };
-      if (matchesSchema(visibleObject) && (await fitsMaxSize(visibleObject, maxSize))) {
-        return visibleObject;
-      }
+      if (await fitsMaxSize(visibleObject, maxSize)) return visibleObject;
     };
 
     // All inboxes share the same verification and visibility rules.
     const abortController = new AbortController();
-    const query: AnnouncementQuery<GraffitiObject<Schema>> = {
+    const query: AnnouncementQuery = {
       target: inboxFilter,
       recipient,
       refresh,
@@ -1433,7 +1432,8 @@ export class Protocol implements Graffiti {
       for await (const result of mergedResults) {
         if ("error" in result) yield result;
         else if ("object" in result) {
-          if (deliveredUrls.has(result.object.url)) continue;
+          if (deliveredUrls.has(result.object.url) || !matchesSchema(result.object))
+            continue;
           deliveredUrls.add(result.object.url);
           yield { object: result.object };
         } else deletions.observe(result);
@@ -1456,12 +1456,12 @@ export class Protocol implements Graffiti {
       }
       const delivered = deliveredUrls.has(check.url);
       if (!cursor.isContinuation && !delivered) continue;
-      const removal = await this.tombstone(
+      const object = await this.tombstoneObject(
         query,
         check.result,
         delivered || check.retried,
       );
-      if (removal) yield removal;
+      if (object && matchesSchema(object)) yield { object, tombstone: true };
     }
     return { cursor: cursor.encode(recipient) };
   }

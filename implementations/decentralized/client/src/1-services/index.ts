@@ -11,7 +11,7 @@ export interface DecentralizedIdentifiers {
    *
    * @returns Returns the [DID document](https://www.w3.org/TR/did-1.0/#dfn-did-documents)
    *   associated with the DID.
-   * @throws If the DID document is missing or unavailable. // TODO: is there a simple place in the protocol to just make sure this is not returning Graffiti errors to avoid specifying it here?
+   * @throws If the DID document is missing or unavailable.
    * @throws If the DID method is unrecognized. The DID method is embedded within the
    *   DID such as "did:my-method:".
    */
@@ -347,8 +347,8 @@ export interface Inboxes {
   /**
    * Query for messages sent to the inbox via {@link send}.
    * The query is matched against message indexes. Depending on the inbox
-   * implementation, this matching may be lossy, and so inboxes may return
-   * false positives. However, inboxes should not miss matches.
+   * implementation, matching against schemas may return false positives.
+   * However, inboxes should not miss matches.
    *
    * A reader may see different `channels` or `allowed` fields than the index.
    * For example, suppose an object is posted to channels "A" and "B" and someone
@@ -371,6 +371,9 @@ export interface Inboxes {
      * Queries follow typical Graffiti rules. An object matches if:
      * - query.url = object.url AND query.schema matches object
      * - query.channels ∩ object.channels != ∅ AND query.schema matches object
+     *
+     * Matches against URLs and channels must be exact but matches against
+     * schemas can return false positives.
      */
     query:
       | { url: string; schema: JSONSchema }
