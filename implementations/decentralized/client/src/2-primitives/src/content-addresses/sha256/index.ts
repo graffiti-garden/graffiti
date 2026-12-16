@@ -1,43 +1,25 @@
-import type { ContentAddresses as ContentAddressesAPI } from "../../../index.js";
-import { sha256 } from "@noble/hashes/webcrypto.js";
+import { concatBytes } from "@noble/hashes/utils.js";
+import type { ContentAddresses as API } from "../../../index.js";
+import { multihash } from "../../multihash.js";
 
-export const CONTENT_ADDRESS_METHOD_SHA256 = "sha2-256";
+// A content address is a full multihash, including the digest length.
+const hash = multihash("sha2-256");
+const prefix = Uint8Array.of(...hash.code, hash.digest.outputLen);
 
-// Multihash code and length for SHA2-256
-// https://multiformats.io/multihash/#sha2-256---256-bits-aka-sha256
-export const MULTIHASH_CODE_SHA256 = 0x12;
-export const MULTIHASH_LENGTH_SHA256 = 32;
+export class ContentAddresses implements API {
+  async register(method: string, data: Uint8Array) {
+    if (method !== hash.name)
+      throw new Error(`Unsupported content address method: ${method}`);
 
-export class ContentAddresses implements ContentAddressesAPI {
-  async register(
-    contentAddressMethod: string,
-    data: Uint8Array,
-  ): Promise<Uint8Array> {
-    if (contentAddressMethod !== CONTENT_ADDRESS_METHOD_SHA256) {
-      throw new Error(
-        `Unsupported content address method: ${contentAddressMethod}`,
-      );
-    }
-
-    const hash = await sha256(data);
-
-    const prefixedHash = new Uint8Array(2 + hash.length);
-    prefixedHash[0] = MULTIHASH_CODE_SHA256;
-    prefixedHash[1] = MULTIHASH_LENGTH_SHA256;
-    prefixedHash.set(hash, 2);
-
-    return prefixedHash;
+    return concatBytes(prefix, await hash.digest(data));
   }
 
-  async getMethod(contentAddress: Uint8Array): Promise<string> {
+  async getMethod(address: Uint8Array) {
     if (
-      contentAddress[0] === MULTIHASH_CODE_SHA256 &&
-      contentAddress[1] === MULTIHASH_LENGTH_SHA256 &&
-      contentAddress.length === 2 + MULTIHASH_LENGTH_SHA256
-    ) {
-      return CONTENT_ADDRESS_METHOD_SHA256;
-    } else {
-      throw new Error(`Unrecognized content address format.`);
-    }
+      address.length !== prefix.length + hash.digest.outputLen ||
+      !prefix.every((byte, i) => address[i] === byte)
+    )
+      throw new Error("Unrecognized content address format");
+    return hash.name;
   }
 }

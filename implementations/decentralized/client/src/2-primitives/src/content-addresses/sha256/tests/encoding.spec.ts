@@ -1,13 +1,21 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { expect, test } from "vitest";
-import { ContentAddresses, CONTENT_ADDRESS_METHOD_SHA256 } from "../index.js";
+import { contentAddressesTests } from "../../../../tests/index.js";
+import { ContentAddresses } from "../index.js";
+
+const method = "sha2-256";
+contentAddressesTests(() => new ContentAddresses(), method);
 
 const addresses = new ContentAddresses();
-const abc = hexToBytes("1220ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+const abc = hexToBytes(
+  "1220ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+);
 
 test("uses the SHA2-256 multihash of abc", async () => {
-  expect(await addresses.register(CONTENT_ADDRESS_METHOD_SHA256, new TextEncoder().encode("abc"))).toEqual(abc);
-  expect(await addresses.getMethod(abc)).toBe(CONTENT_ADDRESS_METHOD_SHA256);
+  expect(await addresses.register(method, new TextEncoder().encode("abc"))).toEqual(
+    abc,
+  );
+  expect(await addresses.getMethod(abc)).toBe(method);
 });
 
 test("rejects an unknown hash code or an address with a missing digest byte", async () => {

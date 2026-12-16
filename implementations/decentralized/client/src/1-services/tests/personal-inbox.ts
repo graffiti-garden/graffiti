@@ -1,25 +1,65 @@
-import type { GraffitiObjectBase } from "@graffiti-garden/api";
-import { expect } from "vitest";
-import type { PersonalInbox } from "../index.js";
+import { beforeAll, describe, expect, it } from "vitest";
+import type { Inboxes } from "../index.js";
+import { inboxTests } from "./inbox-query.js";
+import { randomIndex, readMessages } from "./utils.js";
 
-export async function expectPersonalInboxPins(
-  inbox: PersonalInbox, endpoint: string, token: string, { object, payload }: { object: GraffitiObjectBase; payload: Uint8Array },
-) {
-  const messageId = await inbox.send(endpoint, object, payload);
-  const expectPin = async (pinnedByMe: boolean) => {
-    const query = await inbox.query(endpoint, { url: object.url, schema: {} }, token);
-    let exported = await inbox.export(endpoint, token);
-    while (exported.hasMore && !exported.results.some(message => message.messageId === messageId)) {
-      exported = await inbox.export(endpoint, token, exported.cursor);
-    }
-    for (const page of [query, exported]) {
-      expect(page.results.find(message => message.messageId === messageId)).toEqual({ messageId, payload, pinnedByMe });
-    }
-  };
+export const personalInboxTests = (
+  useInboxes: () => Inboxes,
+  endpoint: string,
+  token: string,
+) => {
+  describe("Personal inbox", () => {
+    inboxTests(useInboxes, endpoint, token);
 
-  await expectPin(false);
-  await inbox.pin(endpoint, [messageId], token);
-  await expectPin(true);
-  await inbox.unpin(endpoint, [messageId], token);
-  await expectPin(false);
-}
+    let inboxes: Inboxes;
+    beforeAll(() => {
+      inboxes = useInboxes();
+    });
+
+    it("exports the original channels, payload and owner's pin status", async () => {
+      const index = randomIndex();
+      const payload = Uint8Array.of(0, 128, 255);
+      const messageId = await inboxes.send(endpoint, index, payload);
+      const entry = async () => {
+        const messages = await Array.fromAsync(inboxes.export(endpoint, token));
+        return messages.find((item) => item.messageId === messageId);
+      };
+
+      await expect.poll(entry).toEqual({
+        messageId,
+        channels: index.channels,
+        payload,
+        pinnedByMe: false,
+      });
+      await inboxes.pin(endpoint, messageId, token);
+      await expect.poll(entry).toEqual({
+        messageId,
+        channels: index.channels,
+        payload,
+        pinnedByMe: true,
+      });
+      await inboxes.unpin(endpoint, messageId, token);
+      await expect.poll(async () => (await entry())?.pinnedByMe).not.toBe(true);
+    });
+
+    it("resumes an export without replaying changes to pins", async () => {
+      const first = await inboxes.send(endpoint, randomIndex(), Uint8Array.of(1));
+      const initial = await readMessages(inboxes.export(endpoint, token));
+      expect(initial.messages.map((item) => item.messageId)).toContain(first);
+
+      await inboxes.pin(endpoint, first, token);
+      try {
+        const second = await inboxes.send(endpoint, randomIndex(), Uint8Array.of(2));
+        const next = await Array.fromAsync(
+          inboxes.export(endpoint, token, initial.cursor),
+        );
+        expect(next.map((item) => item.messageId)).not.toContain(first);
+        expect(next).toContainEqual(
+          expect.objectContaining({ messageId: second, pinnedByMe: false }),
+        );
+      } finally {
+        await inboxes.unpin(endpoint, first, token);
+      }
+    });
+  });
+};

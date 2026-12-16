@@ -1,43 +1,10 @@
-export interface StringEncoder {
-  /**
-   * Encode bytes as a string.
-   *
-   * @returns A string that {@link decode} can convert back to the original bytes.
-   * @throws If the encoding method is unsupported.
-   */
-  encode(
-    /**
-     * The [multibase method](https://github.com/multiformats/multibase/blob/master/multibase.csv)
-     * used to encode the bytes, such as "base64url". This method is
-     * embedded in the output string. The exposure of a method provides
-     * future-proofing: if a new encoding implementation is used,
-     * its output can be differentiated from existing encodings.
-     */
-    method: string,
-    /**
-     * The bytes to encode.
-     */
-    bytes: Uint8Array
-  ): Promise<string>;
-
-  /**
-   * Decode a string using the method identified by its prefix.
-   *
-   * @returns The original bytes.
-   * @throws If the encoding prefix is unrecognized.
-   */
-  decode(
-    /**
-     * A string produced by {@link encode}.
-     */
-    encoded: string
-  ): Promise<Uint8Array>;
-}
-
 export interface ContentAddresses {
   /**
    * Derive a deterministic, collision-resistant address for
    * an input data blob.
+   *
+   * For a given method, all content addresses have the same byte length,
+   * regardless of the size or contents of the input.
    *
    * @returns The content address for a data blob.
    * @throws If the content address method is unsupported.
@@ -104,16 +71,18 @@ export interface ChannelAttestations {
      */
     actor: string,
     /**
-     * The channels to attest knowledge of.
+     * The channels to attest knowledge of. Repeated names count once.
+     * The empty set also gets a fresh attestation on each call.
      */
     channels: string[]
   ): Promise<Uint8Array>;
 
   /**
    * Match a set of candidate channels against an attestation.
+   * Order and duplicates have no significance. Extra candidates do not
+   * affect completeness. An empty attested set is always complete.
    *
-   * @returns The candidate channels that match the attestation for this actor.
-   * Treat the result as a set. Order and duplicates have no significance.
+   * @returns The matching channels and whether they cover every attested channel.
    * @throws If the attestation format is unrecognized.
    */
   match(
@@ -129,7 +98,7 @@ export interface ChannelAttestations {
      * Channel names to check. They need not include every attested channel.
      */
     candidateChannels: string[]
-  ): Promise<string[]>;
+  ): Promise<{ channels: string[]; complete: boolean }>;
 }
 
 export interface AllowedAttestations {
@@ -149,7 +118,7 @@ export interface AllowedAttestations {
   attest(
     /**
      * The method used to attest the actor's inclusion, such as `hmac:sha2-256`.
-     * The ticket identifies the method so {@link validate} can check
+     * The attestation identifies the method so {@link validate} can check
      * attestations made with different methods without a separate method argument.
      */
     method: string,
@@ -164,12 +133,12 @@ export interface AllowedAttestations {
    * and the corresponding attestation from the list.
    *
    * @returns `true` if the attestation matches the actor and ticket.
-   * A different actor or a different ticket of the same method yields `false`.
-   * @throws If the ticket format is unrecognized.
+   * A different actor or a different ticket yields `false`.
+   * @throws If the attestation format is unrecognized.
    */
   validate(
     /**
-     * The attestation from the allowed list to check.
+     * The attestation from the allowed list. It identifies the method to use.
      */
     attestation: Uint8Array,
     /**
@@ -177,8 +146,50 @@ export interface AllowedAttestations {
      */
     actor: string,
     /**
-     * The ticket returned by {@link attest}. It identifies the method to use.
+     * The ticket returned by {@link attest}.
      */
     ticket: Uint8Array
   ): Promise<boolean>;
+}
+
+export interface PersonalChannelMasks {
+  /**
+   * Derive a stable lookup identifier for a channel in one actor's personal inbox.
+   * A sender and reader who know the channel can compute the same identifier
+   * across devices and inbox providers. Repeated channels are linkable for
+   * that actor, and anyone who knows the actor can test channel guesses.
+   *
+   * @returns The masked channel bytes, including the method identifier,
+   * to encode for sending and querying.
+   * @throws If the masking method is unsupported.
+   */
+  mask(
+    /**
+     * The masking method to use. The sender and reader must use the same
+     * method to derive the same lookup identifier.
+     */
+    method: string,
+    /**
+     * The recipient's actor ID, including for the author's own copy.
+     */
+    recipient: string,
+    /**
+     * The original channel name.
+     */
+    channel: string
+  ): Promise<Uint8Array>;
+
+  /**
+   * Determine which method was used to mask a personal inbox channel.
+   *
+   * @returns The method to pass to {@link mask} to reproduce the identifier
+   * for the same recipient and channel.
+   * @throws If the mask format is unrecognized.
+   */
+  getMethod(
+    /**
+     * A personal channel mask produced by {@link mask}.
+     */
+    mask: Uint8Array
+  ): Promise<string>;
 }

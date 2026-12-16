@@ -1,19 +1,98 @@
-import { expect } from "vitest";
-import type { InboxQuery, PersonalInbox } from "../index.js";
+import { beforeAll, describe, expect, it } from "vitest";
+import type { Inboxes } from "../index.js";
+import { randomIndex, readMessages } from "./utils.js";
 
-export async function expectInboxQueries(inbox: Pick<PersonalInbox, "send" | "query">, endpoint: string, token: string) {
-  const url = `graffiti:${crypto.randomUUID()}`;
-  const channel = `channel:${crypto.randomUUID()}`;
-  const object = { url, actor: "did:example:author", channels: [], value: { example: true } };
-  const payload = Uint8Array.of(255, 0);
-  const byUrl = await inbox.send(endpoint, { ...object, channels: [channel] }, payload);
-  const byChannel = await inbox.send(endpoint, { ...object, url: `${url}-2`, channels: [url] }, payload);
-  const ids = async (query: InboxQuery) => (await inbox.query(endpoint, query, token)).results.map(m => m.messageId);
+export const inboxTests = (
+  useInboxes: () => Pick<Inboxes, "send" | "query" | "pin" | "unpin">,
+  endpoint: string,
+  token: string,
+) => {
+  describe.concurrent("Inbox messages", () => {
+    let inboxes: ReturnType<typeof useInboxes>;
+    beforeAll(() => {
+      inboxes = useInboxes();
+    });
 
-  expect(await ids({ url, schema: {} })).toEqual([byUrl]);
-  expect(await ids({ channels: [url], schema: {} })).toEqual([byChannel]);
-  expect(await ids({ channels: [channel, "missing"], schema: {} })).toEqual([byUrl]);
-  const nonmatching = { properties: { value: { required: ["missing"] } } } as const;
-  expect(await ids({ url, schema: nonmatching })).toEqual([]);
-  expect(await ids({ channels: [channel], schema: nonmatching })).toEqual([]);
-}
+    it("finds a message by URL or any matching channel", async () => {
+      const index = randomIndex();
+      const [channel] = index.channels;
+      const payload = Uint8Array.of(255, 0);
+      const messageId = await inboxes.send(endpoint, index, payload);
+      const schema = {
+        properties: {
+          channels: { contains: { const: channel } },
+          value: { required: ["example"] },
+        },
+      } as const;
+
+      // Inboxes can return extra candidates. Every true match must be present.
+      for (const query of [
+        { url: index.url, schema: {} },
+        { channels: [crypto.randomUUID(), channel], schema: {} },
+        { channels: [channel], schema },
+      ]) {
+        const matches = await Array.fromAsync(
+          inboxes.query(endpoint, query, { token }),
+        );
+        expect(matches).toContainEqual({ messageId, payload, pinnedByMe: false });
+      }
+    });
+
+    it("pins and unpins a message idempotently", async ({ expect }) => {
+      const index = randomIndex();
+      const payload = Uint8Array.of(0, 255);
+      const id = await inboxes.send(endpoint, index, payload);
+      // Include a new channel each time so a replay cannot hide a change.
+      const readPin = async () => {
+        const messages = await Array.fromAsync(
+          inboxes.query(
+            endpoint,
+            { channels: [...index.channels, crypto.randomUUID()], schema: {} },
+            { token },
+          ),
+        );
+        return messages.find((item) => item.messageId === id)?.pinnedByMe;
+      };
+      await inboxes.pin(endpoint, id, token);
+      await inboxes.pin(endpoint, id, token);
+      await expect.poll(readPin).toBe(true);
+
+      await inboxes.unpin(endpoint, id, token);
+      await inboxes.unpin(endpoint, id, token);
+      // The inbox can discard a message after its last pin is removed.
+      await expect.poll(readPin).not.toBe(true);
+    });
+
+    it("records a retention request even if the message has already disappeared", async () => {
+      const missing = crypto.randomUUID();
+      await expect(inboxes.pin(endpoint, missing, token)).resolves.toBeUndefined();
+      await expect(inboxes.unpin(endpoint, missing, token)).resolves.toBeUndefined();
+    });
+
+    it.each([true, false])(
+      "resumes with only new arrivals (initially empty: %s)",
+      async (empty) => {
+        const index = randomIndex();
+        const query = { url: index.url, schema: {} };
+        const first = empty
+          ? undefined
+          : await inboxes.send(endpoint, index, Uint8Array.of(42));
+        const initial = await readMessages(inboxes.query(endpoint, query, { token }));
+        const seen = new Set(initial.messages.map((item) => item.messageId));
+        if (first !== undefined) expect(seen.has(first)).toBe(true);
+
+        const second = await inboxes.send(endpoint, index, Uint8Array.of(43));
+        const next = await readMessages(
+          inboxes.query(endpoint, { cursor: initial.cursor }, { token }),
+        );
+        expect(next.messages.some((item) => seen.has(item.messageId))).toBe(false);
+        expect(next.messages).toContainEqual({
+          messageId: second,
+          payload: Uint8Array.of(43),
+          pinnedByMe: false,
+        });
+        expect(next.cursor).toBeTypeOf("string");
+      },
+    );
+  });
+};

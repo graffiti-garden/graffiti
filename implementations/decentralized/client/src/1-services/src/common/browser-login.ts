@@ -1,4 +1,18 @@
 /**
+ * Restore the application's query and fragment only on the original return page.
+ */
+export function restoreReturnUrl(callback: URL, returnUrl: string) {
+  const original = new URL(returnUrl);
+  if (
+    callback.origin === "null" ||
+    callback.origin !== original.origin ||
+    callback.pathname !== original.pathname
+  ) return false;
+  window.history.replaceState(window.history.state, "", returnUrl);
+  return true;
+}
+
+/**
  * In Node, the provider returns to a short-lived loopback listener while the
  * original process waits. Browser clients navigate away and resume on return.
  */

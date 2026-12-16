@@ -1,42 +1,81 @@
+import { PinBatches } from "./pin-batches.js";
+import { transformSchema } from "../../../../0-shared/schema.js";
+import { supportsField } from "./schema.js";
 import { getPublicKeyAsync } from "@noble/ed25519";
 import { sha256 } from "@noble/hashes/webcrypto.js";
 import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
-import { compactMessage, CloudflareInboxMessageSchema } from "./compact.js";
-import type { GraffitiObjectBase } from "@graffiti-garden/api";
-import type { DecentralizedIdentifiers, InboxQuery, PersonalInbox, SharedInbox } from "../../../index.js";
+import {
+  compactMessage,
+  CloudflareInboxMessageSchema,
+  CloudflareExportSchema,
+  personalChannelTag,
+} from "./compact.js";
+import { GraffitiErrorCursorExpired, type GraffitiObjectBase, type JSONSchema } from "@graffiti-garden/api";
+import type {
+  InboxMessage,
+  Inboxes as InboxService,
+} from "../../../index.js";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
-import { getAuthorizationEndpoint, fetchWithErrorHandling, verifyHTTPSEndpoint } from "../../common/custom-cloudflare/http.js";
-import { array, boolean, strictObject, string } from "zod/mini";
+import {
+  getAuthorizationEndpoint,
+  fetchWithErrorHandling,
+  verifyHTTPSEndpoint,
+} from "../../common/custom-cloudflare/http.js";
+import { array, boolean, number, strictObject, string } from "zod/mini";
 
 // Keep the deadline active through the response body. Query history and locks
 // are handled by the caller; this client has no persistent state.
 const INBOX_REQUEST_TIMEOUT_MS = 30_000;
 
-// Keep the existing inbox lookup keys. These bytes are only for indexing.
-async function channelTag(channel: string): Promise<Uint8Array> {
+// Shared inboxes still receive channel names, so keep their one-way lookup keys.
+async function sharedChannelTag(channel: string): Promise<Uint8Array> {
   const seed = await sha256(new TextEncoder().encode(channel));
-  return Uint8Array.of(0, ...await getPublicKeyAsync(seed));
+  return Uint8Array.of(0, ...(await getPublicKeyAsync(seed)));
 }
 
-export class Inboxes implements SharedInbox, PersonalInbox {
-  constructor(private readonly personalInboxDids?: DecentralizedIdentifiers) {}
+async function channelTags(inboxUrl: string, channels: string[]) {
+  // Cloudflare assigns personal inboxes a 32-byte base64url ID under /i/.
+  const unique = [...new Set(channels)];
+  if (/\/i\/[A-Za-z0-9_-]{43}$/.test(new URL(inboxUrl).pathname))
+    return unique.map(personalChannelTag);
+  return Promise.all(unique.map(sharedChannelTag));
+}
 
+const SendResponseSchema = strictObject({ id: string() });
+
+export const MessageResultSchema = strictObject({
+  results: array(CloudflareInboxMessageSchema),
+  hasMore: boolean(),
+  cursor: string(),
+});
+
+const ExportResultSchema = strictObject({
+  results: array(CloudflareExportSchema),
+  hasMore: boolean(),
+  cursor: string(),
+});
+
+// A completed HTTP read can have a Retry-After deadline. Keep it with the
+// opaque cursor so a different tab or a fresh instance can resume safely.
+const DelayedCursor = strictObject({ cursor: string(), waitTil: number() });
+
+/**
+ * Cloudflare HTTP transport. Its pin calls report the remote outcome to
+ * the inbox service, which owns local persistence and retries.
+ */
+export class Inboxes implements InboxService {
   getAuthorizationEndpoint = getAuthorizationEndpoint;
-
-  private async isAuthorsPersonalInbox(endpoint: string, actor: string): Promise<boolean> {
-    if (!this.personalInboxDids) return false;
-    const doc = await this.personalInboxDids.resolve(actor).catch(() => undefined);
-    return doc?.id === actor && !!doc.service?.some(service =>
-      service.id === "#graffitiPersonalInbox" && service.type === "GraffitiInbox" && service.serviceEndpoint === endpoint);
-  }
 
   async send(inboxUrl: string, index: GraffitiObjectBase, payload: Uint8Array): Promise<string> {
     verifyHTTPSEndpoint(inboxUrl);
     const url = `${inboxUrl}/send`;
-    const tags = [new TextEncoder().encode(index.url), ...await Promise.all(Array.from(new Set(index.channels), channelTag))];
-    // Other inboxes can use the lookup keys without learning the channel names.
-    const object = index.channels.length && await this.isAuthorsPersonalInbox(inboxUrl, index.actor)
-      ? index : { ...index, channels: [] };
+    const tags = [
+      new TextEncoder().encode(index.url),
+      ...(await channelTags(inboxUrl, index.channels)),
+    ];
+    // Channels are searchable by their lookup keys. The opaque payload carries
+    // whichever channel names the sender wants the recipient to see.
+    const object = { ...index, channels: [] };
 
     const response = await fetchWithErrorHandling(url, {
       method: "PUT",
@@ -51,93 +90,104 @@ export class Inboxes implements SharedInbox, PersonalInbox {
     return parsed.id;
   }
 
-  async pin(inboxUrl: string, ids: string[], inboxToken: string): Promise<void> {
-    await this.updatePins(inboxUrl, "pin", ids, inboxToken);
+  private readonly pins = new PinBatches(INBOX_REQUEST_TIMEOUT_MS);
+
+  pin(endpoint: string, messageId: string, token: string): Promise<void> {
+    return this.pins.update("pin", endpoint, messageId, token);
   }
 
-  async unpin(inboxUrl: string, ids: string[], inboxToken: string): Promise<void> {
-    await this.updatePins(inboxUrl, "unpin", ids, inboxToken);
+  unpin(endpoint: string, messageId: string, token: string): Promise<void> {
+    return this.pins.update("unpin", endpoint, messageId, token);
   }
 
-  private async updatePins(inboxUrl: string, operation: "pin" | "unpin", ids: string[], inboxToken: string) {
+  private async *stream<T extends InboxMessage>(
+    inboxUrl: string,
+    type: "query" | "export",
+    schema: { parse(value: unknown): { results: T[]; hasMore: boolean; cursor: string } },
+    body: { cursor?: string; tags?: Uint8Array[]; schema?: JSONSchema },
+    token?: string,
+  ): AsyncGenerator<T, { cursor: string }> {
     verifyHTTPSEndpoint(inboxUrl);
-    const unique = [...new Set(ids)];
-    for (let i = 0; i < unique.length; i += 100) {
-      await fetchWithErrorHandling(`${inboxUrl}/${operation}`, {
+    if (body.cursor?.startsWith("{")) {
+      try {
+        const { cursor, waitTil } = DelayedCursor.parse(JSON.parse(body.cursor));
+        const delay = waitTil - Date.now();
+        if (delay > INBOX_REQUEST_TIMEOUT_MS) throw new Error("Invalid retry deadline");
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        body = { cursor };
+      } catch {
+        throw new GraffitiErrorCursorExpired("Invalid inbox cursor");
+      }
+    }
+
+    const controller = new AbortController();
+    const fetchPage = async (request: object) => {
+      const response = await fetchWithErrorHandling(`${inboxUrl}/${type}`, {
         method: "POST",
-        headers: { "Content-Type": "application/cbor", Authorization: `Bearer ${inboxToken}` },
-        body: dagCborEncode({ ids: unique.slice(i, i + 100) }).slice(),
-        signal: AbortSignal.timeout(INBOX_REQUEST_TIMEOUT_MS),
+        headers: {
+          "Content-Type": "application/cbor",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: new Uint8Array(dagCborEncode(request)),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(INBOX_REQUEST_TIMEOUT_MS)]),
       });
+      const retry = Number(response.headers.get("Retry-After"));
+      const page = schema.parse(dagCborDecode(await response.arrayBuffer()));
+      const cursor =
+        !page.hasMore && Number.isFinite(retry) && retry > 0
+          ? JSON.stringify({ cursor: page.cursor, waitTil: Date.now() + retry * 1000 })
+          : page.cursor;
+      return { ...page, cursor };
+    };
+
+    try {
+      let page = await fetchPage(body);
+      while (true) {
+        // Prefetch one page during verification. Closing the stream cancels it.
+        const next = page.hasMore
+          ? fetchPage({ cursor: page.cursor }).catch((error: unknown) => ({ error }))
+          : undefined;
+        yield* page.results;
+        if (!next) return { cursor: page.cursor };
+        const result = await next;
+        if ("error" in result) throw result.error;
+        page = result;
+      }
+    } finally {
+      controller.abort();
     }
   }
 
-  async query(
+  async *query(
     inboxUrl: string,
-    query: InboxQuery | { cursor: string },
-    inboxToken?: string | null,
-    signal?: AbortSignal,
-  ) {
-    if ("cursor" in query) return this.fetchPage(inboxUrl, "query", query, inboxToken, signal);
-    const tags = "url" in query
-      ? [new TextEncoder().encode(query.url)]
-      : await Promise.all(query.channels.map(channelTag));
-    return this.fetchPage(inboxUrl, "query", { tags, schema: query.schema }, inboxToken, signal);
+    query: Parameters<InboxService["query"]>[1],
+    { token }: Parameters<InboxService["query"]>[2] = {},
+  ): AsyncGenerator<InboxMessage, { cursor: string }> {
+    const body =
+      "cursor" in query
+        ? query
+        : {
+            tags:
+              "url" in query
+                ? [new TextEncoder().encode(query.url)]
+                : await channelTags(inboxUrl, query.channels),
+            // The worker stores channel lookup keys separately from the index.
+            schema: transformSchema(query.schema, supportsField).schema,
+          };
+    return yield* this.stream(inboxUrl, "query", MessageResultSchema, body, token);
   }
 
   export(
     inboxUrl: string,
-    inboxToken: string,
+    token: string,
     cursor?: string,
-    signal?: AbortSignal,
-  ) {
-    return this.fetchPage(inboxUrl, "export", cursor === undefined ? {} : { cursor }, inboxToken, signal);
-  }
-
-  private async fetchPage(
-    inboxUrl: string,
-    type: "query" | "export",
-    body: object,
-    inboxToken?: string | null,
-    signal?: AbortSignal,
-  ) {
-    verifyHTTPSEndpoint(inboxUrl);
-    // Keep the deadline active while the response body is being read, too.
-    const timeout = AbortSignal.timeout(INBOX_REQUEST_TIMEOUT_MS);
-    const response = await fetchWithErrorHandling(
-      `${inboxUrl}/${type}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/cbor",
-          ...(inboxToken
-            ? { Authorization: `Bearer ${inboxToken}` }
-            : {}),
-        },
-        body: new Uint8Array(dagCborEncode(body)),
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      },
+  ): AsyncGenerator<Required<InboxMessage> & { channels: string[] }, { cursor: string }> {
+    return this.stream(
+      inboxUrl,
+      "export",
+      ExportResultSchema,
+      cursor === undefined ? {} : { cursor },
+      token,
     );
-    const retryAfterHeader = response.headers.get("Retry-After");
-    const retryAfter = retryAfterHeader
-      ? parseInt(retryAfterHeader)
-      : undefined;
-
-    const waitTil =
-      retryAfter && Number.isFinite(retryAfter)
-        ? Date.now() + retryAfter * 1000
-        : undefined;
-
-    const decoded = dagCborDecode(await response.arrayBuffer());
-    const page = MessageResultSchema.parse(decoded);
-    return { ...page, waitTil };
   }
 }
-
-const SendResponseSchema = strictObject({ id: string() });
-
-export const MessageResultSchema = strictObject({
-  results: array(CloudflareInboxMessageSchema),
-  hasMore: boolean(),
-  cursor: string(),
-});

@@ -1,5 +1,6 @@
 import { useCloudflareTestEnvironment, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { storageBucketsTests } from "../../../../tests/index.js";
 import { StorageBuckets } from "../index.js";
 import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
@@ -8,6 +9,12 @@ describe("Storage buckets", async () => {
   useCloudflareTestEnvironment();
   const { bucketEndpoint: storageBucketEndpoint, token: storageBucketToken } = decentralizedTestUsers[0];
   const storageBuckets = new StorageBuckets();
+
+  storageBucketsTests(
+    () => new StorageBuckets(),
+    storageBucketEndpoint,
+    storageBucketToken,
+  );
 
   test.each([16, 32769])(
     "conditional GET validates current bytes at size %i",
@@ -115,8 +122,12 @@ describe("Storage buckets", async () => {
       return original(input, init);
     };
     try {
-      await Promise.all([0, 1].map(() => storageBuckets.get(storageBucketEndpoint, key, { maxBytes: 3, cache: "default" })));
-      expect(calls).toEqual([0, 1].map(() => ({ url, cache: "default", method: undefined })));
+      const read = () => storageBuckets.get(storageBucketEndpoint, key, {
+        maxBytes: 3,
+        cache: "default",
+      });
+      await expect(Promise.all([read(), read()])).resolves.toEqual([bytes, bytes]);
+      expect(calls).toEqual([{ url, cache: "default", method: undefined }]);
       calls.length = 0;
       await storageBuckets.get(storageBucketEndpoint, key, { maxBytes: 3 });
       expect(calls).toEqual([{ url, cache: "no-cache", method: undefined }]);
@@ -132,6 +143,21 @@ describe("Storage buckets", async () => {
 
   describe("response bodies", () => {
     afterEach(() => vi.unstubAllGlobals());
+
+    test.each([401, 403, 404, 410])(
+      "a public bucket returning HTTP %i for an unknown route reports a read failure",
+      async (status) => {
+        const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+          new Response("Unknown route", { status }),
+        );
+        vi.stubGlobal("fetch", fetch);
+        await expect(
+          storageBuckets.get(storageBucketEndpoint, "unknown-route", { maxBytes: 256 }),
+        ).rejects.toMatchObject({ name: "Error", message: "Unknown route" });
+        const [, init] = fetch.mock.calls[0];
+        expect(new Headers(init?.headers).has("Authorization")).toBe(false);
+      },
+    );
 
     test.each([
       { count: 1, phase: "headers" }, { count: 1, phase: "body" },
@@ -172,19 +198,25 @@ describe("Storage buckets", async () => {
       vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { headers: { "Content-Length": "1", "Content-Encoding": "gzip" } })));
       const buckets = new StorageBuckets();
       const results = await Promise.allSettled(["a", "b"].map((key) => buckets.get(storageBucketEndpoint, key, { maxBytes: 16 })));
-      for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { message: "Value exceeds maximum byte limit" } });
+      for (const result of results) {
+        expect(result).toMatchObject({ status: "rejected", reason: expect.any(Error) });
+        // A malformed batch cannot establish the size of either value.
+        if (result.status === "rejected") expect(result.reason).not.toBeInstanceOf(GraffitiErrorTooLarge);
+      }
       expect(cancel).toHaveBeenCalledOnce();
       expect(body.locked).toBe(false);
     });
 
-    test("preserves the timeout policy for large and explicitly cached media reads", async () => {
+    test("only small bounded reads have a deadline, including cache misses", async () => {
       const timeout = vi.spyOn(AbortSignal, "timeout");
       vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]))));
       try {
         const buckets = new StorageBuckets();
         await buckets.get(storageBucketEndpoint, "large", { maxBytes: 1024 * 1024 });
-        await buckets.get(storageBucketEndpoint, "media", { maxBytes: 32 * 1024, cache: "default" });
+        await buckets.get(storageBucketEndpoint, "media", { maxBytes: 1024 * 1024, cache: "default" });
         expect(timeout).not.toHaveBeenCalled();
+        await buckets.get(storageBucketEndpoint, "small", { maxBytes: 32 * 1024, cache: "default" });
+        expect(timeout).toHaveBeenCalledExactlyOnceWith(30_000);
       } finally { timeout.mockRestore(); }
     });
 
@@ -214,7 +246,7 @@ describe("Storage buckets", async () => {
         },
       });
       vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
-      expect(await storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: size }))
+      expect(await storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: size, cache: "no-cache" }))
         .toEqual(bytes);
       expect(body.locked).toBe(false);
     });
@@ -272,6 +304,9 @@ describe("Storage buckets", async () => {
     expect(await storageBuckets.get(storageBucketEndpoint, key)).toEqual(large);
 
     await storageBuckets.put(storageBucketEndpoint, key, otherLarge, storageBucketToken);
+    // A successful local overwrite invalidates the previous download.
+    expect(await storageBuckets.get(storageBucketEndpoint, key, { cache: "default" }))
+      .toEqual(otherLarge);
     expect(await storageBuckets.get(storageBucketEndpoint, key)).toEqual(otherLarge);
 
     await storageBuckets.put(storageBucketEndpoint, key, small, storageBucketToken);
@@ -349,6 +384,25 @@ describe("Storage buckets", async () => {
     } finally {
       await storageBuckets.delete(storageBucketEndpoint, first, storageBucketToken);
       await storageBuckets.delete(storageBucketEndpoint, second, storageBucketToken);
+    }
+  });
+
+  test("an invalid key cannot disrupt other reads in a batch", async () => {
+    const key = crypto.randomUUID();
+    const value = Uint8Array.of(42);
+    await storageBuckets.put(storageBucketEndpoint, key, value, storageBucketToken);
+    try {
+      const reads = [key, "", "x".repeat(256), key].map((id) =>
+        storageBuckets.get(storageBucketEndpoint, id, { maxBytes: 1 }),
+      );
+      expect(await Promise.allSettled(reads)).toEqual([
+        { status: "fulfilled", value },
+        { status: "rejected", reason: expect.any(GraffitiErrorNotFound) },
+        { status: "rejected", reason: expect.any(GraffitiErrorNotFound) },
+        { status: "fulfilled", value },
+      ]);
+    } finally {
+      await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
     }
   });
 

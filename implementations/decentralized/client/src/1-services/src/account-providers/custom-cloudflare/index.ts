@@ -1,10 +1,10 @@
 import type { AccountProviders as AccountProvidersAPI } from "../../../index.js";
 import { enum as enum_, object, string, url, type infer as infer_ } from "zod/mini";
-import { loginWithBrowser } from "../../common/browser-login.js";
-import { PendingLoginStorage } from "../../../../shared/pending-login-storage.js";
+import { loginWithBrowser, restoreReturnUrl } from "../../common/browser-login.js";
+import { ExpiringStorage } from "../../../../0-shared/expiring-storage.js";
 
 const requestParam = "graffitiIdentityRequest";
-const pending = new PendingLoginStorage("graffiti-pending-identity:");
+const pending = new ExpiringStorage("graffiti-pending-identity:");
 const AccountRequest = object({ returnUrl: url(), action: enum_(["create", "choose"]) });
 type AccountAction = infer_<typeof AccountRequest>["action"];
 const AccountProviderMetadata = object({ create: string(), choose: string() });
@@ -41,8 +41,6 @@ function returnedActor(url: URL, requestId: string, action: AccountAction) {
 }
 
 export class AccountProviders implements AccountProvidersAPI {
-  private callback?: { requestId: string; url: URL; action: AccountAction };
-
   async create(providerEndpoint: string) {
     return this.start(providerEndpoint, "create");
   }
@@ -71,24 +69,15 @@ export class AccountProviders implements AccountProvidersAPI {
     return { redirect: destination(returnUrl), requestId };
   }
 
-  captureCallback(url: URL) {
-    const requestId = url.searchParams.get(requestParam);
-    if (!requestId) return;
-    const saved = pending.load(requestId);
-    const request = AccountRequest.safeParse(typeof saved === "string" ? { returnUrl: saved, action: "choose" } : saved);
-    if (!request.success) throw new Error("Login expired or missing identity request.");
-    const original = new URL(request.data.returnUrl);
-    if (original.origin !== url.origin || original.pathname !== url.pathname) throw new Error("Login returned to the wrong page.");
-    pending.remove(requestId);
-    this.callback = { requestId, url, action: request.data.action };
-    window.history.replaceState(window.history.state, "", original.href);
-    return requestId;
-  }
-
   async readCallback(requestId: string) {
-    const callback = this.callback;
-    if (!callback || callback.requestId !== requestId) throw new Error("No matching identity return.");
-    this.callback = undefined;
-    return returnedActor(callback.url, requestId, callback.action);
+    if (typeof window === "undefined") return;
+    const callback = new URL(window.location.href);
+    if (callback.searchParams.get(requestParam) !== requestId) return;
+
+    const request = AccountRequest.safeParse(pending.load(requestId));
+    if (!request.success || !restoreReturnUrl(callback, request.data.returnUrl)) return;
+
+    pending.remove(requestId);
+    return returnedActor(callback, requestId, request.data.action);
   }
 }

@@ -2,20 +2,17 @@ import {
   authorizationCodeGrant, buildAuthorizationUrl, discovery, randomState,
   tokenRevocation, type Configuration,
 } from "openid-client";
-import { array, object, string, url, type infer as infer_ } from "zod/mini";
+import { array, object, url } from "zod/mini";
 import type { AuthorizationIssuers as AuthorizationIssuersAPI } from "../../../index.js";
-import { loginWithBrowser } from "../../common/browser-login.js";
-import { PendingLoginStorage } from "../../../../shared/pending-login-storage.js";
+import { loginWithBrowser, restoreReturnUrl } from "../../common/browser-login.js";
+import { ExpiringStorage } from "../../../../0-shared/expiring-storage.js";
 
 const OAuthRequest = object({
-  requestId: string(),
   issuerEndpoint: url(),
   serviceEndpoints: array(url()),
   returnUrl: url(),
 });
-type OAuthRequest = infer_<typeof OAuthRequest>;
-const statePrefix = "graffiti-oauth-";
-const pending = new PendingLoginStorage("graffiti-pending-oauth:");
+const pending = new ExpiringStorage("graffiti-pending-oauth:");
 
 function configuration(issuerEndpoint: string) {
   if (!issuerEndpoint.startsWith("oauth2:")) {
@@ -34,11 +31,9 @@ async function exchange(config: Configuration, callback: URL, state: string, end
 }
 
 export class AuthorizationIssuers implements AuthorizationIssuersAPI {
-  private callback?: { url: URL; state: string; request: OAuthRequest };
-
   async authorize(issuerEndpoint: string, serviceEndpoints: string[]) {
     const config = await configuration(issuerEndpoint);
-    const state = statePrefix + randomState();
+    const state = "graffiti-oauth-" + randomState();
     const destination = (returnUrl: URL) => buildAuthorizationUrl(config, {
       state, scope: serviceEndpoints.map(encodeURIComponent).join(" "),
       redirect_uri: returnUrl.origin + returnUrl.pathname,
@@ -50,34 +45,21 @@ export class AuthorizationIssuers implements AuthorizationIssuersAPI {
 
     const returnUrl = window.location.href;
     const redirect = destination(new URL(returnUrl));
-    const requestId = crypto.randomUUID();
-    pending.save(state, { requestId, issuerEndpoint, serviceEndpoints, returnUrl });
-    return { redirect, requestId };
-  }
-
-  // Called once at startup, before an application router can change the URL.
-  captureCallback(url: URL) {
-    const state = url.searchParams.get("state");
-    if (!state?.startsWith(statePrefix)) return;
-    const parsed = OAuthRequest.safeParse(pending.load(state));
-    if (!parsed.success) throw new Error("Login expired or missing authorization state. Please start again.");
-    const request = parsed.data;
-    const original = new URL(request.returnUrl);
-    if (original.origin !== url.origin || original.pathname !== url.pathname) {
-      throw new Error("Login returned to the wrong page.");
-    }
-    pending.remove(state);
-    this.callback = { url, state, request };
-    window.history.replaceState(window.history.state, "", original.href);
-    return request.requestId;
+    pending.save(state, { issuerEndpoint, serviceEndpoints, returnUrl });
+    return { redirect, requestId: state };
   }
 
   async readCallback(requestId: string) {
-    const callback = this.callback;
-    if (!callback || callback.request.requestId !== requestId) throw new Error("No matching authorization return.");
-    this.callback = undefined;
-    const { issuerEndpoint, serviceEndpoints } = callback.request;
-    return exchange(await configuration(issuerEndpoint), callback.url, callback.state, serviceEndpoints);
+    if (typeof window === "undefined") return;
+    const callback = new URL(window.location.href);
+    if (callback.searchParams.get("state") !== requestId) return;
+
+    const request = OAuthRequest.safeParse(pending.load(requestId));
+    if (!request.success || !restoreReturnUrl(callback, request.data.returnUrl)) return;
+
+    pending.remove(requestId);
+    const { issuerEndpoint, serviceEndpoints } = request.data;
+    return exchange(await configuration(issuerEndpoint), callback, requestId, serviceEndpoints);
   }
 
   async revoke(issuerEndpoint: string, token: string) {

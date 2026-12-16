@@ -1,99 +1,151 @@
-import type { DIDResolutionResult, Resolver } from "did-resolver";
-import { describe, expect, test, vi } from "vitest";
+import { Resolver, type DIDResolutionResult } from "did-resolver";
+import { decentralizedIdentifiersTests } from "../../../../tests/index.js";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from "vitest";
 import { DecentralizedIdentifiers } from "../index.js";
 
-describe("DecentralizedIdentifiers", () => {
-  test("coalesces simultaneous resolutions", async () => {
-    const dids = new DecentralizedIdentifiers();
-    const did = "did:web:example.com";
-    const found: DIDResolutionResult = {
-      didDocument: { id: did },
+describe("did:web and did:plc", () => {
+  const identifiers = [
+    "did:web:identity.foundation",
+    "did:plc:44ybard66vv44zksje25o7dz",
+  ];
+
+  beforeAll(() => {
+    vi.spyOn(Resolver.prototype, "resolve").mockImplementation(async (did) => ({
+      didDocument: identifiers.includes(did) ? { id: did } : null,
       didDocumentMetadata: {},
       didResolutionMetadata: {},
-    };
-    let finish!: (result: DIDResolutionResult) => void;
-    const lookup = vi.fn<Resolver["resolve"]>().mockImplementation(
-      () => new Promise((resolve) => { finish = resolve; }),
-    );
-    Object.defineProperty(dids, "resolver", { value: { resolve: lookup } });
+    }));
+  });
+  afterAll(() => vi.restoreAllMocks());
+
+  decentralizedIdentifiersTests(
+    () => new DecentralizedIdentifiers(),
+    identifiers,
+    "did:web:missing.example",
+  );
+});
+
+describe("DecentralizedIdentifiers", () => {
+  const did = "did:web:example.com";
+  const other = "did:web:other.test";
+  const found: DIDResolutionResult = {
+    didDocument: { id: did },
+    didDocumentMetadata: {},
+    didResolutionMetadata: {},
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  test.each([
+    { problem: "a missing document", didDocument: null, didResolutionMetadata: {} },
+    {
+      problem: "a mismatched ID",
+      didDocument: { id: other },
+      didResolutionMetadata: {},
+    },
+    {
+      problem: "a validation error",
+      didDocument: { id: did },
+      didResolutionMetadata: { error: "notFound" },
+    },
+  ])(
+    "retries $problem after one second",
+    async ({ didDocument, didResolutionMetadata }) => {
+      const lookup = vi
+        .spyOn(Resolver.prototype, "resolve")
+        .mockResolvedValueOnce({
+          didDocument,
+          didResolutionMetadata,
+          didDocumentMetadata: {},
+        })
+        .mockResolvedValue(found);
+      const dids = new DecentralizedIdentifiers();
+
+      await expect(dids.resolve(did)).rejects.toThrow();
+      vi.advanceTimersByTime(999);
+      await expect(dids.resolve(did)).rejects.toThrow();
+      expect(lookup).toHaveBeenCalledOnce();
+
+      vi.advanceTimersByTime(1);
+      await expect(dids.resolve(did)).resolves.toEqual(found.didDocument);
+      expect(lookup).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  test("shares an outstanding lookup and starts the failure timeout when it settles", async () => {
+    const request = Promise.withResolvers<DIDResolutionResult>();
+    const lookup = vi
+      .spyOn(Resolver.prototype, "resolve")
+      .mockReturnValueOnce(request.promise)
+      .mockImplementation(async (id) => ({ ...found, didDocument: { id } }));
+    const dids = new DecentralizedIdentifiers();
 
     const first = dids.resolve(did);
+    vi.advanceTimersByTime(5_000);
     const second = dids.resolve(did);
-    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledOnce();
+    const offline = new TypeError("Offline");
+    request.reject(offline);
+    await expect(first).rejects.toBe(offline);
+    await expect(second).rejects.toBe(offline);
 
-    finish(found);
-    await expect(Promise.all([first, second])).resolves.toEqual([
-      found.didDocument,
-      found.didDocument,
-    ]);
-
-    lookup.mockResolvedValue(found);
-    await expect(dids.resolve(did)).resolves.toEqual(found.didDocument);
-    expect(lookup).toHaveBeenCalledTimes(1);
-  });
-
-  test("learns rotated endpoints after expiry and retries a failed refresh", async () => {
-    const dids = new DecentralizedIdentifiers();
-    const did = "did:web:example.com";
-    const before: DIDResolutionResult = {
-      didDocument: { id: did, service: [{ id: "#bucket", type: "bucket", serviceEndpoint: "https://old.test" }] },
-      didDocumentMetadata: {}, didResolutionMetadata: {},
-    };
-    const after: DIDResolutionResult = {
-      ...before,
-      didDocument: { id: did, service: [{ id: "#bucket", type: "bucket", serviceEndpoint: "https://new.test" }] },
-    };
-    const lookup = vi.fn<Resolver["resolve"]>()
-      .mockResolvedValueOnce(before)
-      .mockRejectedValueOnce(new Error("Offline"))
-      .mockResolvedValue(after);
-    Object.defineProperty(dids, "resolver", { value: { resolve: lookup } });
-    const clock = vi.spyOn(Date, "now").mockReturnValue(0);
-    try {
-      await expect(dids.resolve(did)).resolves.toEqual(before.didDocument);
-      // Ordinary reads reuse the cached endpoint throughout its lifetime.
-      clock.mockReturnValue(60 * 60 * 1000 - 1);
-      await expect(dids.resolve(did)).resolves.toEqual(before.didDocument);
-      expect(lookup).toHaveBeenCalledTimes(1);
-
-      clock.mockReturnValue(60 * 60 * 1000);
-      await expect(dids.resolve(did)).rejects.toThrow("Offline");
-      // Expiry does not cache the failure or keep the old endpoint forever.
-      await expect(dids.resolve(did)).resolves.toEqual(after.didDocument);
-      expect(lookup).toHaveBeenCalledTimes(3);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  test("retries a failed resolution", async () => {
-    const dids = new DecentralizedIdentifiers();
-    const did = "did:web:example.com";
-    const found: DIDResolutionResult = {
-      didDocument: { id: did },
-      didDocumentMetadata: {},
-      didResolutionMetadata: {},
-    };
-    const lookup = vi.fn<Resolver["resolve"]>()
-      .mockResolvedValueOnce({
-        didDocument: null,
-        didDocumentMetadata: {},
-        didResolutionMetadata: { error: "notFound" },
-      })
-      .mockResolvedValueOnce(found);
-    Object.defineProperty(dids, "resolver", { value: { resolve: lookup } });
-
-    const failed = await Promise.allSettled([
-      dids.resolve(did),
-      dids.resolve(did),
-    ]);
-    expect(lookup).toHaveBeenCalledTimes(1);
-    expect(failed.map((result) => result.status)).toEqual([
-      "rejected",
-      "rejected",
-    ]);
-
-    await expect(dids.resolve(did)).resolves.toEqual(found.didDocument);
+    vi.advanceTimersByTime(999);
+    await expect(dids.resolve(did)).rejects.toBe(offline);
+    await expect(dids.resolve(other)).resolves.toEqual({ id: other });
     expect(lookup).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(1);
+    await expect(Promise.all([dids.resolve(did), dids.resolve(did)])).resolves.toEqual([
+      found.didDocument,
+      found.didDocument,
+    ]);
+    expect(lookup).toHaveBeenCalledTimes(3);
+  });
+
+  test("a failed refresh never falls back to the expired document", async () => {
+    const replacement = {
+      id: did,
+      service: [{ id: "#bucket", type: "bucket", serviceEndpoint: "https://new.test" }],
+    };
+    const lookup = vi
+      .spyOn(Resolver.prototype, "resolve")
+      .mockResolvedValueOnce(found)
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValue({ ...found, didDocument: replacement });
+    const dids = new DecentralizedIdentifiers();
+
+    await expect(dids.resolve(did)).resolves.toEqual(found.didDocument);
+    vi.advanceTimersByTime(60 * 60 * 1000 - 1);
+    await expect(dids.resolve(did)).resolves.toEqual(found.didDocument);
+    expect(lookup).toHaveBeenCalledOnce();
+
+    vi.advanceTimersByTime(1);
+    await expect(dids.resolve(did)).rejects.toThrow("Offline");
+    await expect(dids.resolve(did)).rejects.toThrow("Offline");
+    expect(lookup).toHaveBeenCalledTimes(2);
+
+    // A background tab can resume after expiry with the cleanup timer still
+    // pending. Its late callback must leave the new document alone.
+    vi.setSystemTime(Date.now() + 1_000);
+    await expect(dids.resolve(did)).resolves.toEqual(replacement);
+    vi.advanceTimersByTime(1_000);
+    await expect(dids.resolve(did)).resolves.toEqual(replacement);
+    expect(lookup).toHaveBeenCalledTimes(3);
   });
 });

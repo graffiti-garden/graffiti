@@ -1,30 +1,20 @@
-import { compactMessage, type IndexedMessage } from "../compact.js";
+import { compactMessage } from "../compact.js";
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import type { InboxMessage } from "../../../../index.js";
 
 export const inboxUrl = "https://example.test/inbox";
-const indexed = {
+const object = {
+  url: "https://example.test/object",
+  actor: "did:example:author",
+  channels: ["test"],
+  value: {},
+};
+
+export const message: InboxMessage = {
   messageId: "message-1",
-  body: {
-    object: {
-      url: "https://example.test/object",
-      actor: "did:example:author",
-      channels: ["test"],
-      value: {},
-    },
-    payload: new Uint8Array([2]),
-  },
+  payload: new Uint8Array([2]),
+  pinnedByMe: false,
 };
-
-export const message = {
-  messageId: indexed.messageId,
-  payload: indexed.body.payload,
-};
-
-export type IndexedInboxMessage = { messageId: string; body: Omit<IndexedMessage, "tags">; pinnedByMe?: boolean };
-export function compactInboxMessage({ messageId, body, pinnedByMe }: IndexedInboxMessage) {
-  return { id: messageId, m: compactMessage({ ...body, tags: [] }), ...(pinnedByMe === undefined ? {} : { p: pinnedByMe }) };
-}
 
 export function cborResponse(value: unknown) {
   return new Response(new Uint8Array(dagCborEncode(value)).slice(), {
@@ -33,5 +23,13 @@ export function cborResponse(value: unknown) {
 }
 
 export function queryPage(results: InboxMessage[], cursor: string, hasMore = false) {
-  return cborResponse({ results: results.map(entry => compactInboxMessage({ ...entry, body: { ...indexed.body, payload: entry.payload } })), hasMore, cursor });
+  return cborResponse({
+    results: results.map(({ messageId, payload, pinnedByMe }) => ({
+      id: messageId,
+      m: compactMessage({ object, tags: [], payload }),
+      p: pinnedByMe,
+    })),
+    hasMore,
+    cursor,
+  });
 }

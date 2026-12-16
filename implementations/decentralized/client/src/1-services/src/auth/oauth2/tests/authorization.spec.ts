@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { authorizationIssuersTests } from "../../../../tests/index.js";
 import { AuthorizationIssuers } from "../index.js";
-import { PendingLoginStorage } from "../../../../../shared/pending-login-storage.js";
+import { ExpiringStorage } from "../../../../../0-shared/expiring-storage.js";
 import * as oauth from "openid-client";
 
 // Copy native ESM exports so each test can replace and restore them with spies.
@@ -41,7 +42,16 @@ describe("AuthorizationIssuers", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-  it.each([false, true])("captures the return before exchanging its code (failure=%s)", async failure => {
+  authorizationIssuersTests(
+    () => new AuthorizationIssuers(),
+    "oauth2:https://provider.example",
+    ["https://provider.example/bucket", "https://provider.example/inbox"],
+    (redirect) => {
+      window.location.href = providerReturn(redirect).href;
+    },
+  );
+
+  it.each([false, true])("exchanges only the matching return once (failure=%s)", async failure => {
     const auth = new AuthorizationIssuers();
     const result = await auth.authorize("oauth2:https://provider.example", ["https://provider.example/bucket"]);
     const requestId = result.requestId!;
@@ -49,28 +59,37 @@ describe("AuthorizationIssuers", () => {
     const callback = providerReturn(result.redirect!);
     expect(window.location.assign).not.toHaveBeenCalled();
     Object.assign(window, { sessionStorage: storage() });
+    window.location.href = callback.href;
     const resumed = new AuthorizationIssuers();
-    expect(resumed.captureCallback(callback)).toBe(requestId);
+    await expect(resumed.readCallback("different")).resolves.toBeUndefined();
     expect(oauth.authorizationCodeGrant).not.toHaveBeenCalled();
-    expect(window.history.replaceState).toHaveBeenCalledWith(undefined, "", "https://app.example/#room");
-    await expect(resumed.readCallback("different")).rejects.toThrow();
+    expect(window.history.replaceState).not.toHaveBeenCalled();
     if (failure) {
       vi.mocked(oauth.authorizationCodeGrant).mockRejectedValueOnce(new Error("Denied"));
       await expect(resumed.readCallback(requestId)).rejects.toThrow("Denied");
     } else {
       await expect(resumed.readCallback(requestId)).resolves.toBe("token");
     }
-    await expect(resumed.readCallback(requestId)).rejects.toThrow();
+    expect(window.history.replaceState).toHaveBeenCalledWith(undefined, "", "https://app.example/#room");
+    await expect(resumed.readCallback(requestId)).resolves.toBeUndefined();
+    expect(oauth.authorizationCodeGrant).toHaveBeenCalledOnce();
   });
 
-  it("leaves other applications' OAuth returns alone and checks its own return path", async () => {
+  it("leaves unrelated returns and returns to other origins or paths alone", async () => {
     const auth = new AuthorizationIssuers();
     const { redirect, requestId } = await auth.authorize("oauth2:https://provider.example", []);
-    expect(auth.captureCallback(new URL("https://app.example/?code=fixture&state=unrelated"))).toBeUndefined();
-    expect(() => auth.captureCallback(providerReturn(redirect!, "https://app.example/elsewhere"))).toThrow("wrong page");
-    expect(auth.captureCallback(providerReturn(redirect!))).toBe(requestId);
-    expect(() => auth.captureCallback(providerReturn(redirect!))).toThrow("missing authorization state");
+    for (const url of [
+      new URL("https://app.example/?code=fixture&state=unrelated"),
+      providerReturn(redirect!, "https://app.example/elsewhere"),
+      providerReturn(redirect!, "https://app.example:8443/"),
+    ]) {
+      window.location.href = url.href;
+      await expect(auth.readCallback(requestId!)).resolves.toBeUndefined();
+    }
+    expect(window.history.replaceState).not.toHaveBeenCalled();
     expect(oauth.authorizationCodeGrant).not.toHaveBeenCalled();
+    window.location.href = providerReturn(redirect!).href;
+    await expect(auth.readCallback(requestId!)).resolves.toBe("token");
   });
 
   it("keeps redirects in separate tabs independent", async () => {
@@ -82,15 +101,21 @@ describe("AuthorizationIssuers", () => {
       callbacks.set(requestId!, providerReturn(redirect!));
     }
     expect(callbacks.size).toBe(2);
+    const [firstId, secondId] = callbacks.keys();
+    window.location.href = callbacks.get(secondId!)!.href;
+    await expect(auth.readCallback(firstId!)).resolves.toBeUndefined();
+    expect(oauth.authorizationCodeGrant).not.toHaveBeenCalled();
+    expect(window.history.replaceState).not.toHaveBeenCalled();
     for (const [id, callback] of [...callbacks].reverse()) {
       const resumed = new AuthorizationIssuers();
-      expect(resumed.captureCallback(callback)).toBe(id);
+      window.location.href = callback.href;
       await expect(resumed.readCallback(id)).resolves.toBe("token");
     }
+    expect(oauth.authorizationCodeGrant).toHaveBeenCalledTimes(2);
   });
 
   it("expires abandoned redirect records without consuming another active redirect", () => {
-    const pending = new PendingLoginStorage("test-pending:");
+    const pending = new ExpiringStorage("test-pending:");
     pending.save("old", { state: "old" });
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10 * 60 * 1000 + 1);
     pending.save("new", { state: "new" });

@@ -1,4 +1,4 @@
-import { GraffitiBytesJSONSchema, type JSONSchema } from "@graffiti-garden/api";
+import { GraffitiBytesJSONSchema, GraffitiErrorNotFound, type JSONSchema } from "@graffiti-garden/api";
 import { assert, describe, expect, test } from "vitest";
 import { readdir, readFile } from "node:fs/promises";
 import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
@@ -103,6 +103,34 @@ describe("Inbox retention", () => {
     }
   });
 
+  test("a filter on additional properties cannot break a query containing binary data", async () => {
+    const channel = crypto.randomUUID();
+    const entry = message(crypto.getRandomValues(new Uint8Array(32)));
+    const index = { ...entry.object, channels: [channel], value: { data: new Blob(["example"]) } };
+    const endpoint = owner.inboxEndpoint;
+    const id = await inboxes.send(endpoint, index, new Uint8Array());
+    const data = { not: { additionalProperties: { type: "number" } } } as const;
+    const schema = { properties: { value: { properties: { data } } } };
+    const results = await Array.fromAsync(inboxes.query(endpoint, { channels: [channel], schema }, { token: owner.token }));
+    expect(results.map(result => result.messageId)).toContain(id);
+  });
+
+  test("nested text fields can be queried alongside Blobs with a text method", async () => {
+    const channel = crypto.randomUUID();
+    const endpoint = owner.inboxEndpoint;
+    const send = (body: object) => inboxes.send(
+      endpoint,
+      { ...message().object, channels: [channel], value: { body } },
+      new Uint8Array(),
+    );
+    await send(new Blob(["binary"]));
+    const id = await send({ text: "note" });
+    const body = { properties: { text: { type: "string" } }, required: ["text"] } as const;
+    const schema = { properties: { value: { properties: { body } } } };
+    const results = await Array.fromAsync(inboxes.query(endpoint, { channels: [channel], schema }, { token: owner.token }));
+    expect(results.map(result => result.messageId)).toContain(id);
+  });
+
   test("distinguishes indexed byte strings from JSON records and exports the opaque payload", async () => {
     const tag = crypto.getRandomValues(new Uint8Array(32));
     const send = (data: object) => {
@@ -120,13 +148,11 @@ describe("Inbox retention", () => {
     }, owner.token);
     const { results } = await matching(GraffitiBytesJSONSchema);
     expect(results.map(result => result.messageId)).toEqual([emptyBytes, bytes]);
-    let page = await inboxes.export(owner.inboxEndpoint, owner.token);
-    while (page.hasMore && !page.results.some(result => result.messageId === bytes)) {
-      page = await inboxes.export(owner.inboxEndpoint, owner.token, page.cursor);
-    }
-    const exported = page.results.find(result => result.messageId === bytes);
+    const exported = (await Array.fromAsync(inboxes.export(owner.inboxEndpoint, owner.token)))
+      .find(result => result.messageId === bytes);
+    assert(exported);
+    expect(exported).not.toHaveProperty("index");
     for (const entry of [results[1], exported]) {
-      assert(entry);
       expect(entry.payload).toEqual(new Uint8Array());
     }
     const records = await matching({ not: GraffitiBytesJSONSchema });
@@ -142,8 +168,8 @@ describe("Inbox retention", () => {
       sendMessage(decentralizedSharedInbox, shared), sendMessage(decentralizedSharedInbox, pinned),
       sendMessage(owner.inboxEndpoint, personal), sendMessage(decentralizedSharedInbox, recent),
     ]);
-    await inboxes.pin(decentralizedSharedInbox, [ids[1]], owner.token);
-    await inboxes.pin(decentralizedSharedInbox, [ids[1]], other.token);
+    await inboxes.pin(decentralizedSharedInbox, ids[1], owner.token);
+    await inboxes.pin(decentralizedSharedInbox, ids[1], other.token);
     const db = await environment.database();
     // One scheduled run must drain a backlog larger than one delete batch.
     const backlogPrefix = crypto.randomUUID();
@@ -159,15 +185,20 @@ describe("Inbox retention", () => {
     expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.messageId)).toEqual([ids[1], ids[3]]);
     expect((await query(owner.inboxEndpoint, { tags: personal.tags, schema: {} }, owner.token)).results.map((m) => m.messageId)).toEqual([ids[2]]);
     // An expired entry cannot be rescued by a late pin, even before physical GC.
-    await expect(inboxes.pin(decentralizedSharedInbox, [ids[0]], owner.token)).rejects.toThrow();
-    // Including a live entry must not turn that failure into partial pinning.
-    await expect(inboxes.pin(decentralizedSharedInbox, [ids[0], ids[3]], owner.token)).rejects.toThrow();
+    // An expired entry does not prevent a concurrent live entry from being pinned.
+    await Promise.all([
+      expect(inboxes.pin(decentralizedSharedInbox, ids[0], owner.token))
+        .rejects.toBeInstanceOf(GraffitiErrorNotFound),
+      expect(inboxes.pin(decentralizedSharedInbox, ids[3], owner.token))
+        .resolves.toBeUndefined(),
+    ]);
     expect(await db.prepare(`SELECT p.message_seq FROM inbox_message_pins p
         JOIN inbox_messages m ON m.message_seq = p.message_seq WHERE m.message_id = ?`)
-      .bind(ids[3]).first()).toBeNull();
-    await inboxes.unpin(decentralizedSharedInbox, [ids[1]], owner.token);
+      .bind(ids[3]).first()).not.toBeNull();
+    await inboxes.unpin(decentralizedSharedInbox, ids[3], owner.token);
+    await inboxes.unpin(decentralizedSharedInbox, ids[1], owner.token);
     expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.messageId)).toContain(ids[1]);
-    await inboxes.unpin(decentralizedSharedInbox, [ids[1]], other.token);
+    await inboxes.unpin(decentralizedSharedInbox, ids[1], other.token);
     expect((await query(decentralizedSharedInbox, { tags, schema: {} })).results.map((m) => m.messageId)).toEqual([ids[3]]);
     await environment.collectExpiredMessages();
     expect(await db.prepare("SELECT COUNT(*) AS count FROM inbox_messages WHERE message_id LIKE ?")
@@ -194,12 +225,21 @@ describe("Inbox retention", () => {
     expect(await sendMessage(decentralizedSharedInbox, sending)).toBe(first);
     expect(await row()).toEqual(before);
     expect(await sequence()).toBe(beforeSequence);
-    const initial = await query(decentralizedSharedInbox, { tags: sending.tags, schema: {} });
+    const filter = { tags: sending.tags, schema: {} };
+    const initial = await query(decentralizedSharedInbox, filter);
+    expect(initial.results.map((m) => m.messageId)).toEqual([first]);
     await db.prepare("UPDATE inbox_messages SET created_at = 0 WHERE message_id = ?").bind(first).run();
+
+    // Expiry is silent. Only a subsequent delivery advances the result stream.
+    expect((await query(decentralizedSharedInbox, filter)).results).toEqual([]);
+    const cursor = encodeCursor({ ...decodeCursor(initial.cursor), waitTil: 0 });
+    const resume = () => Array.fromAsync(inboxes.query(decentralizedSharedInbox, { cursor }));
+    expect(await resume()).toEqual([]);
     const replacement = await sendMessage(decentralizedSharedInbox, sending);
     expect(replacement).not.toBe(first);
-    const cursor = encodeCursor({ ...decodeCursor(initial.cursor), waitTil: 0 });
-    expect((await query(decentralizedSharedInbox, { cursor })).results.map((m) => m.messageId)).toEqual([replacement]);
+    expect(await resume()).toEqual([
+      { messageId: replacement, payload: sending.payload, pinnedByMe: false },
+    ]);
   });
 
   test("bulk tag indexing handles binary tags and empty sets, and repairs missing rows", async () => {

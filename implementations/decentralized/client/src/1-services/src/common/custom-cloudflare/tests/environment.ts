@@ -214,12 +214,6 @@ export class DecentralizedTestEnvironment {
         ],
       });
     }
-    for (const did of [
-      "did:web:identity.foundation",
-      "did:plc:44ybard66vv44zksje25o7dz",
-    ]) {
-      documents.set(did, { id: did });
-    }
 
     this.mocks.push(
       vi.spyOn(Resolver.prototype, "resolve").mockImplementation(async (did) => ({

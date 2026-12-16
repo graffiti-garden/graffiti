@@ -1,21 +1,38 @@
 import { describe, expect, test } from "vitest";
-import { createInboxAdapters } from "../../../index.js";
-import { expectSharedInboxPins } from "../../../../tests/shared-inbox.js";
-import { expectInboxQueries } from "../../../../tests/inbox-query.js";
+import { GraffitiErrorNotFound } from "@graffiti-garden/api";
+import { Inboxes } from "../index.js";
+import { Inboxes as InboxService } from "../../index.js";
+import { sharedInboxTests } from "../../../../tests/index.js";
 import { decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
 import { usePinFixture } from "./pin-fixture.js";
 
 describe("Shared inbox pins", () => {
   const [owner, other] = decentralizedTestUsers;
-  const adapter = createInboxAdapters().shared(decentralizedSharedInbox);
   const { environment, message, send, update, pins } = usePinFixture();
 
-  test("queries by URL or channel and applies the schema", () =>
-    expectInboxQueries(adapter, decentralizedSharedInbox, owner.token));
+  sharedInboxTests(
+    () => new InboxService(new Inboxes()),
+    decentralizedSharedInbox,
+    owner.token,
+    other.token,
+  );
+
+  test("Cloudflare permits public reads of its shared inbox only", async () => {
+    const inboxes = new Inboxes();
+    const { object, payload } = message();
+    const lookup = { url: object.url, schema: {} };
+    const sharedId = await inboxes.send(decentralizedSharedInbox, object, payload);
+    const personalId = await inboxes.send(owner.inboxEndpoint, object, payload);
+    await inboxes.pin(decentralizedSharedInbox, sharedId, owner.token);
+    const shared = await Array.fromAsync(inboxes.query(decentralizedSharedInbox, lookup));
+    expect(shared).toEqual([{ messageId: sharedId, payload, pinnedByMe: false }]);
+    await expect(inboxes.export(decentralizedSharedInbox, owner.token).next()).rejects.toThrow();
+    await expect(inboxes.query(owner.inboxEndpoint, lookup).next()).rejects.toThrow();
+    const personal = await Array.fromAsync(inboxes.query(owner.inboxEndpoint, lookup, { token: owner.token }));
+    expect(personal).toMatchObject([{ messageId: personalId, payload }]);
+  });
 
   test("pins are idempotent and accounts can only remove their own", async () => {
-    await expectSharedInboxPins(adapter, decentralizedSharedInbox,
-      owner.token, other.token, message());
     const id = await send(decentralizedSharedInbox);
     const db = await environment.database();
     const createdAt = () => db.prepare(`
@@ -54,13 +71,24 @@ describe("Shared inbox pins", () => {
     expect(repinnedTimestamp).toBeLessThanOrEqual(Date.now());
   });
 
-  test("rejects a batch containing a missing or foreign-inbox message atomically", async () => {
+  test("isolates missing and foreign IDs when the worker rejects a mixed batch", async () => {
     const id = await send(decentralizedSharedInbox);
     const foreign = await send(owner.inboxEndpoint);
-    for (const missing of ["missing", foreign]) {
-      expect((await update(decentralizedSharedInbox, "pin", [id, missing], owner.token)).status).toBe(404);
-      expect((await pins(id)).results).toEqual([]);
-    }
+    const response = await update(
+      decentralizedSharedInbox, "pin", [id, "missing", foreign, "missing"], owner.token,
+    );
+    expect(response.status).toBe(404);
+    expect((await pins(id)).results).toEqual([]);
+
+    const inboxes = new Inboxes();
+    const pin = (target: string) => inboxes.pin(decentralizedSharedInbox, target, owner.token);
+    await Promise.all([
+      pin(id),
+      expect(pin("missing")).rejects.toThrow(GraffitiErrorNotFound),
+      expect(pin(foreign)).rejects.toThrow(GraffitiErrorNotFound),
+    ]);
+    expect((await pins(id)).results).toEqual([{ account_id: owner.accountId }]);
+    expect((await pins(foreign)).results).toEqual([]);
   });
 
   test("bounds batches and accepts the full batch without exceeding SQL parameter limits", async () => {

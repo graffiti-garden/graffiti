@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { accountProvidersTests } from "../../../../tests/index.js";
 import { AccountProviders } from "../index.js";
 
 const providerEndpoint = "https://provider.example";
@@ -29,6 +30,13 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+accountProvidersTests(() => new AccountProviders(), providerEndpoint, (redirect, action) => {
+  const returnUrl = redirect.searchParams.get("redirect_uri")!;
+  const callback = new URL(action === "create" ? decodeURIComponent(returnUrl) : returnUrl);
+  callback.searchParams.set("actor", "did:example:bob");
+  window.location.href = callback.href;
+});
+
 it.each(["choose", "create"] as const)("uses the advertised %s page and resumes the matching request", async action => {
   const result = await new AccountProviders()[action](providerEndpoint);
   const requestId = result.requestId!;
@@ -41,12 +49,14 @@ it.each(["choose", "create"] as const)("uses the advertised %s page and resumes 
   expect(callback.searchParams.has("room")).toBe(false);
   expect(callback.hash).toBe("");
   callback.searchParams.set("actor", encodeURIComponent("did:example:bob"));
+  const original = window.location.href;
+  window.location.href = callback.href;
   const resumed = new AccountProviders();
-  expect(resumed.captureCallback(callback)).toBe(requestId);
-  expect(window.history.replaceState).toHaveBeenCalledWith(undefined, "", window.location.href);
-  await expect(resumed.readCallback("wrong")).rejects.toThrow();
+  await expect(resumed.readCallback("wrong")).resolves.toBeUndefined();
+  expect(window.history.replaceState).not.toHaveBeenCalled();
   await expect(resumed.readCallback(requestId)).resolves.toBe("did:example:bob");
-  await expect(resumed.readCallback(requestId)).rejects.toThrow();
+  expect(window.history.replaceState).toHaveBeenCalledWith(undefined, "", original);
+  await expect(resumed.readCallback(requestId)).resolves.toBeUndefined();
 });
 
 it.each([
@@ -65,8 +75,12 @@ it("requires an HTTPS provider before requesting metadata", async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("ignores unrelated actor parameters", () => {
-  expect(new AccountProviders().captureCallback(new URL("https://app.example/?actor=bob"))).toBeUndefined();
+it("ignores unrelated actor parameters", async () => {
+  const provider = new AccountProviders();
+  const { requestId } = await provider.choose(providerEndpoint);
+  window.location.href = "https://app.example/login?actor=bob";
+  await expect(provider.readCallback(requestId!)).resolves.toBeUndefined();
+  expect(window.history.replaceState).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -76,13 +90,26 @@ it.each([
   const { redirect, requestId } = await new AccountProviders()[action](providerEndpoint);
   const returnUrl = redirect!.searchParams.get("redirect_uri")!;
   const resumed = new AccountProviders();
-  resumed.captureCallback(new URL(action === "create" ? decodeURIComponent(returnUrl) : returnUrl));
+  window.location.href = action === "create" ? decodeURIComponent(returnUrl) : returnUrl;
   await expect(resumed.readCallback(requestId!)).rejects.toThrow(new Error(message));
+  await expect(resumed.readCallback(requestId!)).resolves.toBeUndefined();
 });
 
-it("gives each outstanding provider redirect its own ID", async () => {
+it("leaves a nonmatching request available to finish in another tab", async () => {
   const provider = new AccountProviders();
   const first = await provider.choose(providerEndpoint);
   const second = await provider.choose(providerEndpoint);
-  expect(first.requestId).not.toBe(second.requestId);
+  const firstReturn = new URL(first.redirect!.searchParams.get("redirect_uri")!);
+  const secondReturn = new URL(second.redirect!.searchParams.get("redirect_uri")!);
+  firstReturn.searchParams.set("actor", "did:example:alice");
+  secondReturn.searchParams.set("actor", "did:example:bob");
+
+  window.location.href = secondReturn.href;
+  const inSecondTab = new AccountProviders();
+  await expect(inSecondTab.readCallback(first.requestId!)).resolves.toBeUndefined();
+  expect(window.history.replaceState).not.toHaveBeenCalled();
+  await expect(inSecondTab.readCallback(second.requestId!)).resolves.toBe("did:example:bob");
+
+  window.location.href = firstReturn.href;
+  await expect(new AccountProviders().readCallback(first.requestId!)).resolves.toBe("did:example:alice");
 });
