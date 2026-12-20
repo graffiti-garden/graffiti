@@ -378,9 +378,9 @@ test.each(["retry", "cancel", "deleted elsewhere"])(
   },
 );
 
-test.each([false, true])(
-  "cancel an upload missing from the author's inbox (key reused: %s)",
-  async (reused) => {
+test.each(["present", "missing"])(
+  "cancel an upload missing from the author's inbox (key %s)",
+  async (state) => {
     const { writer, client, author, waitForRetry } = await setup(0);
     const put = vi.spyOn(writer.buckets, "put");
     vi.spyOn(writer.inboxes, "send").mockRejectedValueOnce(
@@ -388,15 +388,16 @@ test.each([false, true])(
     );
     const post = await writer.post(draft(), author);
     await waitForRetry(post.url);
-    const [serviceEndpoint, key, bytes, token] = put.mock.calls[0];
-    const replacement = new Uint8Array(bytes.byteLength).fill(7);
-    if (reused) await writer.buckets.put(serviceEndpoint, key, replacement, token);
+    const [serviceEndpoint, key, , token] = put.mock.calls[0];
+    if (state === "missing") await writer.buckets.delete(serviceEndpoint, key, token);
     const next = client();
+    const has = vi.spyOn(next.buckets, "has");
+    const remove = vi.spyOn(next.buckets, "delete");
     await next.delete(post, author);
     await next.flush(post.url, author);
-    const read = writer.buckets.get(serviceEndpoint, key);
-    if (reused) await expect(read).resolves.toEqual(replacement);
-    else await expect(read).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    expect(has).toHaveBeenCalledWith(serviceEndpoint, key);
+    expect(remove).toHaveBeenCalledTimes(state === "present" ? 1 : 0);
+    expect(await writer.buckets.has(serviceEndpoint, key)).toBe(false);
   },
 );
 

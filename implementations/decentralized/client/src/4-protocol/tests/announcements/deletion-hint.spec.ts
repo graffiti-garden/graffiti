@@ -132,7 +132,7 @@ describe("Verified deletion hints", () => {
     expect(has).not.toHaveBeenCalled();
   });
 
-  test("does not delete a key that has been reused for different bytes since it was cached", async () => {
+  test("a forged announcement cannot make the author delete another object's key", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
     serveMessages(graffiti, [message]);
@@ -141,8 +141,14 @@ describe("Verified deletion hints", () => {
     const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
     expect(await graffiti.get(object.url, {}, { actor })).toEqual(object);
 
-    read.mockResolvedValue(new Uint8Array([42]));
-    // No valid copy remains for this URL. The unrelated bytes must survive.
+    // The URL is familiar, but the only announcement now points to another post.
+    const other = await graffiti.announcement("other");
+    const forged = {
+      messageId: "forged",
+      payload: inboxPayload(object, { key: "other", size: other.bytes.length }),
+    };
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([forged]));
+    read.mockResolvedValue(other.bytes);
     await expect(graffiti.delete(object.url, { actor })).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
     );
@@ -1571,7 +1577,7 @@ describe("Verified deletion hints", () => {
   });
 
   test.each(["hint", "miss", "both"])(
-    "a reused old key cannot keep a deleted object alive (%s)",
+    "a deletion is confirmed when both keys from a rotation are gone (%s)",
     async (evidence) => {
       const graffiti = new ValidationGraffiti();
       const { object, message, bytes } = await graffiti.announcement("old");
@@ -1585,15 +1591,8 @@ describe("Verified deletion hints", () => {
       graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
       const rotated = await collectDiscovery(graffiti.continueDiscover(first.cursor));
 
-      // The bucket has reused the old key for a different object.
-      const unrelated = await graffiti.announcement("unrelated");
-      vi.spyOn(graffiti.buckets, "has").mockImplementation(
-        async (_, key) => key === "old",
-      );
-      read.mockImplementation(async (_, key) => {
-        if (key === "old") return unrelated.bytes;
-        throw new GraffitiErrorNotFound();
-      });
+      const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+      read.mockRejectedValue(new GraffitiErrorNotFound());
       if (evidence !== "hint")
         vi.mocked(graffiti.buckets.get).mockRejectedValueOnce(
           new GraffitiErrorNotFound(),
@@ -1606,6 +1605,7 @@ describe("Verified deletion hints", () => {
       );
       const deleted = await collectDiscovery(graffiti.continueDiscover(rotated.cursor));
       expect(deleted.entries).toEqual([{ object, tombstone: true }]);
+      expect(has).toHaveBeenCalledWith(bucketEndpoint, "old");
       await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
         GraffitiErrorNotFound,
       );
@@ -1858,7 +1858,7 @@ describe("Verified deletion hints", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  test("discovery verifies a fallback key with one bounded read", async () => {
+  test("a live older key rules out deletion without downloading the record", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
     serveMessages(graffiti, [message]);
@@ -1874,18 +1874,12 @@ describe("Verified deletion hints", () => {
     const has = vi
       .spyOn(graffiti.buckets, "has")
       .mockImplementation(async (_, key) => key === "original");
-    read.mockClear().mockImplementation(async (_, key) => {
-      if (key === "original") return bytes;
-      throw new GraffitiErrorNotFound();
-    });
+    read.mockClear();
     const result = await collectDiscovery(graffiti.continueDiscover(second.cursor));
     expect(result.entries).toEqual([]);
-    expect(has).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "replacement");
-    expect(read).toHaveBeenCalledExactlyOnceWith(
-      bucketEndpoint,
-      "original",
-      expect.objectContaining({ maxBytes: bytes.length, refresh: true }),
-    );
+    expect(has).toHaveBeenCalledWith(bucketEndpoint, "replacement");
+    expect(has).toHaveBeenCalledWith(bucketEndpoint, "original");
+    expect(read).not.toHaveBeenCalled();
   });
 
   test.each(["discover", "get"])(
@@ -1935,8 +1929,8 @@ describe("Verified deletion hints", () => {
         ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
       }
       expect(read).not.toHaveBeenCalled();
-      // The smaller read left the rotation unresolved. A larger read
-      // can verify the original when its announcement is available again.
+      // The original is still live. A larger read can retrieve it when
+      // its announcement is available again.
       graffiti.inboxes.query.mockReturnValueOnce(
         inboxStream([hint(original), original]),
       );
@@ -1966,24 +1960,20 @@ describe("Verified deletion hints", () => {
     // A hint can prompt a check of both keys. It cannot supply the
     // reader's announcement, even when the replacement still exists.
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
-    vi.spyOn(graffiti.buckets, "has").mockImplementation(
-      async (_, key) => key === "new",
-    );
+    const has = vi
+      .spyOn(graffiti.buckets, "has")
+      .mockImplementation(async (_, key) => key === "new");
     read.mockImplementation(async (_, key) => {
       if (key === "old") throw new GraffitiErrorNotFound();
       return bytes;
     });
     read.mockClear();
     await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
-    expect(read).toHaveBeenCalledWith(
-      bucketEndpoint,
-      "new",
-      expect.objectContaining({ refresh: true }),
-    );
-    expect(read.mock.calls.filter(([, key]) => key === "new")).toHaveLength(1);
+    expect(has).toHaveBeenCalledWith(bucketEndpoint, "old");
+    expect(has).toHaveBeenCalledWith(bucketEndpoint, "new");
+    expect(read).not.toHaveBeenCalled();
 
     // When both announcements reappear, the old key is still gone.
-    read.mockClear();
     await expect(refresh()).resolves.toEqual(visible);
     expect(read).toHaveBeenCalledWith(
       bucketEndpoint,

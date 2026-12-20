@@ -12,8 +12,8 @@ import { OutboxStore, type Pending } from "./store.js";
 import { UnloadWarning } from "./unload-warning.js";
 import { PendingChanges } from "./view.js";
 import { AlreadyDeleted, type Write } from "./types.js";
-import { Delivery } from "./delivery.js";
-export { AlreadyDeleted, Delivery };
+import { DeliveryProgress } from "./delivery-progress.js";
+export { AlreadyDeleted, DeliveryProgress };
 
 // Give unreachable destinations a day, backing off to one attempt per hour.
 const DELIVERY_WINDOW = 24 * 60 * 60 * 1000;
@@ -40,13 +40,12 @@ export class Outbox<T> {
       post(
         post: { object: GraffitiObjectBase; data: T },
         session: GraffitiSession,
-        delivery?: Delivery<T>,
+        deliveryProgress?: DeliveryProgress<T>,
       ): Promise<void>;
       delete(
-        url: string,
+        deletion: { object: GraffitiObjectBase; data?: T } | { url: string },
         session: GraffitiSession,
-        pending?: { object: GraffitiObjectBase; data?: T },
-        delivery?: Delivery<T>,
+        deliveryProgress?: DeliveryProgress<T>,
       ): Promise<GraffitiObjectBase>;
     },
     private readonly gracePeriod = 0,
@@ -135,22 +134,27 @@ export class Outbox<T> {
 
       const expired =
         pending.expiresAt !== undefined && Date.now() >= pending.expiresAt;
-      const delivery = new Delivery<T>(pending.remainingDestinations, (data) =>
-        store.checkpoint(pending, data),
+      const deliveryProgress = new DeliveryProgress<T>(
+        pending.remainingDestinations,
+        (data) => store.checkpoint(pending, data),
       );
       this.writes.remove(url);
       try {
         if (expired) throw new Error("Announcement delivery expired");
 
+        if (pending.object.url !== url)
+          throw new Error("Outbox entry does not match its URL");
         if (pending.tombstone)
-          await this.deliver.delete(url, session, pending, delivery);
+          await this.deliver.delete(pending, session, deliveryProgress);
         else {
           await store.start(pending);
-          await this.deliver.post(pending, session, delivery);
+          await this.deliver.post(pending, session, deliveryProgress);
         }
-        if (delivery.failed.size) {
-          pending.remainingDestinations = [...delivery.failed];
-          throw delivery.firstError ?? new Error("Destination no longer available");
+        if (deliveryProgress.failed.size) {
+          pending.remainingDestinations = [...deliveryProgress.failed];
+          throw (
+            deliveryProgress.firstError ?? new Error("Destination no longer available")
+          );
         }
         await store.remove(url);
       } catch (error) {
@@ -174,7 +178,7 @@ export class Outbox<T> {
 
         // Time spent waiting for the bucket doesn't use up the delivery window.
         const now = Date.now();
-        if (delivery.failed.size) pending.expiresAt ??= now + DELIVERY_WINDOW;
+        if (deliveryProgress.failed.size) pending.expiresAt ??= now + DELIVERY_WINDOW;
         if (pending.expiresAt !== undefined) {
           pending.delay = pending.delay
             ? Math.min(pending.delay * 2, MAX_RETRY_DELAY)
@@ -202,7 +206,7 @@ export class Outbox<T> {
     getObject: () => Promise<GraffitiObjectBase>,
   ) {
     const store = await this.store;
-    if (!store) return this.deliver.delete(url, session);
+    if (!store) return this.deliver.delete({ url }, session);
     return store.lock(url, async () => {
       const pending = await store.get(url);
       const object = pending?.object ?? (await getObject());

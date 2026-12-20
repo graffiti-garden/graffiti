@@ -6,6 +6,7 @@ import { decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { Inboxes } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
 import { Inboxes as InboxService } from "../../../1-services/src/index.js";
+import { PinQueue } from "../../../1-services/src/inboxes/pins.js";
 import {
   decentralizedSharedInbox,
   decentralizedTestUsers,
@@ -70,6 +71,11 @@ describe("Deleted announcement cleanup", () => {
     expect(scan.entries).toEqual([]);
     expect(read).not.toHaveBeenCalled();
 
+    // A single failed release should not stop cleanup of the other messages.
+    graffiti.inboxes.unpin.mockImplementation(InboxService.prototype.unpin);
+    vi.spyOn(PinQueue.prototype, "request").mockImplementation(async (_, id) => {
+      if (id === "pending") throw new Error("Unpin failed");
+    });
     await graffiti.delete(object.url, session);
     expect(graffiti.inboxes.query).toHaveBeenCalledWith(
       shared,
@@ -207,9 +213,12 @@ describe("Deleted announcement cleanup", () => {
     const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(
       original.bytes,
     );
-    const unpin = vi
-      .spyOn(graffiti.inboxService, "unpin")
-      .mockRejectedValueOnce(new TypeError("Offline"));
+    const unpin = graffiti.inboxes.unpin.mockImplementation(
+      InboxService.prototype.unpin,
+    );
+    vi.spyOn(PinQueue.prototype, "request").mockRejectedValueOnce(
+      new Error("Could not record cleanup"),
+    );
     const first = await collectDiscovery(graffiti.discover([channel], {}, { actor }));
     graffiti.inboxes.query.mockReturnValueOnce(
       inboxStream([
@@ -378,11 +387,12 @@ describe("Deleted announcement cleanup with server", () => {
     )!.id;
     await inboxes.pin(decentralizedSharedInbox, sharedId, recipient.token);
     const unpin = vi
-      .spyOn(InboxService.prototype, "unpin")
+      .spyOn(PinQueue.prototype, "request")
       .mockRejectedValue(new TypeError("Could not record cleanup"));
     try {
       // The object is deleted and hints are sent, but both original pins remain.
       await writer.delete(object, session);
+      await vi.waitFor(() => expect(unpin).toHaveBeenCalledTimes(2));
     } finally {
       unpin.mockRestore();
     }

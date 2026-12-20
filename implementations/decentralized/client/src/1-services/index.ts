@@ -432,7 +432,10 @@ export interface Inboxes {
   /**
    * Ask the inbox to keep a message available on this account's behalf
    * until {@link unpin}. Retention is best effort and the message may
-   * expire, for example if the client is offline for a while.
+   * expire, for example if the client is offline for a while and cannot
+   * keep the message alive. The promise will always resolve, even if the
+   * inbox cannot retain the message.
+   *
    * Pinning is idempotent: repeated requests have the same effect as one.
    */
   pin(
@@ -448,6 +451,7 @@ export interface Inboxes {
    * Withdraw this account's request to retain the message.
    * Other accounts' requests are unaffected.
    * Like {@link pin}, unpinning is best effort and idempotent.
+   * The promise resolves even if the inbox cannot withdraw the request.
    */
   unpin(
     /** The endpoint of the inbox containing the message. */

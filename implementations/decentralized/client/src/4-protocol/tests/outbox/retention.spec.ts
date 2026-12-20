@@ -24,15 +24,15 @@ async function pinned(url: string) {
   return messages.filter((message) => message.sponsor !== null).length;
 }
 
-test("a retention request rejected by the inbox cannot roll back a post or hide a read", async () => {
+test("a failure to queue a pin cannot roll back a post or hide a read", async () => {
   const [alice, bob] = sessions;
   const writer = client(),
     reader = client();
   const failure = new Error("Unable to queue retention");
   const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
   onTestFinished(() => warnings.mockRestore());
-  const pin = vi.spyOn(writer.inboxes, "pin").mockRejectedValue(failure);
-  const retain = vi.spyOn(reader.inboxes, "pin").mockRejectedValue(failure);
+  const pin = vi.spyOn(PinQueue.prototype, "request").mockRejectedValue(failure);
+  onTestFinished(() => pin.mockRestore());
   const post = await writer.post(
     { value: {}, channels: [], allowed: [bob.actor] },
     alice,
@@ -40,7 +40,7 @@ test("a retention request rejected by the inbox cannot roll back a post or hide 
   await writer.flush(post.url, alice);
   expect(pin).toHaveBeenCalledOnce();
   expect(await reader.get(post, {}, bob)).toMatchObject({ url: post.url });
-  expect(retain).toHaveBeenCalledOnce();
+  expect(pin).toHaveBeenCalledTimes(2);
   expect(await createGraffiti().get(post, {}, alice)).toEqual(post);
 });
 

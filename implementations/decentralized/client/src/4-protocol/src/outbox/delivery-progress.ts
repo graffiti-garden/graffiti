@@ -2,7 +2,7 @@
  * Run each send on the first attempt and only repeat the failed ones.
  * The outbox saves destination IDs, so a retry can use the current login.
  */
-export class Delivery<T> {
+export class DeliveryProgress<T> {
   readonly failed: Set<string>;
   readonly retryingSends: boolean;
   firstError?: unknown;

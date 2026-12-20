@@ -35,7 +35,7 @@ export class Media {
     private readonly protocol: Pick<
       Protocol,
       | "prepareForStorage"
-      | "publish"
+      | "publishRecord"
       | "objectStorageKeys"
       | "getRecord"
       | "deleteRecord"
@@ -58,7 +58,7 @@ export class Media {
       this.protocol.sessions.resolveSession(session).storageBucket;
     const { key } = data.storageReference;
     try {
-      await this.protocol.publish({ object, data }, session);
+      await this.protocol.publishRecord({ object, data }, session);
     } catch (error) {
       // Roll back on failure. Even a failed upload may have reached
       // the bucket before the response was lost.
@@ -177,7 +177,10 @@ export class Media {
     const resolvedSession = this.protocol.sessions.resolveSession(session);
     const bucketEndpoint = resolvedSession.storageBucket.serviceEndpoint;
 
-    const result = await this.protocol.deleteRecord("media", mediaUrl, session);
+    const result = await this.protocol.deleteRecord(
+      { url: mediaUrl, kind: "media" },
+      session,
+    );
 
     if (!("key" in result.value && typeof result.value.key === "string"))
       throw new Error(

@@ -71,11 +71,26 @@ export class Inboxes implements InboxService {
     return this.provider.export(...args);
   }
 
+  // The queue retries remote failures. Even a failure to queue the request
+  // shouldn't fail a post, read or deletion.
+  private async requestPinChange(
+    operation: "pin" | "unpin",
+    endpoint: string,
+    id: string,
+    token: string,
+  ) {
+    try {
+      await this.pins(endpoint, token).request(operation, id, token);
+    } catch (error) {
+      console.warn(`Could not queue inbox ${operation}`, error);
+    }
+  }
+
   pin(endpoint: string, id: string, token: string) {
-    return this.pins(endpoint, token).request("pin", id, token);
+    return this.requestPinChange("pin", endpoint, id, token);
   }
 
   unpin(endpoint: string, id: string, token: string) {
-    return this.pins(endpoint, token).request("unpin", id, token);
+    return this.requestPinChange("unpin", endpoint, id, token);
   }
 }
