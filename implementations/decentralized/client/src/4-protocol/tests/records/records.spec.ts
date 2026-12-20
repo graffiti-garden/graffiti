@@ -42,7 +42,7 @@ test("preserves MIME parameters while matching exact types and wildcards", async
   await graffiti.deleteMedia(url, session);
 });
 
-test("encodes the record kind in announcement metadata", async () => {
+test("includes the storage record kind in the announcement", async () => {
   const writer = createGraffiti();
   const session = fixture.sessions[0];
   const object = await writer.post(
@@ -62,10 +62,10 @@ test("encodes the record kind in announcement metadata", async () => {
   const inboxPayloads = new InboxPayloadEncoder();
   const payload = inboxPayloads.decode(messages[0].payload);
   expect(payload.objectUrl).toBe(object.url);
-  assert(payload.record);
-  expect(payload.record).toMatchObject({ kind: "object", allowed: [] });
-  expect(payload.record.storageBucketKey).toBeTypeOf("string");
-  expect(payload.record.size).toBeGreaterThan(0);
+  assert(payload.storageReference);
+  expect(payload).toMatchObject({ kind: "object", allowed: [] });
+  expect(payload.storageReference.key).toBeTypeOf("string");
+  expect(payload.storageReference.size).toBeGreaterThan(0);
   const read = createGraffiti().get(object.url, {}, { session });
   await expect(read).resolves.toEqual(object);
   await writer.delete(object.url, session);
@@ -88,7 +88,7 @@ test("keeps new media records separate from ordinary objects", async () => {
 });
 
 test("accepts legacy records but cannot turn a new post into an alias of old media", async () => {
-  // Omit the record kind from both the stored record and its announcement metadata.
+  // Omit the record kind from both the stored record and its announcement.
   const legacy = new GraffitiDecentralized({
     defaultInboxEndpoints: [decentralizedSharedInbox],
   });
@@ -99,10 +99,10 @@ test("accepts legacy records but cannot turn a new post into an alias of old med
   );
   const encodePayload = inboxPayloadEncoder.encode.bind(inboxPayloadEncoder);
   vi.spyOn(inboxPayloadEncoder, "encode").mockImplementation((method, payload) =>
-    encodePayload(method, {
-      ...payload,
-      record: payload.record && { ...payload.record, kind: undefined },
-    }),
+    encodePayload(
+      method,
+      payload.storageReference ? { ...payload, kind: undefined } : payload,
+    ),
   );
   const graffiti = createGraffiti();
   const session = fixture.sessions[0];

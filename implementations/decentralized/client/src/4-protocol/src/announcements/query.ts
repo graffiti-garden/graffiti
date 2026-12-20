@@ -1,4 +1,3 @@
-import type { GraffitiObjectBase, JSONSchema } from "@graffiti-garden/api";
 import type { RecordKind } from "../../../3-encodings/index.js";
 
 /** The endpoint and optional credentials for one inbox in the Inboxes service. */
@@ -10,23 +9,23 @@ export type InboxAccess = {
 };
 
 /**
- * What to look for in one inbox and which verified objects the reader can see.
- * Each inbox uses the same recipient and selection rules.
+ * The reader and the limits on a single inbox search.
  */
 export interface AnnouncementQuery {
-  /** Get and delete request a URL. Discovery starts with channels or resumes a cursor. */
-  readonly target:
-    | { url: string; kind: RecordKind }
-    | { channels: string[]; schema: JSONSchema }
-    | { cursor: string };
   /** The signed-in actor, or null for a guest. */
   readonly recipient: string | null;
   readonly maxSize?: number;
-  readonly refresh?: boolean;
+
+  // Get and delete look for a particular URL and kind of record.
+  readonly url?: string;
+  /** The requested record kind. Defaults to an ordinary object. */
+  readonly kind?: RecordKind;
+  /** Require fresh bucket bytes even for a previously verified key. */
+  readonly refreshBucket?: boolean;
+
+  // Discovery can check these channels even if the announcement omits them.
+  readonly channels?: string[];
   readonly signal?: AbortSignal;
-  /** Select the reader's view before local schema filtering, or skip the object. */
-  select(
-    object: GraffitiObjectBase,
-    channelAttestation: Uint8Array,
-  ): Promise<GraffitiObjectBase | undefined> | GraffitiObjectBase | undefined;
+  /** Only a continuation can owe a tombstone for a prior scan's result. */
+  readonly isContinuation?: boolean;
 }

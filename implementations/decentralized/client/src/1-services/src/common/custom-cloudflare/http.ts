@@ -26,11 +26,44 @@ export async function getAuthorizationEndpoint(
   return await response.text();
 }
 
-export async function fetchWithErrorHandling(
-  ...args: Parameters<typeof fetch>
+/**
+ * Retry one transient failure while the caller still owns this write.
+ * Bucket writes replace or delete one key. Cloudflare deduplicates identical
+ * inbox messages. Reuse the exact bytes and deadline across both attempts.
+ */
+export async function writeWithRetry(
+  url: string,
+  request: {
+    method: "PUT" | "DELETE";
+    headers: HeadersInit;
+    body?: Uint8Array<ArrayBuffer>;
+  },
 ) {
-  const response = await fetch(...args);
+  const signal = AbortSignal.timeout(30_000);
+  const options = { ...request, signal };
+  let response: Response;
+  try {
+    response = await fetch(url, options);
+  } catch (error) {
+    if (!(error instanceof TypeError) || signal.aborted) throw error;
+    return fetchWithErrorHandling(url, options);
+  }
+  if (
+    [408, 502, 503, 504].includes(response.status) &&
+    !response.headers.has("Retry-After") &&
+    !signal.aborted
+  ) {
+    await response.body?.cancel().catch(() => {});
+    return fetchWithErrorHandling(url, options);
+  }
+  return checkResponse(response);
+}
 
+export async function fetchWithErrorHandling(...args: Parameters<typeof fetch>) {
+  return checkResponse(await fetch(...args));
+}
+
+async function checkResponse(response: Response) {
   if (!response.ok) {
     let errorText: string;
     try {

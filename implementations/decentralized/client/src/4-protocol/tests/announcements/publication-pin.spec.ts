@@ -27,14 +27,9 @@ class PublicationGraffiti extends GraffitiDecentralized {
 
 function setup(endpoints = [shared]) {
   const graffiti = new PublicationGraffiti({ defaultInboxEndpoints: [] });
-  const service = {
-    token: "token",
-    authorizationEndpoint: "https://example.test/auth",
-  };
+  const service = { token: "token" };
   vi.spyOn(graffiti.services.sessions, "resolveSession").mockReturnValue({
     actor,
-    tokens: [],
-    servicesByAuthorization: [],
     personalInbox: { ...service, serviceEndpoint: personal },
     sharedInboxes: endpoints.map((serviceEndpoint) => ({
       ...service,
@@ -56,24 +51,25 @@ function setup(endpoints = [shared]) {
 describe("Publication pins", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  test("sends the object URL and stored byte length to each inbox", async () => {
+  test("sends the same object URL and storage reference to each inbox", async () => {
     const { graffiti, send, put } = setup();
     const channels = ["quiet"];
     const object = await graffiti.post<{}>({ value: {}, channels }, { actor });
     expect(send.mock.calls.map(([endpoint]) => endpoint)).toEqual([personal, shared]);
-    const size = put.mock.calls[0][2].byteLength;
+    const [, key, recordBytes] = put.mock.calls[0];
     for (const [endpoint, index, payload] of send.mock.calls) {
-      const reference = graffiti.inboxPayloadEncoder.decode(payload);
-      expect(reference).toMatchObject({ objectUrl: object.url, record: { size } });
+      const decoded = graffiti.inboxPayloadEncoder.decode(payload);
+      expect(decoded.objectUrl).toBe(object.url);
+      expect(decoded.storageReference).toEqual({ key, size: recordBytes.byteLength });
       if (endpoint === shared) {
         expect(index).toEqual(object);
-        expect(reference.record).not.toHaveProperty("channels");
+        expect(decoded).not.toHaveProperty("channels");
       } else {
         expect(index).toEqual({
           ...object,
           channels: [await personalChannel(actor, channels[0])],
         });
-        expect(reference.record).toHaveProperty("channels", channels);
+        expect(decoded.channels).toEqual(channels);
       }
     }
   });
@@ -92,7 +88,7 @@ describe("Publication pins", () => {
   });
 
   test.each(["public", "private"])(
-    "an interrupted author send cannot expose a %s post even if rollback fails",
+    "an interrupted author send does not forward a %s post to other inboxes",
     async (audience) => {
       const { graffiti, send, pin, remove } = setup();
       const recipient = "did:web:recipient.test";
@@ -111,15 +107,13 @@ describe("Publication pins", () => {
         if (endpoint === personal) throw outage;
         return endpoint;
       });
-      remove.mockRejectedValueOnce(new Error("Bucket offline"));
-      vi.spyOn(console, "error").mockImplementation(() => {});
       const draft = {
         channels: ["garden"],
         value: {},
         allowed: audience === "private" ? [recipient] : undefined,
       };
       await expect(graffiti.post(draft, { actor })).rejects.toBe(outage);
-      expect(remove).toHaveBeenCalledOnce();
+      expect(remove).not.toHaveBeenCalled();
       expect(send.mock.calls.map(([endpoint]) => endpoint)).toEqual([personal]);
       expect(pin).not.toHaveBeenCalled();
     },
@@ -180,26 +174,9 @@ describe("Publication pins", () => {
       "Offline",
     );
     expect(send).toHaveBeenCalledTimes(3);
-    expect(remove).toHaveBeenCalledOnce();
+    expect(remove).not.toHaveBeenCalled();
     expect(pin).not.toHaveBeenCalled();
   });
-
-  test.each([shared, personal])(
-    "a failed required send to %s cleans up storage before pinning",
-    async (endpoint) => {
-      const { graffiti, send, pin, put, remove } = setup();
-      const failure = new Error("Send failed");
-      send.mockImplementation(async (target) => {
-        if (target === endpoint) throw failure;
-        return target;
-      });
-      await expect(graffiti.post({ value: {}, channels: [] }, { actor })).rejects.toBe(
-        failure,
-      );
-      expect(pin).not.toHaveBeenCalled();
-      expect(remove).toHaveBeenCalledWith(bucket, put.mock.calls[0][1], "token");
-    },
-  );
 
   test("delivers to a recipient while another recipient's inbox lookup is pending", async () => {
     const { graffiti, send } = setup();

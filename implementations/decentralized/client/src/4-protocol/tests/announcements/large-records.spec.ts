@@ -37,38 +37,36 @@ async function setup(size = cutoff + 1) {
     );
   // Measure the framing and attestations so the limit is on the entire record.
   const sample = await encode(64000);
-  const { object, objectBytes } = await encode(
-    64000 + size - sample.objectBytes.length,
+  const { object, recordBytes } = await encode(
+    64000 + size - sample.recordBytes.length,
   );
-  expect(objectBytes.length).toBe(size);
+  expect(recordBytes.length).toBe(size);
   const message = {
     messageId: "file",
-    payload: inboxPayload(object, { storageBucketKey: "file", size }),
+    payload: inboxPayload(object, { key: "file", size }),
     pinnedByMe: false,
   };
   const hint = { messageId: "removed", payload: inboxPayload(object) };
   serveMessages(graffiti, [message]);
-  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(objectBytes);
-  return { caches, graffiti, object, objectBytes, message, hint, read };
+  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(recordBytes);
+  return { caches, graffiti, object, recordBytes, message, hint, read };
 }
 
 test.each([cutoff, cutoff + 1])(
   "a %i-byte record reuses its verified reference across reloads",
   async (size) => {
-    const { caches, graffiti, object, objectBytes, read } = await setup(size);
+    const { graffiti, object, message, recordBytes, read } = await setup(size);
     const visible = { ...object, channels: [] };
     expect(await graffiti.get(object.url, {})).toEqual(visible);
-    const [stored] = await caches("verified-readers").values();
-    expect(stored).toBe(true);
     expect(read.mock.calls[0][2]?.refresh).not.toBe(false);
 
     const reopened = new ValidationGraffiti();
-    serveMessages(reopened, []);
+    serveMessages(reopened, [message]);
     const download = mockBucketDownloads(reopened.buckets).mockResolvedValue(
-      objectBytes,
+      recordBytes,
     );
     expect(await reopened.get(object.url, {})).toEqual(visible);
-    expect(reopened.inboxes.query).not.toHaveBeenCalled();
+    expect(reopened.inboxes.getMessage).not.toHaveBeenCalled();
     if (size > cutoff) {
       expect(download).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "file", {
         maxBytes: size,
@@ -78,22 +76,22 @@ test.each([cutoff, cutoff + 1])(
   },
 );
 
-test("a cached lookup uses just the current verified key even after inbox history expires", async () => {
-  const { graffiti, message, object, objectBytes, read } = await setup();
+test("get needs the inbox to supply a usable announcement even when it knows the current key", async () => {
+  const { graffiti, message, object, recordBytes, read } = await setup();
   mockSession(graffiti);
   const options = { ...large, session: { actor } };
   const initial = await collectDiscovery(graffiti.discover([channel], {}, options));
   const other = {
     messageId: "replacement",
     payload: inboxPayload(object, {
-      storageBucketKey: "other",
-      size: objectBytes.length,
+      key: "other",
+      size: recordBytes.length,
     }),
   };
   // The rotation has finished. The inbox can still deliver an old
   // announcement alongside the new one, but only the new key is live.
   read.mockImplementation(async (_, key) => {
-    if (key === "other") return objectBytes;
+    if (key === "other") return recordBytes;
     throw new GraffitiErrorNotFound();
   });
   graffiti.inboxes.query.mockReturnValueOnce(
@@ -107,17 +105,24 @@ test("a cached lookup uses just the current verified key even after inbox histor
   graffiti.inboxes.query.mockClear().mockImplementation(() => inboxStream([]));
   read.mockClear();
   const has = vi.spyOn(graffiti.buckets, "has");
-  expect(await graffiti.get(object.url, {}, options)).toEqual(object);
-  expect(graffiti.inboxes.query).not.toHaveBeenCalled();
+  await expect(graffiti.get(object.url, {}, options)).rejects.toBeInstanceOf(
+    GraffitiErrorNotFound,
+  );
+  expect(read).not.toHaveBeenCalled();
   expect(has).not.toHaveBeenCalled();
+
+  // A missing announcement is not a confirmed deletion. The next query
+  // can still use the known key when the announcement is available again.
+  graffiti.inboxes.query.mockImplementation(() => inboxStream([other]));
+  expect(await graffiti.get(object.url, {}, options)).toEqual(object);
   expect(read).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "other", {
-    maxBytes: objectBytes.length,
+    maxBytes: recordBytes.length,
     refresh: false,
   });
 });
 
 test("a delayed download cannot restore a deleted post to the cache", async () => {
-  const { graffiti, object, objectBytes, read } = await setup();
+  const { graffiti, object, recordBytes, read } = await setup();
   await graffiti.get(object.url, {});
   const started = Promise.withResolvers<void>();
   const download = Promise.withResolvers<Uint8Array>();
@@ -132,7 +137,7 @@ test("a delayed download cannot restore a deleted post to the cache", async () =
   await expect(graffiti.get(object.url, {}, { refresh: true })).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
   );
-  download.resolve(objectBytes);
+  download.resolve(recordBytes);
   // The overlapping read may already have its result. Subsequent reads
   // must respect the deletion without downloading the stale bytes again.
   await cached.catch((error) => expect(error).toBeInstanceOf(GraffitiErrorNotFound));
@@ -146,7 +151,7 @@ test("a delayed download cannot restore a deleted post to the cache", async () =
 test.each([false, true])(
   "a delayed download cannot undo a key rotation (refresh: %s)",
   async (refresh) => {
-    const { graffiti, object, objectBytes, read, hint } = await setup();
+    const { graffiti, object, recordBytes, read, hint } = await setup();
     const first = await collectDiscovery(graffiti.discover([channel], {}, large));
     const started = Promise.withResolvers<void>();
     const download = Promise.withResolvers<Uint8Array>();
@@ -160,8 +165,8 @@ test.each([false, true])(
     const replacement = {
       messageId: "moved",
       payload: inboxPayload(object, {
-        storageBucketKey: "new",
-        size: objectBytes.length,
+        key: "new",
+        size: recordBytes.length,
       }),
     };
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
@@ -169,7 +174,7 @@ test.each([false, true])(
       graffiti.continueDiscover(first.cursor, large),
     );
     expect(moved.entries).toHaveLength(1);
-    download.resolve(objectBytes);
+    download.resolve(recordBytes);
     await expect(loading).resolves.toMatchObject({ url: object.url });
 
     // The old key is withdrawn after the overlap. The replacement is still live.
@@ -183,15 +188,34 @@ test.each([false, true])(
   },
 );
 
-test("a confirmed miss on a cacheable read retires the key without a second read", async () => {
+test("a key that stays missing is retired for subsequent reads", async () => {
   const { graffiti, object, read } = await setup();
   await graffiti.get(object.url, {});
   read.mockClear().mockRejectedValue(new GraffitiErrorNotFound());
   await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
   );
-  expect(read).toHaveBeenCalledOnce();
-  expect(read.mock.calls[0][2]?.refresh).toBe(false);
+
+  read.mockClear();
+  await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
+    GraffitiErrorNotFound,
+  );
+  expect(read).not.toHaveBeenCalled();
+});
+
+test("a fresh read of the same key can resolve a miss during a URL lookup", async () => {
+  const { graffiti, object, read } = await setup();
+  const visible = await graffiti.get(object.url, {});
+
+  // The cached and fresh queries both point to this key. The first
+  // read misses, but the bucket supplies the correct bytes on refresh.
+  read.mockClear().mockRejectedValueOnce(new GraffitiErrorNotFound());
+  await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
+  expect(read).toHaveBeenCalledWith(
+    bucketEndpoint,
+    "file",
+    expect.objectContaining({ refresh: true }),
+  );
 });
 
 test("a false deletion hint needs no download of a large value", async () => {
@@ -207,14 +231,14 @@ test("a false deletion hint needs no download of a large value", async () => {
 });
 
 test("a replay checks the bucket bytes against the URL, and refresh checks availability", async () => {
-  const { graffiti, object, objectBytes, read } = await setup();
+  const { graffiti, object, recordBytes, read } = await setup();
   await graffiti.get(object.url, {});
   read.mockResolvedValue(Uint8Array.of(1));
   await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
   );
   read.mockImplementation(async (_, __, options) => {
-    if (options?.refresh === false) return objectBytes;
+    if (options?.refresh === false) return recordBytes;
     throw new GraffitiErrorNotFound();
   });
   await expect(graffiti.get(object.url, {}, { refresh: true })).rejects.toBeInstanceOf(
@@ -230,14 +254,14 @@ test("a replay checks the bucket bytes against the URL, and refresh checks avail
 test.each(["available", "evicted", "replaced"])(
   "a deleted record's cached bytes are %s when discovery resumes",
   async (status) => {
-    const { graffiti, object, objectBytes, hint, read } = await setup();
+    const { graffiti, object, recordBytes, hint, read } = await setup();
     const initial = await collectDiscovery(graffiti.discover([channel], {}, large));
     const visible = { ...object, channels: [channel] };
     expect(initial.entries).toEqual([{ object: visible }]);
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
     read.mockImplementation(async (_, __, options) => {
       if (options?.refresh === false) {
-        if (status === "available") return objectBytes;
+        if (status === "available") return recordBytes;
         if (status === "replaced") return Uint8Array.of(1);
       }
       throw new GraffitiErrorNotFound();
@@ -258,18 +282,18 @@ test.each(["available", "evicted", "replaced"])(
 );
 
 test("a deletion can retract a large object delivered earlier in the same scan", async () => {
-  const { graffiti, object, objectBytes, message, hint, read } = await setup();
+  const { graffiti, object, recordBytes, message, hint, read } = await setup();
   await collectDiscovery(graffiti.discover([channel], {}, large));
   graffiti.inboxes.query.mockReturnValueOnce(inboxStream([message, hint]));
   vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
-  read.mockResolvedValue(objectBytes);
+  read.mockResolvedValue(recordBytes);
   const { entries } = await collectDiscovery(graffiti.discover([channel], {}, large));
   const visible = { ...object, channels: [channel] };
   expect(entries).toEqual([{ object: visible }, { object: visible, tombstone: true }]);
 });
 
 test("independent bucket reads work without caching or request sharing", async () => {
-  const { graffiti, object, objectBytes, message, hint, read } = await setup();
+  const { graffiti, object, recordBytes, message, hint, read } = await setup();
   const other = { ...message, messageId: "second" };
   serveMessages(graffiti, [message, other]);
   // This bucket always returns a separate copy of the current value. Even
@@ -277,7 +301,7 @@ test("independent bucket reads work without caching or request sharing", async (
   let live = true;
   read.mockImplementation(async () => {
     if (!live) throw new GraffitiErrorNotFound();
-    return objectBytes.slice();
+    return recordBytes.slice();
   });
   const initial = await collectDiscovery(graffiti.discover([channel], {}, large));
   expect(initial.entries).toEqual([{ object: { ...object, channels: [channel] } }]);
@@ -295,7 +319,7 @@ test("independent bucket reads work without caching or request sharing", async (
 });
 
 test("eviction alone does not expire discovery on a false hint or an outage", async () => {
-  const { graffiti, objectBytes, hint, read } = await setup();
+  const { graffiti, recordBytes, hint, read } = await setup();
   const initial = await collectDiscovery(graffiti.discover([channel], {}, large));
   const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
   graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
@@ -306,7 +330,7 @@ test("eviction alone does not expire discovery on a false hint or an outage", as
   expect(waiting.entries).toMatchObject([{ error: expect.any(Error) }]);
 
   clock.mockReturnValue(Date.now() + 1000);
-  read.mockResolvedValue(objectBytes);
+  read.mockResolvedValue(recordBytes);
   const live = await collectDiscovery(graffiti.continueDiscover(waiting.cursor, large));
   expect(live.entries).toEqual([]);
 });

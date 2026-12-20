@@ -2,6 +2,7 @@ import {
   GraffitiErrorCursorExpired,
   GraffitiErrorInvalidSchema,
 } from "@graffiti-garden/api";
+import { ReadyQueue } from "../../../../0-shared/ready-queue.js";
 
 interface SourceStream<T extends object> {
   origin: string;
@@ -26,10 +27,19 @@ export async function* mergeInboxStreams<T extends object>(
     }
   }
 
-  const pending = new Map(streams.map((stream) => [stream, next(stream)]));
+  // Wait for each read once. Repeatedly racing a slow inbox against a
+  // busy one would leave a listener on the slow read for every message.
+  const completed = new ReadyQueue<Awaited<ReturnType<typeof next>>>();
+  const pending = new Set<SourceStream<T>>();
+  function start(stream: SourceStream<T>) {
+    pending.add(stream);
+    void next(stream).then((result) => completed.push(result));
+  }
+
+  for (const stream of streams) start(stream);
   try {
     while (pending.size) {
-      const ready = await Promise.race(pending.values());
+      const ready = await completed.shift();
       const { stream } = ready;
       const { origin } = stream;
       pending.delete(stream);
@@ -48,7 +58,7 @@ export async function* mergeInboxStreams<T extends object>(
         const item = ready.result.value;
         yield "error" in item ? { error: item.error, origin } : item;
         // Don't start another page while the caller decides whether to stop.
-        pending.set(stream, next(stream));
+        start(stream);
       }
     }
   } finally {

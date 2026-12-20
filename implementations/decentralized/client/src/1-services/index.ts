@@ -393,6 +393,24 @@ export interface Inboxes {
   ): AsyncGenerator<InboxMessage, { cursor: string }>;
 
   /**
+   * Retrieve a message by its ID.
+   *
+   * @returns The message, or `undefined` if the inbox cannot retrieve it
+   *   by ID. In that case, stop retrying this lookup.
+   * @throws If access is denied or a temporary failure prevents the lookup.
+   */
+  getMessage(
+    /** The endpoint of the inbox. */
+    endpoint: string,
+    /** The message ID within this inbox. */
+    messageId: string,
+    options?: {
+      /** The reader's access token. Omit it for anonymous reads. */
+      token?: string;
+    },
+  ): Promise<InboxMessage | undefined>;
+
+  /**
    * Export all messages currently retained by an inbox.
    * Export is only available to "personal" inboxes.
    *
@@ -412,8 +430,10 @@ export interface Inboxes {
   ): AsyncGenerator<Required<InboxMessage> & { channels: string[] }, { cursor: string }>;
 
   /**
-   * Ask the inbox to keep a message available on this account's behalf.
-   * Retention is best effort. Repeated requests have the same effect as one.
+   * Ask the inbox to keep a message available on this account's behalf
+   * until {@link unpin}. Retention is best effort and the message may
+   * expire, for example if the client is offline for a while.
+   * Pinning is idempotent: repeated requests have the same effect as one.
    */
   pin(
     /** The endpoint of the inbox containing the message. */

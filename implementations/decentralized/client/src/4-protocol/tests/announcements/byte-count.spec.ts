@@ -27,7 +27,7 @@ test("an overstated size in another announcement cannot suppress a deletion", as
   expect(initial.entries).toEqual([{ object }]);
   const replacement = {
     messageId: "second",
-    payload: inboxPayload(object, { storageBucketKey: "second", size: 200_000 }),
+    payload: inboxPayload(object, { key: "second", size: 200_000 }),
   };
   graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement, message]));
   expect(
@@ -48,7 +48,7 @@ test("an overstated length cannot establish a verified receipt", async () => {
   const { object, bytes } = await graffiti.announcement("first");
   const oversized = {
     messageId: "large",
-    payload: inboxPayload(object, { storageBucketKey: "first", size: 200_000 }),
+    payload: inboxPayload(object, { key: "first", size: 200_000 }),
   };
   serveMessages(graffiti, [oversized]);
   mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);

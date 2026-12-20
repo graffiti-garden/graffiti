@@ -1,3 +1,5 @@
+import { ReadyQueue } from "./ready-queue.js";
+
 /**
  * Run up to `limit` operations and yield each result as soon as it is ready.
  * A slow input or operation never holds up a completed result. A paused
@@ -17,13 +19,8 @@ export async function* mapConcurrent<T, U>(
   // Wait for either another input or a finished operation. Each promise
   // reports once, even when another operation stays pending for a long time.
   type Event = { input: IteratorResult<T> } | { output: U } | { error: unknown };
-  const ready: Event[] = [];
-  let wake: (() => void) | undefined;
-  function enqueue(event: Event) {
-    ready.push(event);
-    wake?.();
-  }
-  const failed = (error: unknown) => enqueue({ error });
+  const ready = new ReadyQueue<Event>();
+  const failed = (error: unknown) => ready.push({ error });
 
   let reading = false;
   let exhausted = false;
@@ -32,13 +29,9 @@ export async function* mapConcurrent<T, U>(
     while (!exhausted || running) {
       if (!exhausted && !reading && running < limit && !ready.length) {
         reading = true;
-        Promise.resolve(source.next()).then((input) => enqueue({ input }), failed);
+        Promise.resolve(source.next()).then((input) => ready.push({ input }), failed);
       }
-      if (!ready.length)
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-        });
-      const event = ready.shift()!;
+      const event = await ready.shift();
       if ("error" in event) throw event.error;
       if ("input" in event) {
         reading = false;
@@ -47,7 +40,7 @@ export async function* mapConcurrent<T, U>(
           continue;
         }
         running++;
-        map(event.input.value).then((output) => enqueue({ output }), failed);
+        map(event.input.value).then((output) => ready.push({ output }), failed);
       } else {
         running--;
         yield event.output;

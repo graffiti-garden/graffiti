@@ -22,6 +22,7 @@ test("personal exports preserve only masked channel identifiers across devices",
 
   const device = createGraffiti();
   const inboxes = new Inboxes();
+  const storageReferences = [];
   for (const [i, owner] of [sender, receiver].entries()) {
     const { inboxEndpoint, token } = owner;
     const entries = await Array.fromAsync(inboxes.export(inboxEndpoint, token));
@@ -35,15 +36,16 @@ test("personal exports preserve only masked channel identifiers across devices",
       ),
     );
     expect(entry).not.toHaveProperty("index");
-    const { record } = inboxPayloads.decode(entry.payload);
+    const payload = inboxPayloads.decode(entry.payload);
+    storageReferences.push(payload.storageReference);
     if (i === 0) {
-      expect(record?.channels).toEqual(channels);
-      expect(record?.allowed).toEqual(
+      expect(payload.channels).toEqual(channels);
+      expect(payload.allowed).toEqual(
         allowed.map((actor) => ({ actor, ticket: expect.any(Uint8Array) })),
       );
     } else {
-      expect(record).not.toHaveProperty("channels");
-      expect(record?.allowed).toEqual({
+      expect(payload).not.toHaveProperty("channels");
+      expect(payload.allowed).toEqual({
         actor: recipient.actor,
         ticket: expect.any(Uint8Array),
         index: 1,
@@ -55,6 +57,12 @@ test("personal exports preserve only masked channel identifiers across devices",
       ),
     ).toEqual([]);
   }
+
+  expect(storageReferences[0]).toEqual({
+    key: expect.any(String),
+    size: expect.any(Number),
+  });
+  expect(storageReferences[1]).toEqual(storageReferences[0]);
 
   const found = await collectDiscovery(device.discover([channels[1]], {}, recipient));
   expect(found.entries).toEqual([

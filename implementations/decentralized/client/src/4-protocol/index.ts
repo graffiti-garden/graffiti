@@ -3,6 +3,7 @@ import {
   GraffitiErrorForbidden,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
+  GraffitiErrorTooLarge,
   type Graffiti,
   type GraffitiObject,
   type GraffitiObjectBase,
@@ -27,6 +28,7 @@ import {
   unpackObjectUrl,
 } from "@graffiti-garden/api/utilities";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
+import type { DIDDocument } from "did-resolver";
 import { randomBytes } from "@noble/hashes/utils.js";
 import * as Services from "../1-services/index.js";
 import {
@@ -46,7 +48,7 @@ import {
 import { mapConcurrent } from "../0-shared/map-concurrent.js";
 import { equalBytes } from "../0-shared/equal-bytes.js";
 import { transformSchema } from "../0-shared/schema.js";
-import * as Encodings from "../3-encodings/index.js";
+import type * as Encodings from "../3-encodings/index.js";
 import {
   StringEncoder,
   StorageRecordEncoder,
@@ -55,18 +57,13 @@ import {
 } from "../3-encodings/src/index.js";
 import { encodingMethods, primitiveMethods } from "./src/methods.js";
 import { Handles } from "./src/accounts/handles.js";
-import type { StoredSession } from "./src/accounts/sessions/session-store.js";
-import { Sessions } from "./src/accounts/sessions/index.js";
+import { Sessions, type AuthorizedService } from "./src/accounts/sessions/index.js";
 import { Login } from "./src/accounts/login/index.js";
 import {
   extractPersonalInboxFromDID,
   extractStorageBucketFromDID,
 } from "./src/accounts/endpoints.js";
-import {
-  type PreparedPost,
-  type StoredRecord,
-  postFields,
-} from "./src/storage-records.js";
+import { type PostData, maxRecordBytes, postFields } from "./src/storage-records.js";
 import {
   type DecodedAnnouncement,
   InvalidAnnouncement,
@@ -74,23 +71,17 @@ import {
   pairTicketsWithAttestations,
   type InboxAccess,
   type AnnouncementQuery,
-  handleReadFailure,
   DeletionChecks,
+  DeletionEvidence,
   type DeletionHint,
-  type DeletionEvidence,
-  AnnouncementCache,
-  findCachedAnnouncement,
+  ObjectStorageKeys,
+  ObjectMessages,
+  type ObjectMessage,
   DiscoveryCursor,
   mergeInboxStreams,
 } from "./src/announcements/index.js";
 import { Media } from "./src/media.js";
-
-// TODO: can this go somewhere else?
-// maxSize applies to the reader's view after masking. The bucket stores the
-// same value with bounded metadata, so we can limit the download up front.
-function recordSizeLimit({ maxSize = Infinity }: GraffitiReadOptions) {
-  return maxSize + Encodings.MAX_STORAGE_OVERHEAD;
-}
+import { Outbox, AlreadyDeleted, Delivery } from "./src/outbox/index.js";
 
 export interface GraffitiDecentralizedOptions {
   /**
@@ -102,6 +93,15 @@ export interface GraffitiDecentralizedOptions {
    * The default inboxes used in discovery queries when no session is provided.
    */
   defaultInboxEndpoints?: string[];
+  /**
+   * The time, in milliseconds, to wait before broadcasting a post to
+   * remote servers and other users. Defaults to 0.
+   *
+   * If a posted object is deleted within the grace period, it never
+   * reaches remote servers. Calling `flush` skips the wait.
+   * Deletions have no grace period.
+   */
+  gracePeriod?: number;
   /**
    * By default, logging in to a service provider keeps the current page in browser
    * history so the user can press "Back" to return to it. However, Graffiti is often
@@ -118,138 +118,150 @@ export interface GraffitiDecentralizedOptions {
  * [Graffiti API](https://api.graffiti.garden/classes/Graffiti.html).
  */
 export class Protocol implements Graffiti {
-  readonly accountProviders: Services.AccountProviders;
-  readonly authorizationIssuers: Services.AuthorizationIssuers;
-  readonly dids: Services.DecentralizedIdentifiers;
-  readonly buckets: Services.StorageBuckets;
-  readonly inboxes: Services.Inboxes;
-  readonly stringEncoder: Encodings.StringEncoder;
-  readonly storageRecordEncoder: Encodings.StorageRecordEncoder;
-  readonly objectUrlEncoder: Encodings.ObjectUrlEncoder;
-  readonly inboxPayloadEncoder: Encodings.InboxPayloadEncoder;
-  readonly sessions: Sessions;
-  readonly handles: Handles;
+  // ── BEGIN  Services ──────────────────────────────────────────────
+  // These are the interfaces to the various server components that make up Graffiti.
+  // None of them refer to a specific server, but facilitate communication to
+  // independent instances of particular server types. These services can be assumed
+  // to be implemented efficiently with caching, concurrency deduplication, batching, etc.
+  //
+  // Decentralized identifiers (DIDs) are used to represent actors and handles.
+  // A DID can be resolved into a document. An actor's document points to
+  // their handle and their other services. An actor can migrate from one
+  // service provider to another by changing what their actor document points to.
+  readonly dids: Services.DecentralizedIdentifiers = new DecentralizedIdentifiers();
+  // Storage buckets are key-value stores. They are used to store Graffiti objects.
+  // Someone can verify that an actor produced an object by checking if the object
+  // is in the storage bucket pointed to by the actor's DID document. Deleting
+  // the bytes ends that proof. Inboxes and readers may still retain copies.
+  readonly buckets: Services.StorageBuckets = new StorageBuckets();
+  // Inboxes are used to announce objects to others and send hints about their deletion.
+  // Each actor has a personal inbox where they are notified about private objects
+  // with allowed lists. An actor must also announce to and query one or more shared
+  // inboxes to advertise and discover public objects.
+  readonly inboxes: Services.Inboxes = new Inboxes();
+  // An authorization issuer establishes credentials to inboxes and/or buckets
+  // via a login flow.
+  readonly authorizationIssuers: Services.AuthorizationIssuers =
+    new AuthorizationIssuers();
+  // An account provider streamlines the process of creating a cohesive
+  // account from its many component services.
+  readonly accountProviders: Services.AccountProviders = new AccountProviders();
+  // ── END    Services ──────────────────────────────────────────────
+
+  // ── BEGIN  Primitives ────────────────────────────────────────────
+  // These are the cryptographic operations that we use to glue these
+  // services together without leaking auxiliary information.
+  // Each primitive specifies a method. Additional methods
+  // may be introduced in the future for each primitive to account for
+  // new cryptographic threats, like quantum computers.
+  //
+  // A content address lets a reader check that the bucket bytes match an object URL.
+  readonly contentAddresses: Primitives.ContentAddresses = new ContentAddresses();
+  // Attestations prove someone's knowledge of a channel or someone's
+  // presence on an allowed list without revealing channels or
+  // allowed lists to others.
+  readonly channelAttestations: Primitives.ChannelAttestations =
+    new ChannelAttestations();
+  readonly allowedAttestations: Primitives.AllowedAttestations =
+    new AllowedAttestations();
+  // A sender and recipient can derive the same personal inbox lookup key
+  // from the channel name and the recipient's actor ID.
+  private readonly personalChannelMasks: Primitives.PersonalChannelMasks =
+    new PersonalChannelMasks();
+  // ── END    Primitives ────────────────────────────────────────────
+
+  // ── BEGIN  Encoders ──────────────────────────────────────────────
+  // These convert data used within the protocol to and from standardized
+  // encoded representations. Strings, records and inbox payloads identify
+  // their encoding method. An object URL carries the encoded content address.
+  //
+  // A string encoder converts bytes to a string.
+  readonly stringEncoder: Encodings.StringEncoder = new StringEncoder();
+  // A storage record holds the object's value and attestations in its author's bucket.
+  readonly storageRecordEncoder: Encodings.StorageRecordEncoder =
+    new StorageRecordEncoder();
+  // An object URL combines the author's DID with the record's content address.
+  readonly objectUrlEncoder: Encodings.ObjectUrlEncoder = new ObjectUrlEncoder();
+  // An inbox payload points readers to a stored record or announces a possible deletion.
+  readonly inboxPayloadEncoder: Encodings.InboxPayloadEncoder =
+    new InboxPayloadEncoder();
+  // ── END    Encoders ──────────────────────────────────────────────
+
+  // ── BEGIN  Accounts ──────────────────────────────────────────────
+  // The handles module links human-readable account identifiers (handles)
+  // to their underlying DIDs (actors).
+  readonly handles = new Handles(this.dids);
+  // The sessions module obtains and stores one token per authorization
+  // issuer. It looks up which token to use for each bucket and inbox.
+  readonly sessions = new Sessions({
+    dids: this.dids,
+    storageBuckets: this.buckets,
+    inboxes: this.inboxes,
+    accountProviders: this.accountProviders,
+    authorizationIssuers: this.authorizationIssuers,
+  });
   readonly loginUI: Login;
-  readonly cache: AnnouncementCache;
-  readonly contentAddresses: Primitives.ContentAddresses;
-  readonly allowedAttestations: Primitives.AllowedAttestations;
+  // ── END    Accounts ──────────────────────────────────────────────
+
+  // ── BEGIN  Client state ──────────────────────────────────────────
+  // To verify an object exists, we check its author's bucket.
+  // To verify it has been deleted, we need to remember the key(s)
+  // we found it under in the bucket. Otherwise anyone could convince
+  // us that an object is deleted by pointing us to an empty key.
+  // This module remembers the storage keys associated with object URLs.
+  readonly objectStorageKeys = new ObjectStorageKeys();
+  // When objects are deleted, the Graffiti API requires us to
+  // return the original object as the reader saw it, so callers
+  // upstream can route the deletion appropriately.
+  // To reconstruct the object, we remember which inbox message
+  // each reader learned of it from. This lets us retrieve metadata
+  // that is only stored in the inbox.
+  readonly objectMessages = new ObjectMessages();
+
+  private readonly outbox: Outbox<PostData>;
   private readonly defaultInboxEndpoints: string[];
-  readonly channelAttestations: Primitives.ChannelAttestations;
-  private readonly personalChannelMasks: Primitives.PersonalChannelMasks;
-  private readonly media: Media;
-  private sampleContentAddress?: Promise<string>;
+  // ── END    Client state ──────────────────────────────────────────
 
   constructor(options?: GraffitiDecentralizedOptions) {
     this.defaultInboxEndpoints = options?.defaultInboxEndpoints ?? [
       "https://graffiti.actor/i/shared",
     ];
 
-    // ── BEGIN  Services ──────────────────────────────────────────────
-    // These are the interfaces to the various server components that make up Graffiti.
-    // None of them refer to a specific server, but facilitate communication to
-    // independent instances of particular server types. These services can be assumed
-    // to be implemented efficiently with caching, concurrency deduplication, batching, etc.
-    //
-    // Decentralized identifiers (DIDs) are used to represent actors and handles.
-    // A DID can be resolved into a document. An actor's document points to
-    // their handle and their other services. An actor can migrate from one
-    // service provider to another by changing what their actor document points to.
-    this.dids = new DecentralizedIdentifiers();
-    // Storage buckets are key-value stores. They are used to store Graffiti objects.
-    // Someone can verify that an actor produced an object by checking if the object
-    // is in the storage bucket pointed to by the actor's DID document. Deleting
-    // the bytes ends that proof. Inboxes and readers may still retain copies.
-    this.buckets = new StorageBuckets();
-    // Inboxes are used to announce objects or to others or hints about their deletion.
-    // Each actor has a personal inbox where they are notified about private objects
-    // with allowed lists. An actor must also announce to and query one or more shared
-    // inboxes to advertise and discover public objects.
-    this.inboxes = new Inboxes();
-    // An authorization issuer establishes credentials to inboxes and/or buckets
-    // via a login flow.
-    this.authorizationIssuers = new AuthorizationIssuers();
-    // An account provider streamlines the process of creating a cohesive
-    // account from its many component services
-    this.accountProviders = new AccountProviders();
-    // ── END    Services ──────────────────────────────────────────────
-
-    // ── BEGIN  Primitives ────────────────────────────────────────────
-    // These are the cryptographic operations that we use to glue these
-    // services together without leaking auxiliary information.
-    // Each requires specifying a method type. Additional methods
-    // may be introduced in the future for each primitive to account for
-    // new cryptographic threats, like quantum computers.
-    //
-    // A content address lets a reader check that the bucket bytes match an object URL.
-    this.contentAddresses = new ContentAddresses();
-    // Attestations prove someone's knowledge of a channel or someone's
-    // presence on an allowed list without revealing channels or
-    // allowed lists to others
-    this.channelAttestations = new ChannelAttestations();
-    this.allowedAttestations = new AllowedAttestations();
-    // A sender and recipient can derive the same personal inbox lookup key
-    // from the channel name and the recipient's actor ID.
-    this.personalChannelMasks = new PersonalChannelMasks();
-    // ── END    Primitives ────────────────────────────────────────────
-
-    // ── BEGIN  Encoders ──────────────────────────────────────────────
-    // These convert data used within the protocol to and from standardized
-    // encoded representations. Strings, records and inbox payloads identify
-    // their encoding method. An object URL carries the encoded content address.
-    //
-    // A string encoder converts bytes to a string
-    this.stringEncoder = new StringEncoder();
-    // A storage record holds the object's value and attestations in its author's bucket.
-    this.storageRecordEncoder = new StorageRecordEncoder();
-    // An object URL combines the author's actor with the object's content address.
-    this.objectUrlEncoder = new ObjectUrlEncoder();
-    // An inbox payload points readers to a stored record or announces a possible deletion.
-    this.inboxPayloadEncoder = new InboxPayloadEncoder();
-    // ── END    Encoders ──────────────────────────────────────────────
-
-    // ── BEGIN  Accounts modules ──────────────────────────────────────
-    //
-    // The handles module links human readable account identifiers (handles)
-    // to their underlying static but not human readable DIDs (actors)
-    this.handles = new Handles({ dids: this.dids });
-    // The session module procures and packages up the authentication
-    // tokens to each of a user's session into a session object. The
-    // module also persists this session object across reloads.
-    // Login currently requires a bucket, a personal inbox and at least
-    // one shared inbox. Several services can share an authorization issuer.
-    this.sessions = new Sessions({
-      dids: this.dids,
-      storageBuckets: this.buckets,
-      inboxes: this.inboxes,
-      accountProviders: this.accountProviders,
-      authorizationIssuers: this.authorizationIssuers,
-    });
     if (options?.replaceInitialLoginHistoryEntry)
       this.sessions.initialAuthorizationNavigation = "replace";
-    // The login module presents the login and account creation UI over the sessions module
+
+    // The login module presents the login and account creation UI.
     this.loginUI = new Login(
       this.sessions,
       this.handles,
       options?.defaultAccountProviderEndpoint ?? "https://graffiti.actor",
     );
-    // ── END    Accounts modules ──────────────────────────────────────
 
-    // ── BEGIN  Client state ------------------------------------------
-    // Remember which announcements we verified and which we published.
-    this.cache = new AnnouncementCache();
-    // ── END    Client state ------------------------------------------
-
-    // ── BEGIN  Media (to be deprecated) -─────────────────────────────
-    // Media stores file bytes separately and publishes a record for the descriptor.
-    this.media = new Media(this);
-    // ── END    Media ─────────────────────────────────────────────────
+    // The outbox saves posts and deletions locally so get and discover
+    // can see them while delivery runs in the background.
+    // The outbox decides when to try again, including after a reload.
+    // The callbacks below decide what to store and which inboxes to notify.
+    this.outbox = new Outbox<PostData>(
+      this.sessionEvents,
+      {
+        post: (post, session, delivery) =>
+          this.sessions.withSessionErrors(session, () =>
+            this.publish(post, session, delivery),
+          ),
+        delete: (url, session, pending, delivery) =>
+          this.sessions.withSessionErrors(session, () =>
+            this.deleteRecord("object", url, session, pending, delivery),
+          ),
+      },
+      options?.gracePeriod,
+    );
   }
 
   // ── BEGIN  Finding services ────────────────────────────────────────────────
   // These are some helpers to resolve service endpoints for the logged-in
   // actor and other actors.
 
-  /** Find which inboxes we will use to query and publish */
+  /** Find the inboxes to search for announcements. */
   private inboxesFor(session?: GraffitiSession | null, author?: string): InboxAccess[] {
     // Guests read from the default shared inboxes
     if (!session)
@@ -257,13 +269,15 @@ export class Protocol implements Graffiti {
     // Logged-in readers use inboxes in their session
     const { personalInbox, sharedInboxes } = this.sessions.resolveSession(session);
     const personal = { ...personalInbox, personalActor: session.actor };
+    // When looking up our own object by URL, only our personal copy
+    // has all the channels and recipient tickets.
     return author === session.actor ? [personal] : [personal, ...sharedInboxes];
   }
 
   /** Get an actor's bucket, which establishes authorship */
   async bucketFor(actor: string) {
     // A failed DID lookup tells us nothing about the contents of the bucket.
-    let document;
+    let document: DIDDocument;
     try {
       document = await this.dids.resolve(actor);
     } catch (cause) {
@@ -285,9 +299,9 @@ export class Protocol implements Graffiti {
   }
   // ── END    Finding services ────────────────────────────────────────────────
 
-  // ── BEGIN  Preparing to post ───────────────────────────────────────────────
+  // ── BEGIN  Posting objects ─────────────────────────────────────────────────
 
-  /** A content address immutably links an objects URL to the bytes that go in a bucket */
+  /** A content address immutably links an object's URL to the bytes that go in a bucket */
   private async encodeContentAddress(bytes: Uint8Array) {
     const address = await this.contentAddresses.register(
       primitiveMethods.contentAddress,
@@ -296,12 +310,15 @@ export class Protocol implements Graffiti {
     return this.stringEncoder.encode(encodingMethods.string, address);
   }
 
-  /** Create attestations and encode an object to be put in a storage bucket */
+  /**
+   * Prepare everything needed to publish a post without contacting any servers.
+   * We can return its final URL to the app before uploading the record.
+   */
   async prepareForStorage<Schema extends JSONSchema>(
     draft: GraffitiPostObject<Schema>,
     actor: string,
     kind?: Encodings.RecordKind,
-  ): Promise<PreparedPost<Schema>> {
+  ) {
     // Take a snapshot before the caller can change the draft during an await.
     const object = postFields(cloneGraffitiData(draft));
 
@@ -343,45 +360,191 @@ export class Protocol implements Graffiti {
 
     // The bucket record holds the value and attestations.
     // Its tickets will be distributed to individual recipients via their inboxes
-    const objectBytes = await this.storageRecordEncoder.encode(
+    const recordBytes = await this.storageRecordEncoder.encode(
       encodingMethods.storageRecord,
       record,
     );
 
     // Derive the content address associated with the record
-    const contentAddress = await this.encodeContentAddress(objectBytes);
+    const contentAddress = await this.encodeContentAddress(recordBytes);
     // And use it to compute the object's URL
     const url = this.objectUrlEncoder.encode(actor, contentAddress);
 
+    // The object is going to be stored under a random key that is distinct from
+    // its content address. This allows us to rotate storage locations. For objects
+    // with allowed lists, it also means that learning an object's URL (which could
+    // be shared accidentally) does not implicitly grant a capability to read it.
+    // The outbox uses the same key each time it retries a post.
+    const key = await this.stringEncoder.encode(
+      encodingMethods.string,
+      randomBytes(32),
+    );
     return {
       object: { ...object, actor, url } as GraffitiObject<Schema>,
-      objectBytes,
+      storageReference: { key, size: recordBytes.byteLength },
+      recordBytes,
+      kind,
       ...(allowedTickets ? { allowedTickets } : {}),
     };
   }
 
-  /**
-   * Compute the final URL and attestations without publishing anything.
-   * This is exposed for local-first posting (see outbox package)
-   */
-  preparePost = <Schema extends JSONSchema>(
+  post = async <Schema extends JSONSchema>(
     draft: GraffitiPostObject<Schema>,
     session: GraffitiSession,
-  ) =>
-    this.sessions.withSessionErrors(session, async () => {
-      this.sessions.resolveSession(session);
-      return this.prepareForStorage<Schema>(draft, session.actor, "object");
+  ) => {
+    this.sessions.resolveSession(session);
+
+    // Compute the final URL and attestations without publishing anything.
+    const { object, ...data } = await this.prepareForStorage<Schema>(
+      draft,
+      session.actor,
+      "object",
+    );
+
+    // If we can save the post locally, we don't have to wait for publication.
+    // The outbox will call publish with the same object, bytes and storage key.
+    await this.outbox.post({ object, data }, session);
+    return object;
+  };
+
+  private sampleContentAddress?: Promise<string>;
+
+  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
+    if (isPostedObject(object)) return objectSize(object);
+    // Without the author's DID we can't bound the length of the URL.
+    if (!session) return Infinity;
+
+    // For these methods every content address takes up the same number
+    // of characters. A sample lets us measure the URL without hashing the draft.
+    const { actor } = session;
+    this.sampleContentAddress ??= this.encodeContentAddress(new Uint8Array());
+    return objectSize({
+      ...postFields(object),
+      actor,
+      url: this.objectUrlEncoder.encode(actor, await this.sampleContentAddress),
     });
-  // ── END    Preparing to post ───────────────────────────────────────────────
+  };
+
+  /**
+   * Try a pending post or deletion now. Every intended inbox must accept the
+   * announcement or deletion hint. A failed flush ends background retries.
+   */
+  flush: Graffiti["flush"] = async (url, session) => {
+    // If there's nothing pending at this URL, flush needs no session.
+    await this.outbox.flush(url, () => {
+      this.sessions.resolveSession(session);
+      return session;
+    });
+  };
+  // ── END    Posting objects ─────────────────────────────────────────────────
+
+  // ── BEGIN  Inbox pins ──────────────────────────────────────────────────────
+
+  // Authors pin the copies they publish to their own personal and shared
+  // inboxes. Readers only pin verified messages in their personal inbox.
+  // The inbox service retries pin requests in the background.
+
+  /** Ask an inbox to retain a copy on our behalf. */
+  private async pinMessage(
+    { serviceEndpoint, token }: AuthorizedService,
+    messageId: string,
+  ) {
+    try {
+      await this.inboxes.pin(serviceEndpoint, messageId, token);
+    } catch (error) {
+      // Retention is best effort. A failure cannot undo a publication or a read.
+      console.warn("Could not request inbox retention", error);
+    }
+  }
+
+  /** Retain verified messages from the reader's personal inbox. */
+  private async pinPersonalMessages(
+    { personalActor, serviceEndpoint, token }: InboxAccess,
+    messages: Omit<Services.InboxMessage, "payload">[],
+  ) {
+    if (!personalActor || !token) return;
+
+    // Both get and discover request pins before applying the app's schema.
+    // Otherwise a pin could tell the inbox whether a local filter matched.
+    await Promise.all(
+      messages.map(async ({ messageId, pinnedByMe }) => {
+        if (!pinnedByMe) await this.pinMessage({ serviceEndpoint, token }, messageId);
+      }),
+    );
+  }
+
+  // Readers keep one ID per object, so duplicate pins can survive deletion.
+  // The author can release every copy found while looking up the keys to delete.
+  private async unpinPersonalMessages(
+    messages: { endpoint: string; messageId: string }[],
+    session?: GraffitiSession | null,
+  ) {
+    if (!session) return;
+    try {
+      const { personalInbox } = this.sessions.resolveSession(session);
+      const { serviceEndpoint, token } = personalInbox;
+      await Promise.all(
+        messages
+          .filter(({ endpoint }) => endpoint === serviceEndpoint)
+          .map(({ messageId }) =>
+            this.inboxes.unpin(serviceEndpoint, messageId, token),
+          ),
+      );
+    } catch (error) {
+      console.warn("Could not release personal announcements:", error);
+    }
+  }
+
+  /**
+   * Find the author's announcements of the deleted keys in a shared inbox
+   * and release their pins. This also works on a different device from
+   * the one that published the object.
+   */
+  private async unpinSharedMessages(
+    { serviceEndpoint, token }: AuthorizedService,
+    url: string,
+    deletedKeys: Set<string>,
+  ) {
+    try {
+      const messages = this.inboxes.query(
+        serviceEndpoint,
+        { url, schema: {} },
+        { token, refresh: true },
+      );
+      for await (const { messageId, payload } of messages) {
+        let announcement: Encodings.InboxPayload;
+        try {
+          announcement = this.inboxPayloadEncoder.decode(payload);
+        } catch {
+          continue;
+        }
+
+        // Leave deletion hints and uploads under other keys alone.
+        const { objectUrl, storageReference } = announcement;
+        if (objectUrl !== url || !storageReference) continue;
+        if (!deletedKeys.has(storageReference.key)) continue;
+
+        // Pin status can be stale or unknown. Unpinning is idempotent and
+        // only withdraws this account's request to retain the message.
+        await this.inboxes.unpin(serviceEndpoint, messageId, token);
+      }
+    } catch (error) {
+      console.warn("Could not release shared announcements:", error);
+    }
+  }
+
+  // ── END    Inbox pins ──────────────────────────────────────────────────────
 
   // ── BEGIN  Publication ─────────────────────────────────────────────────────
+
   /**
    * Inboxes index messages by objects. To enable migration, personal inboxes
-   * reveal an object's channel on export because this information
-   * is not recoverable from the channel attestation in its storage record.
-   * Channels going to a personal inbox are therefore transformed
-   * so that they can be searched over but not recovered. The mask is recipient
-   * specific to avoid unnecessary between-recipient channel correlation.
+   * export the channel identifiers they index. Sending the actual names
+   * would tell a recipient everywhere else we posted the object.
+   *
+   * We mask each channel so recipients can search for a name they
+   * already know. The mask is recipient specific to avoid unnecessary
+   * between-recipient channel correlation.
    */
   private maskPersonalChannels = (recipient: string, channels: string[]) =>
     Promise.all(
@@ -396,292 +559,206 @@ export class Protocol implements Graffiti {
     );
 
   /**
-   * Send an announcement to an inbox,
-   * disclosing only the fields intended for this inbox.
+   * Announce an object's creation or deletion to the same set of inboxes.
+   * A private post goes to each allowed actor's personal inbox. A public
+   * post goes to our shared inboxes. Both also go to our personal inbox.
    */
-  private async sendToInbox(
-    object: GraffitiObjectBase,
-    endpoint: string,
-    audience:
-      | { role: "shared" | "author" }
-      | { role: "recipient"; actor: string; index: number },
-    stored?: StoredRecord,
-  ) {
-    const index = { ...object };
-
-    // The announcement payload at least includes the object's URL
-    // That is all that is needed for a deletion hint, but
-    // announcing live objects requires more metadata
-    const payload: Encodings.InboxPayload = { objectUrl: object.url };
-    if (stored) {
-      // Embed the object's storage bucket key (different than URL, see below)
-      // and its size, to fail fast if it exceeds an allowable size
-      const { storageBucketKey, size, kind } = stored;
-      payload.record = { storageBucketKey, size, kind };
-      if (object.allowed === null) payload.record.allowed = null;
-    }
-
-    // Mask the channels and send tickets if the announcement is to a personal inbox
-    switch (audience.role) {
-      case "shared":
-        if (Array.isArray(object.allowed))
-          throw new Error("Cannot announce a private object to a shared inbox");
-        break;
-
-      case "author": {
-        index.channels = await this.maskPersonalChannels(object.actor, object.channels);
-        if (!payload.record) break;
-
-        // Only the author is sent the actual channel names.
-        // Others can only check that a channel they already
-        // know matches an attestation
-        if (object.channels.length) payload.record.channels = object.channels;
-
-        // The author keeps every ticket in the order of the stored attestations.
-        // They can use this to ensure the validity of their allowed attestations
-        // in storage
-        if (Array.isArray(object.allowed)) {
-          const tickets = stored?.allowedTickets;
-          if (tickets?.length !== object.allowed.length)
-            throw new Error("Expected one ticket per allowed actor");
-          payload.record.allowed = object.allowed.map((actor, i) => ({
-            actor,
-            ticket: tickets[i],
-          }));
-        }
-        break;
-      }
-
-      case "recipient": {
-        const { actor, index: ticketIndex } = audience;
-        index.channels = await this.maskPersonalChannels(actor, object.channels);
-        index.allowed = [actor];
-        if (!payload.record) break;
-
-        // A recipient gets just their ticket and its position in that same order.
-        const ticket = stored?.allowedTickets?.[ticketIndex];
-        if (!ticket) throw new Error("Missing ticket for recipient");
-        payload.record.allowed = { actor, ticket, index: ticketIndex };
-        break;
-      }
-    }
-
-    // Encode the payload to be sent as an opaque blob of bytes
-    const bytes = this.inboxPayloadEncoder.encode(
-      encodingMethods.inboxPayload,
-      payload,
-    );
-
-    // Send it to the inbox
-    return this.inboxes.send(endpoint, index, bytes);
-  }
-
-  /** Announce an object's creation or deletion to multiple inboxes. */
   private async announce(
-    object: GraffitiObjectBase,
-    { personalInbox, sharedInboxes }: StoredSession,
-    stored?: StoredRecord,
+    { object, post }: { object: GraffitiObjectBase; post?: PostData },
+    author: { personalInbox: AuthorizedService; sharedInboxes: AuthorizedService[] },
+    pendingDelivery?: Delivery<PostData>,
   ) {
-    // Keep the IDs of the copies we publish to our own inboxes. // TODO: our clarification
-    const sent: { inbox: typeof personalInbox; messageId: string }[] = [];
+    // The outbox remembers which destinations still need the announcement.
+    // We identify personal inboxes by actor and shared inboxes by endpoint.
+    const delivery = pendingDelivery ?? new Delivery<PostData>();
+    const { actor, channels, allowed, url: objectUrl } = object;
 
-    // TODO: difference between send and sendToInbox below
-    // Rename this to be more specific as to why we're not using it for
-    // sending to other peopl's personal inboxes
-    const send = async (inbox: typeof personalInbox, role: "author" | "shared") => {
-      try {
-        const messageId = await this.sendToInbox(
-          object,
-          inbox.serviceEndpoint,
-          { role },
-          stored,
-        );
-        if (stored) sent.push({ inbox, messageId });
-      } catch (error) {
-        // Only throw on post which triggers a rollback
-        // For deletion, an announcement is only a hint.
-        if (stored) throw error;
-        console.error(
-          "Error sending deletion hint to inbox:",
-          inbox.serviceEndpoint,
-          error,
-        );
-      }
+    // The inbox indexes the same object for a post and its deletion, so
+    // the same queries find both. Only the URL goes in a deletion hint.
+    const payload: Encodings.InboxPayload = post
+      ? { objectUrl, storageReference: post.storageReference, kind: post.kind }
+      : { objectUrl };
+    if (payload.storageReference && allowed === null) payload.allowed = null;
+
+    // We can pin copies sent to inboxes we have an authorized session with.
+    // Deletion hints can expire.
+    const messagesToPin: { inbox: AuthorizedService; messageId: string }[] = [];
+    const sendToInbox = async (
+      { serviceEndpoint, token }: InboxAccess,
+      index: GraffitiObjectBase,
+      copy: Encodings.InboxPayload,
+    ) => {
+      // Encode the payload to be sent as an opaque blob of bytes.
+      const bytes = this.inboxPayloadEncoder.encode(encodingMethods.inboxPayload, copy);
+      const messageId = await this.inboxes.send(serviceEndpoint, index, bytes);
+      if (post && token !== undefined)
+        messagesToPin.push({ inbox: { serviceEndpoint, token }, messageId });
     };
 
-    // Save the key in our own inbox before giving it to anyone else. If
-    // publication is interrupted, we can still find the key to delete it.
-    await send(personalInbox, "author");
+    // 1. Save the key in our own inbox before giving it to anyone else.
+    // If publication is interrupted, we can still find the key to delete it.
+    const sentToAuthor = await delivery.send(actor, async () => {
+      const index = {
+        ...object,
+        channels: await this.maskPersonalChannels(actor, channels),
+      };
+      const copy = { ...payload };
+      if (copy.storageReference) {
+        // Only the author's payload includes the actual channel names.
+        // We can't recover them from the attestation on a new device.
+        if (channels.length) copy.channels = channels;
+        // The author keeps every ticket in the order of the stored attestations.
+        if (allowed) {
+          const tickets = post?.allowedTickets;
+          if (tickets?.length !== allowed.length)
+            throw new Error("Expected one ticket per allowed actor");
+          copy.allowed = allowed.map((actor, i) => ({ actor, ticket: tickets[i] }));
+        }
+      }
+      await sendToInbox(author.personalInbox, index, copy);
+    });
+    // A failed deletion hint shouldn't prevent us from sending the others.
+    if (post && !sentToAuthor) throw delivery.firstError;
 
-    if (object.allowed) {
-      // Each recipient's personal inbox is independent
+    // 2. Send to the other recipients or to our shared inboxes.
+    if (allowed) {
+      // We already sent our own copy. Keep the original ticket positions.
       await Promise.all(
-        object.allowed.map(async (recipient, index) => {
-          // We already sent our own copy. Don't send another one.
-          if (recipient === object.actor) return;
-          try {
-            const endpoint = await this.personalInboxFor(recipient);
-            await this.sendToInbox(
-              object,
-              endpoint,
-              { role: "recipient", actor: recipient, index },
-              stored,
+        allowed.map(async (recipient, index) => {
+          if (recipient === actor) return;
+          // Remember the actor even if looking up their inbox fails.
+          await delivery.send(recipient, async () => {
+            const serviceEndpoint = await this.personalInboxFor(recipient);
+            const masked = await this.maskPersonalChannels(recipient, channels);
+            const copy = { ...payload };
+            if (copy.storageReference) {
+              // A recipient gets just their ticket and its position in that same order.
+              const ticket = post?.allowedTickets?.[index];
+              if (!ticket) throw new Error("Missing ticket for recipient");
+              copy.allowed = { actor: recipient, ticket, index };
+            }
+            await sendToInbox(
+              { serviceEndpoint },
+              { ...object, channels: masked, allowed: [recipient] },
+              copy,
             );
-          } catch (error) {
-            console.error("Error sending to recipient:", recipient, error);
-          }
+          });
         }),
       );
     } else {
-      // Publish to every shared inbox for redundancy. One successful send
-      // is enough. Deletion hints are best effort even if all inboxes fail.
-      const results = await Promise.allSettled(
-        sharedInboxes.map((inbox) => send(inbox, "shared")),
+      const accepted = await Promise.all(
+        author.sharedInboxes.map((inbox) =>
+          delivery.send(inbox.serviceEndpoint, () =>
+            sendToInbox(inbox, object, payload),
+          ),
+        ),
       );
-      if (stored && !results.some((result) => result.status === "fulfilled")) {
-        const failed = results.find((result) => result.status === "rejected");
-        throw failed?.reason ?? new Error("No shared inbox available");
-      }
+      // Direct writes (including media) have no outbox to retry missed sends.
+      // They need at least one shared copy. The outbox requires all of them.
+      if (post && !pendingDelivery && !accepted.some(Boolean))
+        throw delivery.firstError ?? new Error("No shared inbox available");
     }
-
-    // After publication succeeds, keep the copies we sent to our own inboxes.
-    // The inbox service applies pins in the background. Deletion hints can expire.
     await Promise.all(
-      sent.map(async ({ inbox: { serviceEndpoint, token }, messageId }) => {
-        await this.inboxes.pin(serviceEndpoint, messageId, token);
-        await this.cache.rememberPublished(
-          object.url,
-          object.actor,
-          serviceEndpoint,
-          messageId,
-        );
-      }),
+      messagesToPin.map(({ inbox, messageId }) => this.pinMessage(inbox, messageId)),
     );
-  }
-
-  /** Store an object in a bucket and then announce it. */
-  async storeAndAnnounce(
-    prepared: PreparedPost,
-    session: GraffitiSession,
-    kind: Encodings.RecordKind,
-  ) {
-    const { serviceEndpoint, token } =
-      this.sessions.resolveSession(session).storageBucket;
-    const { object, objectBytes, allowedTickets } = prepared;
-
-    // Make sure we are still posting from the same account (in case there
-    // is a gap between preparePost and postPrepared)
-    if (
-      object.actor !== session.actor ||
-      this.objectUrlEncoder.decode(object.url).actor !== session.actor
-    ) {
-      throw new GraffitiErrorForbidden("Cannot publish another actor's object");
-    }
-
-    // The random storage key is distinct from the public content address. Knowing a
-    // private object's URL is insufficient to fetch it. Its key can also be rotated.
-    const storageBucketKey = await this.stringEncoder.encode(
-      encodingMethods.string,
-      randomBytes(32),
-    );
-
-    try {
-      // Put the object bytes in storage
-      await this.buckets.put(serviceEndpoint, storageBucketKey, objectBytes, token);
-      const author = this.sessions.resolveSession(session);
-
-      // Announce it to the inboxes
-      await this.announce(object, author, {
-        storageBucketKey,
-        size: objectBytes.byteLength,
-        kind,
-        allowedTickets,
-      });
-    } catch (error) {
-      // Rollback on failure
-      // Even a failed upload may have reached the bucket before the response was lost.
-      try {
-        await this.buckets.delete(serviceEndpoint, storageBucketKey, token);
-        // TODO: is this the opposite of rememberPublished above? Can there be symmetry?
-        await this.cache.forgetProvisionalKey(object.url, storageBucketKey);
-      } catch (rollbackError) {
-        console.error("Could not roll back stored object:", rollbackError);
-      }
-      throw error;
-    }
   }
 
   /**
-   * The outbox saves and replays the result of preparePost unchanged.
-   * Each attempt gets its own key so best-effort rollback cannot erase
-   * an earlier publication whose success the outbox failed to record.
+   * The outbox calls this to publish a post. On the first attempt we
+   * upload the record and announce it. Once the upload succeeds we
+   * only need to retry the announcements that didn't get through.
    */
-  postPrepared = (prepared: PreparedPost, session: GraffitiSession) =>
-    this.sessions.withSessionErrors(session, () =>
-      this.storeAndAnnounce(prepared, session, "object"),
-    );
-
-  post = async <Schema extends JSONSchema>(
-    draft: GraffitiPostObject<Schema>,
+  async publish(
+    { object, data }: { object: GraffitiObjectBase; data: PostData },
     session: GraffitiSession,
-  ) => {
-    // For regular post simply prepare and immediately post
-    const prepared = await this.preparePost<Schema>(draft, session);
-    await this.postPrepared(prepared, session);
-    return prepared.object;
-  };
+    delivery?: Delivery<PostData>,
+  ) {
+    const { recordBytes, ...post } = data;
+    const { key } = post.storageReference;
 
-  sizeOf: Graffiti["sizeOf"] = async (object, session) => {
-    if (isPostedObject(object)) return objectSize(object);
+    // Make sure we are still posting from the same account (in case there
+    // is a gap between preparing the post and publishing it)
+    if (
+      object.actor !== session.actor ||
+      this.objectUrlEncoder.decode(object.url).actor !== session.actor
+    )
+      throw new GraffitiErrorForbidden("Cannot publish another actor's object");
 
-    // If the object hasn't been posted yet, upper bound its size
+    const { serviceEndpoint, token } =
+      this.sessions.resolveSession(session).storageBucket;
 
-    // If there is no actor, we can't upper bound
-    // (currently no limit on the size of actors)
-    if (!session) return Infinity;
+    if (recordBytes) {
+      // Put the encoded record in storage under its random key
+      await this.buckets.put(serviceEndpoint, key, recordBytes, token);
 
-    // But otherwise, generate a fake URL
-    const { actor } = session;
-    this.sampleContentAddress ??= this.encodeContentAddress(new Uint8Array());
-    return objectSize({
-      ...postFields(object),
-      actor,
-      url: this.objectUrlEncoder.encode(actor, await this.sampleContentAddress),
-    });
-  };
+      // Drop the upload bytes from the outbox before any inbox learns the key.
+      // A retry can repeat the announcement but must never restore a deleted post.
+      try {
+        await delivery?.save(post);
+      } catch (error) {
+        // No inbox knows this key yet. Avoid leaving an unreachable upload.
+        await this.buckets.delete(serviceEndpoint, key, token).catch(console.warn);
+        throw error;
+      }
+    } else if (!(await this.buckets.has(serviceEndpoint, key))) {
+      throw new AlreadyDeleted("The uploaded post has been removed");
+    }
 
-  // Writes already reach the storage service before resolving.
-  flush: Graffiti["flush"] = async () => {};
+    // Announce it to the inboxes. If we lose the reply, someone may still
+    // have received the announcement, so the outbox leaves the record in place.
+    const author = this.sessions.resolveSession(session);
+    await this.announce({ object, post }, author, delivery);
+  }
+
   // ── END    Publication ─────────────────────────────────────────────────────
 
-  // ── BEGIN  Reading from inboxes ---─────────────────────────────────────────
+  // ── BEGIN  Reading from inboxes ────────────────────────────────────────────
 
   private decodeAnnouncementPayload(bytes: Uint8Array) {
     try {
-      const { objectUrl, record } = this.inboxPayloadEncoder.decode(bytes);
-      // If there is no record, this is just a deletion hint
-      if (!record) return { objectUrl, record };
+      const payload = this.inboxPayloadEncoder.decode(bytes);
+      // If there is no storage reference, this is just a deletion hint
+      if (!payload.storageReference) return payload;
       // Otherwise, also decode the URL into its components,
       // which we need to process regular announcements
-      const address = this.objectUrlEncoder.decode(objectUrl);
-      return { objectUrl, record, ...address };
+      const address = this.objectUrlEncoder.decode(payload.objectUrl);
+      return { ...payload, ...address };
     } catch (cause) {
       throw new InvalidAnnouncement("Invalid inbox message metadata", { cause });
     }
   }
 
-  /** Anyone can announce to an inbox, so verify that it is authentic */
+  /**
+   * Fetch the record from the author's bucket and check it against the
+   * URL. Then check each channel and recipient claimed by the announcement.
+   *
+   * @returns The object with every channel we could verify from the
+   *   announcement and the search. Callers still restrict what the reader sees.
+   */
   async verifyAnnouncement(
     /** Decoded announcement from {@link decodeAnnouncementPayload} */
     decoded: DecodedAnnouncement,
     /** The actor reading the announcement, if signed in. */
     recipient: string | null,
-    /** Reuse a prior download only when this reader verified the announcement. */
-    { refresh = true } = {},
+    /**
+     * Include the channels we're looking for. Set refresh to false to allow
+     * the bucket to reuse previously downloaded bytes.
+     */
+    { refresh = true, channels = [] }: { refresh?: boolean; channels?: string[] } = {},
   ) {
-    const { actor: author, contentAddress, record } = decoded;
+    const { actor: author, contentAddress, storageReference, allowed } = decoded;
 
-    // A malformed address will never verify, even if storage comes back online.
+    // A single ticket is only for the named recipient. The author needs
+    // the complete list. Reject a misdirected copy before asking the bucket
+    // so a failed read of that copy can't block deletion.
+    if (
+      allowed != null &&
+      !Array.isArray(allowed) &&
+      (allowed.actor !== recipient || recipient === author)
+    )
+      throw new InvalidAnnouncement("Ticket is not for this reader");
+
+    // Work out how the content address is encoded to compare to it later
     let expectedContentAddress: Uint8Array;
     let contentAddressMethod: string;
     try {
@@ -689,72 +766,63 @@ export class Protocol implements Graffiti {
       contentAddressMethod =
         await this.contentAddresses.getMethod(expectedContentAddress);
     } catch (cause) {
+      // A malformed address will never verify, even if storage comes back online.
       throw new InvalidAnnouncement("Invalid content address", { cause });
     }
 
-    // Get the author's bucket
     const bucket = await this.bucketFor(author);
-    // Fetch the announced object from the author's bucket
-    // The existence and contents of the object in the bucket
-    // asserts an object's validity - no signing keys or anything
-    const objectBytes = await this.buckets.get(bucket, record.storageBucketKey, {
-      maxBytes: record.size,
+    // Fetch the announced record from the author's bucket
+    // The existence and contents of the record in the bucket
+    // establish the object's validity without signing keys.
+    // Enforce the advertised size even if the announcement lied.
+    const recordBytes = await this.buckets.get(bucket, storageReference.key, {
+      maxBytes: storageReference.size,
       refresh,
     });
 
     // Keep DID and bucket errors separate from invalid announcements.
     try {
-      const { allowed } = record;
-      // Later reads, including tombstones, can rely on the size in this receipt.
-      if (objectBytes.byteLength !== record.size)
+      // The announcement must be honest about the actual size of the record
+      if (recordBytes.byteLength !== storageReference.size)
         throw new Error("Announced size does not match the stored record");
-
-      // If the record contains just one allowed ticket, it is
-      // intended to be sent to a particular recipient.
-      // null/undefined allowed would mean its public and an
-      // array of tickets would mean its the author's bookkeeping
-      const hasSingleTicket = allowed != null && !Array.isArray(allowed);
-      if (hasSingleTicket && !recipient)
-        throw new GraffitiErrorForbidden(
-          "Recipient is required when allowed ticket is present",
-        );
 
       // Make sure the object content address matches the object content
       const computedContentAddress = await this.contentAddresses.register(
         contentAddressMethod,
-        objectBytes,
+        recordBytes,
       );
       if (!equalBytes(computedContentAddress, expectedContentAddress))
         throw new Error("Content address is invalid");
 
       // Decode the stored record only after verifying its address.
-      const storedRecord = this.storageRecordEncoder.decode(objectBytes);
+      const record = this.storageRecordEncoder.decode(recordBytes);
       // The announcement and stored record must agree on the kind.
-      if (storedRecord.kind !== record.kind)
-        throw new Error("Record kind does not match storage value");
+      if (record.kind !== decoded.kind)
+        throw new Error("Announced kind does not match the stored record");
 
-      const { value, channelAttestation, allowedAttestations } = storedRecord;
+      const { value, channelAttestation, allowedAttestations } = record;
 
-      // Repack up the object from its decoding
+      // Pack the actual object together from the decoded announcement and stored value
       const object = objectFromDecodedAnnouncement(decoded, value);
 
-      // Make sure the claimed channels match the attestations
-      const channelMatch = await this.channelAttestations.match(
+      // Check the names the sender claimed and the ones we searched for in
+      // one go. Our own copy has to be complete even without the search.
+      const candidates =
+        recipient === author ? object.channels : [...object.channels, ...channels];
+      const match = await this.channelAttestations.match(
         channelAttestation,
         author,
-        object.channels,
+        candidates,
       );
-      const attestedChannels = new Set(channelMatch.channels);
-      if (!object.channels.every((channel) => attestedChannels.has(channel))) {
+      const attested = new Set(match.channels);
+      if (!object.channels.every((channel) => attested.has(channel)))
         throw new Error("Claimed channels do not match the attestation");
-      }
+      if (recipient === author && !match.complete)
+        throw new Error("The author's copy must include all channels");
+      if (recipient !== author) object.channels = [...attested];
 
       // Match attestations, actors, and tickets depending on how they were packed
-      const pairs = pairTicketsWithAttestations(
-        allowed,
-        allowedAttestations,
-        recipient,
-      );
+      const pairs = pairTicketsWithAttestations(allowed, allowedAttestations);
       for (const { attestation, actor: allowedActor, ticket } of pairs) {
         // For each, ensure that the attestation is valid
         if (
@@ -763,240 +831,197 @@ export class Protocol implements Graffiti {
           throw new Error("Invalid allowed attestation for recipient");
       }
 
-      if (recipient === author && (!channelMatch.complete || hasSingleTicket))
-        throw new Error("The author's copy must include all channels and recipients");
-
-      return { object, channelAttestation };
+      return object;
     } catch (cause) {
       throw new InvalidAnnouncement("Invalid inbox object", { cause });
     }
   }
 
   /**
-   * Read one inbox message in the context of a query. If it matches,
-   * return the verified object and its storage key. Otherwise, skip it
-   * unless we learned something about a possible deletion.
+   * Read one inbox message in the context of a query. Return the verified
+   * object and where we found it, or a deletion hint to check later.
+   * The caller still has to check access and mask the object for the reader.
    *
-   * We save the verification result here. The caller decides whether
-   * the object was deleted after reading the other copies.
+   * Return undefined to skip an unrelated message. If a service is
+   * temporarily unavailable, return the error and enough information for
+   * discovery to retry the message on a later poll.
    *
-   * An {@link InvalidAnnouncement} disqualifies this message.
-   * Discovery can retry temporary failures on a later poll.
+   * @throws {@link InvalidAnnouncement} if the message is malformed
+   *   or its claims don't match the record.
    */
   private async readAnnouncement(
-    query: AnnouncementQuery,
-    serviceEndpoint: string,
-    { messageId, payload }: Services.InboxMessage,
-    decoded: ReturnType<typeof this.decodeAnnouncementPayload>,
-  ) {
-    const { recipient, target } = query;
-    const { objectUrl: url, record } = decoded;
-
-    // Only get and delete target a single URL.
-    const isUrlLookup = "url" in target;
-    if (isUrlLookup && url !== target.url) return;
-
-    // If there is no record, the announcement is a deletion hint.
-    const notice: { deletionHint: DeletionHint } = {
-      deletionHint: { url, origin: serviceEndpoint },
-    };
-    if (!record) return notice;
-    if (record.size > recordSizeLimit(query)) return;
-
-    // A URL can appear in several inboxes. Track each copy per recipient.
-    const { storageBucketKey, kind } = record;
-    const copy = {
-      scope: recipient,
-      inbox: serviceEndpoint,
-      id: messageId,
-      payload,
-      storageKey: storageBucketKey,
-    };
-
-    // Refreshing a URL rechecks storage. Refreshing discovery checks for new
-    // messages and can reuse prior downloads for verified copies.
-    const entry = await this.cache.open(url, copy, {
-      refresh: isUrlLookup && query.refresh,
-    });
-    if (!entry) return;
-    if ("deleted" in entry)
-      return {
-        deletionHint: { url, origin: serviceEndpoint, replayedKey: storageBucketKey },
-      };
-
-    const { canUseCachedBytes, wasVerified } = entry;
-    let verifiedRecord: Awaited<ReturnType<Protocol["verifyAnnouncement"]>>;
-    try {
-      verifiedRecord = await this.verifyAnnouncement(decoded, recipient, {
-        refresh: !canUseCachedBytes,
-      });
-    } catch (cause) {
-      return handleReadFailure(cause, entry, isUrlLookup);
-    }
-
-    if (!canUseCachedBytes) {
-      // Another read may have confirmed a deletion while we fetched the bytes.
-      const status = await entry.save("verified");
-      if (status === "deleted") return notice;
-      if (status !== "verified") return;
-    }
-
-    // A verified key still counts even if this query filters out the object.
-    // Cached bytes alone cannot tell us whether the key still exists.
-    const recheckedKey =
-      wasVerified && !canUseCachedBytes ? { url, key: storageBucketKey } : undefined;
-
-    // Discovery only returns objects. A URL can also refer to a media descriptor.
-    const requestedKind = isUrlLookup ? target.kind : "object";
-    // Always apply the current query's visibility rules, even on a cache hit.
-    const { object, channelAttestation } = verifiedRecord;
-    const selected =
-      !kind || kind === requestedKind
-        ? await query.select(object, channelAttestation)
-        : undefined;
-    if (!selected && !recheckedKey) return;
-    return { object: selected, storageBucketKey, recheckedKey };
-  }
-
-  /**
-   * Pin verified personal messages before applying the app's schema.
-   * Otherwise a pin could tell the inbox whether a local filter matched.
-   */
-  private async pinPersonalMessages(
-    { personalActor, serviceEndpoint, token }: InboxAccess,
-    messages: Omit<Services.InboxMessage, "payload">[],
-  ) {
-    if (!personalActor || !token) return;
-    await Promise.all(
-      messages
-        .filter((message) => !message.pinnedByMe)
-        .map(({ messageId }) => this.inboxes.pin(serviceEndpoint, messageId, token)),
-    );
-  }
-
-  /**
-   * Read a cached announcement or query the inbox. Yield matches as soon as
-   * they verify, along with any errors and evidence for deletion checks.
-   */
-  protected async *readInbox(
-    query: AnnouncementQuery,
+    message: Services.InboxMessage,
     inbox: InboxAccess,
-    {
-      cursor,
-      cached,
-    }: {
-      cursor?: DiscoveryCursor<JSONSchema>;
-      cached?: Services.InboxMessage;
-    } = {},
-  ): AsyncGenerator<
+    query: AnnouncementQuery,
+    retry?: { id: string; url: string },
+  ): Promise<
     | {
         object: GraffitiObjectBase;
-        storageBucketKey: string;
-        message: Omit<Services.InboxMessage, "payload">;
+        copy: {
+          endpoint: string;
+          messageId: string;
+          storageKey: string;
+          pinnedByMe?: boolean;
+        };
       }
     | { deletionHint: DeletionHint }
-    | { recheckedKey: { url: string; key: string } }
-    | { error: Error },
-    void
+    | { error: Error; retry: { id: string; url: string } }
+    | undefined
   > {
+    const { messageId, payload, pinnedByMe } = message;
+    const { serviceEndpoint, personalActor } = inbox;
+    const { recipient, kind = "object", refreshBucket = false } = query;
+    const decoded = this.decodeAnnouncementPayload(payload);
+    const { objectUrl: url, storageReference } = decoded;
+
+    if (retry) {
+      // A retry must still point to the object we were trying to read.
+      const sameAnnouncement =
+        messageId === retry.id && url === retry.url && storageReference !== undefined;
+      if (!sameAnnouncement)
+        throw new InvalidAnnouncement("Pending announcement changed");
+    }
+
+    // Get and delete ask for one URL. The inbox matched the sender's
+    // index, but the payload could still point to a different object.
+    if (query.url !== undefined && url !== query.url) return;
+
+    // Defer deletion checks until we've seen all the announcements. During
+    // key rotation we may still be verifying a new key for this URL when
+    // we learn that the old one is gone.
+    if (!storageReference) return { deletionHint: { url, origin: serviceEndpoint } };
+
+    // A different record kind can never match. We still check the kind
+    // against the stored bytes before accepting an announcement.
+    if (decoded.kind && decoded.kind !== kind) return;
+
+    // Only our personal copy has all our channels and tickets. We can
+    // still learn about a deletion from any inbox.
+    if (decoded.actor === recipient && !personalActor) return;
+
+    // Bound the download before asking the bucket for any bytes. The
+    // caller checks the size of the object as the reader will see it.
+    if (storageReference.size > maxRecordBytes(query.maxSize)) return;
+
+    const storageKey = storageReference.key;
+
+    // If we've verified this key before, we can reuse the bucket's
+    // cached bytes. We still check the claims in this announcement.
+    const cached = await this.objectStorageKeys.lookup(url);
+    const known = cached.storageReferences?.some(({ key }) => key === storageKey);
+
+    let object: GraffitiObjectBase;
+    try {
+      object = await this.verifyAnnouncement(decoded, recipient, {
+        channels: query.channels,
+        // A retired key can still have cached bytes for a tombstone.
+        // Check storage before accepting it again.
+        refresh: !known || refreshBucket,
+      });
+    } catch (cause) {
+      if (cause instanceof GraffitiErrorNotFound) {
+        // Anyone can supply a nonexistent key. A 404 is evidence of
+        // deletion only if we previously verified the object at that key.
+        if (known)
+          return {
+            deletionHint: { url, origin: serviceEndpoint, missingKey: storageKey },
+          };
+        // Another discovery may have already removed the key. We still
+        // owe this reader a tombstone, or a signal to restart the search.
+        if (query.isContinuation && !cached.storageReferences?.length)
+          return { deletionHint: { url, origin: serviceEndpoint } };
+        return;
+      }
+      if (cause instanceof InvalidAnnouncement) throw cause;
+      if (cause instanceof GraffitiErrorTooLarge)
+        throw new InvalidAnnouncement("Invalid inbox object", { cause });
+
+      // Someone's storage bucket may be temporarily offline (or we are).
+      // Return the message ID and URL so discovery can retry later.
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      return { error, retry: { id: messageId, url } };
+    }
+
+    await this.objectMessages.remember(url, {
+      reader: recipient,
+      endpoint: serviceEndpoint,
+      messageId,
+    });
+    // A concurrent deletion can remove the key during verification.
+    // If that happened, check the bucket again before remembering it.
+    const saved = await this.objectStorageKeys.remember(cached, storageReference);
+    if (!saved) return this.readAnnouncement(message, inbox, query, retry);
+
+    return {
+      object,
+      copy: { endpoint: serviceEndpoint, messageId, storageKey, pinnedByMe },
+    };
+  }
+
+  /**
+   * Read announcements from one inbox and yield the results as they are ready.
+   * Get and delete read the messages once. Discovery also has a cursor
+   * so it can revisit messages it couldn't verify on a previous poll.
+   */
+  private async *readAnnouncements(
+    arrivals: ReturnType<Services.Inboxes["query"]>,
+    inbox: InboxAccess,
+    query: AnnouncementQuery,
+    cursor?: DiscoveryCursor<JSONSchema>,
+  ) {
     const { serviceEndpoint, token } = inbox;
-    const { recipient, target } = query;
-    const isUrlLookup = "url" in target;
     const progress = cursor?.beginInbox(serviceEndpoint);
 
-    // For a URL we need every candidate, including deletion hints.
-    const filter = isUrlLookup ? { url: target.url, schema: {} } : { ...target };
-    const arrivals = cached
-      ? [cached]
-      : this.inboxes.query(serviceEndpoint, filter, {
-          token,
-          refresh: isUrlLookup || query.refresh !== false,
-        });
-
-    // A slow retry must not hold up new arrivals.
+    // Start any retries before waiting for new arrivals. The reads run in
+    // parallel so a slow retry can't hold up a new match either.
     let nextCursor: string | undefined;
     async function* messages() {
       if (progress) yield* progress.due;
-      nextCursor = (yield* arrivals)?.cursor;
+      nextCursor = (yield* arrivals).cursor;
     }
 
-    const announcements = mapConcurrent(messages(), 128, async (item) => {
+    // Verify up to 128 messages at a time, in any order.
+    const results = mapConcurrent(messages(), 128, async (item) => {
       query.signal?.throwIfAborted();
-      // The inbox only sends new arrivals. Retries use the payload we
-      // saved for this reader when the bucket was unavailable.
-      const retry = !("messageId" in item);
-      const messageId = retry ? item.id : item.messageId;
-      const message = { messageId, pinnedByMe: retry ? undefined : item.pinnedByMe };
-      const payload = retry
-        ? await this.cache.payload(item.url, {
-            scope: recipient,
-            inbox: serviceEndpoint,
-            id: messageId,
-          })
-        : item.payload;
-      if (!payload)
-        throw new GraffitiErrorCursorExpired("Pending announcement was evicted");
-
-      let decoded: ReturnType<typeof this.decodeAnnouncementPayload> | undefined;
-      try {
-        decoded = this.decodeAnnouncementPayload(payload);
-        if (retry && (decoded.objectUrl !== item.url || !decoded.record))
-          throw new GraffitiErrorCursorExpired("Pending announcement changed");
-
-        // Authors read their complete personal copy. A shared copy sent from
-        // another device can still tell us which message to release later.
-        if (decoded.record && decoded.actor === recipient && !inbox.personalActor) {
-          if (message.pinnedByMe)
-            await this.cache.rememberPublished(
-              decoded.objectUrl,
-              recipient,
-              serviceEndpoint,
-              messageId,
-            );
-          return;
+      let message: Services.InboxMessage | undefined;
+      let retry: { id: string; url: string } | undefined;
+      if ("messageId" in item) {
+        message = item;
+      } else {
+        // For a retry we only have the ID and URL. Fetch the original payload.
+        retry = item;
+        try {
+          message = await this.inboxes.getMessage(serviceEndpoint, retry.id, { token });
+        } catch (cause) {
+          if (cause instanceof Services.GraffitiErrorUnauthorized) throw cause;
+          const error = cause instanceof Error ? cause : new Error(String(cause));
+          return { error, retry };
         }
-        const result = await this.readAnnouncement(
-          query,
-          serviceEndpoint,
-          { messageId, payload },
-          decoded,
-        );
-        return { message, result };
+        // This cursor never returned an object for a failed read, so
+        // if the message is gone there's nothing to retract.
+        if (!message) return;
+      }
+
+      try {
+        return await this.readAnnouncement(message, inbox, query, retry);
       } catch (error) {
-        // Only a malformed announcement can be skipped. A failed cache
-        // write, for example, must prevent this inbox from advancing.
-        if (!(error instanceof InvalidAnnouncement)) throw error;
-        if (retry && !decoded)
-          throw new GraffitiErrorCursorExpired("Pending announcement is unreadable");
-        return { message, result: { error } };
+        // A bad announcement affects only this message. Other failures, such
+        // as a failed cache write, must prevent the inbox cursor from advancing.
+        if (error instanceof InvalidAnnouncement) return { error };
+        throw error;
       }
     });
 
-    for await (const announcement of announcements) {
-      if (!announcement?.result) continue;
-      const { result, message } = announcement;
-      if ("error" in result) {
-        if ("retryUrl" in result && result.retryUrl !== undefined)
-          progress?.postpone(message.messageId, result.retryUrl);
+    for await (const result of results) {
+      if (!result) continue;
+      if ("retry" in result && result.retry) {
+        progress?.postpone(result.retry.id, result.retry.url);
         yield { error: result.error };
-        continue;
-      }
-      if ("deletionHint" in result) {
-        yield { deletionHint: result.deletionHint };
-        continue;
-      }
-      if (result.recheckedKey) yield { recheckedKey: result.recheckedKey };
-      if (!result.object) continue;
-
-      // Get waits for deletion and size checks. Discovery can pin as it goes.
-      if (!isUrlLookup) await this.pinPersonalMessages(inbox, [message]);
-
-      yield {
-        object: result.object,
-        storageBucketKey: result.storageBucketKey,
-        message,
-      };
+      } else yield result;
     }
+
+    // Save the new position and any failed reads together. If the stream
+    // was interrupted, the next poll can resume from the previous position.
     if (nextCursor !== undefined) progress?.advance(nextCursor);
   }
 
@@ -1004,109 +1029,230 @@ export class Protocol implements Graffiti {
 
   // ── BEGIN  Checking for deletions ──────────────────────────────────────────
 
-  /** Release known copies with our current grants. Never scan an inbox just for cleanup. */
-  private async unpinDeleted(
-    url: string,
-    author: string,
-    session?: GraffitiSession | null,
+  /**
+   * An older key might have been reused. If it still exists, check that
+   * it holds the bytes identified by the URL before relying on it.
+   */
+  private async stillHoldsObject(
+    bucket: string,
+    { key, size }: Encodings.StorageReference,
+    contentAddress: string,
   ) {
-    if (!session) return;
+    let bytes: Uint8Array;
     try {
-      const { personalInbox, sharedInboxes } = this.sessions.resolveSession(session);
-      const inboxes =
-        author === session.actor ? [personalInbox, ...sharedInboxes] : [personalInbox];
-      const ids = await this.cache.takeDeletedIds(url, session.actor);
-      for (const { serviceEndpoint, token } of inboxes) {
-        const messages = ids.get(serviceEndpoint);
-        if (messages)
-          await Promise.all(
-            [...messages].map((id) => this.inboxes.unpin(serviceEndpoint, id, token)),
-          );
-      }
+      bytes = await this.buckets.get(bucket, key, { maxBytes: size, refresh: true });
     } catch (error) {
-      console.warn("Could not release deleted announcements:", error);
+      if (
+        error instanceof GraffitiErrorNotFound ||
+        error instanceof GraffitiErrorTooLarge
+      )
+        return false;
+      throw error;
     }
+    if (bytes.byteLength !== size) return false;
+    const expected = await this.stringEncoder.decode(contentAddress);
+    const method = await this.contentAddresses.getMethod(expected);
+    const actual = await this.contentAddresses.register(method, bytes);
+    return equalBytes(actual, expected);
   }
 
   /**
-   * A URL has one current verified key. A hint asks us to check that key.
-   * A missing key only counts if it is still current after the other reads
-   * finish. A miss on an unrelated key says nothing about the object.
-   *
-   * A 404 is an observation about a key. We stop serving the cached
-   * object, but a new announcement or explicit refresh can verify it again.
-   * Never infer deletion from a DID failure, a timeout or an inbox alone.
-   * To rotate keys, copy the same bytes, announce the new key, then
-   * retire the old one after an overlap. The object URL stays the same.
+   * Forget missing keys and return the URL and saved message of a
+   * confirmed deletion. Return undefined if there's nothing to report.
+   * A failed bucket check leaves the keys in place for a later poll.
    */
   private async checkDeletion(
-    url: string,
-    hint: DeletionEvidence | undefined,
-    session?: GraffitiSession | null,
+    evidence: DeletionEvidence,
+    options: {
+      session?: GraffitiSession | null;
+      maxSize?: number;
+      needsTombstone?: boolean;
+    },
   ) {
-    if (!hint) return;
-    const recipient = session?.actor ?? null;
+    const { url, hasInboxHint, freshlyVerifiedKey } = evidence;
+    const { session, maxSize, needsTombstone } = options;
 
-    const copies = await this.cache.lookupUrl(url, recipient);
-    const { storageKey: currentKey } = copies;
-    const mentions = (key: string) => hint.missing.has(key) || hint.replayed?.has(key);
+    // A fresh bucket read settles an inbox hint. We still need to
+    // forget any other keys that returned 404.
+    if (evidence.missingKeys.size === 0) {
+      if (!hasInboxHint) return;
+      if (freshlyVerifiedKey !== undefined) return;
+    }
 
-    // Another search may have retired the key. Use this reader's verified
-    // copies to tell a replay of that deletion from an unrelated miss.
-    if (currentKey == null) {
-      if (
-        hint.checkBucket ||
-        copies.hasMissingReceipts ||
-        copies.entries.some((copy) => mentions(copy.storageKey))
-      )
-        return { deleted: currentKey === null, copies };
+    const [{ storageReferences }, messages] = await Promise.all([
+      this.objectStorageKeys.lookup(url),
+      this.objectMessages.lookup(url),
+    ]);
+    const message = messages?.find(({ reader }) => reader === (session?.actor ?? null));
+    const missingKeys = new Set(evidence.missingKeys);
+
+    // If only other readers saw this URL, ignore hints for this reader.
+    // A bucket miss still matters to everyone who verified that key.
+    const otherReadersOnly = messages !== undefined && !message;
+    if (otherReadersOnly && !missingKeys.size) return;
+
+    // A missing list of keys proves nothing. An empty list means another
+    // read already confirmed deletion, and this cursor may need it too.
+    if (!storageReferences) {
+      if (message && needsTombstone)
+        throw new GraffitiErrorCursorExpired("Missing storage keys");
       return;
     }
-    if (!hint.checkBucket && !mentions(currentKey)) return;
+    const [preferred, ...alternatives] = storageReferences;
+    if (!preferred) return otherReadersOnly ? undefined : { url, message };
 
-    // A cached miss is enough to retire a previously verified key. We don't
-    // expect that same key to come back, so there's no need to recheck it.
-    // Rotation announces a different key, which we verify with a fresh read.
-    // An inbox hint alone still requires checking the bucket.
-    const { actor } = this.objectUrlEncoder.decode(url);
-    if (!hint.missing.has(currentKey)) {
-      // Only probe a key this reader knows. A confirmed 404 applies to every reader.
-      if (!copies.entries.length) return { deleted: false, copies };
-      const bucket = await this.bucketFor(actor);
-      if (await this.buckets.has(bucket, currentKey)) return;
+    // A hint only names the URL. Check the most recently learned key unless we
+    // already have a fresh answer from the bucket.
+    const { actor, contentAddress } = this.objectUrlEncoder.decode(url);
+    let bucket: string | undefined;
+    const alreadyChecked =
+      preferred.key === freshlyVerifiedKey || missingKeys.has(preferred.key);
+    if (hasInboxHint && !alreadyChecked) {
+      bucket = await this.bucketFor(actor);
+      if (!(await this.buckets.has(bucket, preferred.key)))
+        missingKeys.add(preferred.key);
+    }
+    if (missingKeys.size === 0) return;
+
+    // During rotation an older key might still hold the object.
+    if (missingKeys.has(preferred.key)) {
+      for (const reference of alternatives) {
+        const { key, size } = reference;
+        if (missingKeys.has(key)) continue;
+        if (key === freshlyVerifiedKey) break;
+        bucket ??= await this.bucketFor(actor);
+        if (size > maxRecordBytes(maxSize)) {
+          // Don't promote a key we couldn't check under this read limit.
+          if (await this.buckets.has(bucket, key)) return;
+        } else if (await this.stillHoldsObject(bucket, reference, contentAddress))
+          break;
+        missingKeys.add(key);
+      }
     }
 
-    // Keep a freshly verified alternative if the preferred key disappeared.
-    // A concurrent change to the preferred key also supersedes this check.
-    const recheckedKey = hint.alternative;
-    const replacementKey =
-      recheckedKey !== undefined &&
-      recheckedKey !== currentKey &&
-      !hint.missing.has(recheckedKey)
-        ? recheckedKey
-        : undefined;
-    const isDeleted = await this.cache.retireKey(url, currentKey, replacementKey);
-    if (!isDeleted) return;
-    await this.unpinDeleted(url, actor, session);
-    return { deleted: true, copies };
+    // Remove all missing keys together. Another discovery may have verified
+    // a replacement while we were waiting for the bucket.
+    const lastKeyRemoved = await this.objectStorageKeys.retire(url, missingKeys);
+    if (!lastKeyRemoved || otherReadersOnly) return;
+    if (message) await this.unpinPersonalMessages([message], session);
+    return { url, message };
   }
 
   // ── END    Checking for deletions ──────────────────────────────────────────
 
   // ── BEGIN  URL lookup and deletion ─────────────────────────────────────────
 
-  private authorOf(url: string) {
+  /** An invalid URL cannot identify an object for lookup or deletion. */
+  private decodeObjectUrl(url: string) {
     try {
-      return this.objectUrlEncoder.decode(url).actor;
+      return this.objectUrlEncoder.decode(url);
     } catch {
       throw new GraffitiErrorNotFound("Invalid object URL");
     }
   }
 
   /**
-   * A URL identifies the author and the expected bytes. The inbox supplies
-   * the storage key. For the author, the personal inbox also has the full
-   * list of channels and readers.
+   * Find the first inbox with a verified copy of this URL. A post can
+   * have several announcements in one inbox, for example if the author
+   * has rotated its storage key.
+   *
+   * Return the object and its verified copies, along with any service error.
+   * Get needs one valid copy. Delete must be sure we checked every key.
+   */
+  private async lookupRecord(
+    url: string,
+    kind: Encodings.RecordKind,
+    inboxes: InboxAccess[],
+    { session, refresh = false, maxSize }: GraffitiReadOptions,
+  ) {
+    // An empty list means we saw the last verified key disappear.
+    // A refresh can still find a replacement.
+    if (!refresh) {
+      const { storageReferences } = await this.objectStorageKeys.lookup(url);
+      if (storageReferences?.length === 0) return { object: undefined };
+    }
+
+    const evidence = new DeletionEvidence(url);
+    let error: Error | undefined;
+
+    const readInbox = async (inbox: InboxAccess, refresh: boolean) => {
+      const copies = [];
+      let object: GraffitiObjectBase | undefined;
+      try {
+        const messages = this.inboxes.query(
+          inbox.serviceEndpoint,
+          { url, schema: {} },
+          { token: inbox.token, refresh },
+        );
+        // After a 404, an older key may still have cached bytes. Check the
+        // bucket before accepting those bytes as proof the object still exists.
+        const refreshBucket = refresh || evidence.missingKeys.size > 0;
+        const results = this.readAnnouncements(messages, inbox, {
+          url,
+          kind,
+          recipient: session?.actor ?? null,
+          maxSize,
+          refreshBucket,
+        });
+        for await (const result of results) {
+          if ("object" in result) {
+            if (!isActorAllowedGraffitiObject(result.object, session)) continue;
+            object = result.object;
+            copies.push(result.copy);
+            if (refreshBucket) {
+              // A fresh read can supersede an earlier 404 for this key.
+              evidence.missingKeys.delete(result.copy.storageKey);
+              evidence.freshlyVerifiedKey = result.copy.storageKey;
+            }
+          } else if ("deletionHint" in result) {
+            evidence.observe(result);
+          } else if (!(result.error instanceof InvalidAnnouncement)) {
+            // Ignore invalid announcements. Keep the first service failure.
+            error ??= result.error;
+          }
+        }
+      } catch (cause) {
+        // A later page can fail after we already verified a copy.
+        if (cause instanceof Services.GraffitiErrorUnauthorized) throw cause;
+        error ??= cause instanceof Error ? cause : new Error(String(cause));
+      }
+      if (object) return { object, inbox, copies };
+    };
+
+    // Try cached results first unless asked to refresh. If none of
+    // them work, ask the inboxes again.
+    const search = async (refresh: boolean) => {
+      for (const inbox of inboxes) {
+        const found = await readInbox(inbox, refresh);
+        if (found) return found;
+      }
+    };
+    const cached = refresh ? undefined : await search(false);
+    const found = cached ?? (await search(true));
+
+    // A deletion can invalidate a cached result. Check even if we found
+    // nothing, so the next lookup won't try the same missing keys.
+    const deletion = await this.checkDeletion(evidence, { session, maxSize }).catch(
+      (cause) => {
+        if (cause instanceof GraffitiErrorCursorExpired) throw cause;
+        error ??= cause instanceof Error ? cause : new Error(String(cause));
+      },
+    );
+    if (found && !deletion) {
+      const { object, inbox, copies } = found;
+      return { object, inbox, copies, error };
+    }
+    return { object: undefined, error };
+  }
+
+  /**
+   * Look up a local post or verify a published record against the author's bucket.
+   *
+   * @returns The object as the reader can see it. Only the author sees
+   *   channel names when looking up an object by URL.
+   * @throws {@link GraffitiErrorNotFound} if no accessible copy is found.
+   * @throws {@link GraffitiErrorSchemaMismatch} if the reader's view
+   *   doesn't match the schema.
    */
   async getRecord<Schema extends JSONSchema>(
     requestedKind: Encodings.RecordKind,
@@ -1114,88 +1260,32 @@ export class Protocol implements Graffiti {
     schema: Schema,
     options: GraffitiReadOptions,
   ) {
-    const { session, refresh, maxSize } = options;
+    const { session, maxSize } = options;
     const matchesSchema = await compileGraffitiObjectSchema(schema);
     const url = unpackObjectUrl(urlOrObject);
 
-    // Authors read their own personal copy. Other readers can also try shared inboxes.
-    const recipient = session?.actor ?? null;
-    const inboxes = this.inboxesFor(session, this.authorOf(url));
-    const deletions = new DeletionChecks();
-    const query: AnnouncementQuery = {
-      target: { url, kind: requestedKind },
-      recipient,
-      refresh,
-      maxSize,
-      select: (object) =>
-        isActorAllowedGraffitiObject(object, session) ? object : undefined,
-    };
+    // Check the session before serving even a local result.
+    const inboxes = this.inboxesFor(session, this.decodeObjectUrl(url).actor);
 
-    let firstError: Error | undefined;
-    const throwIfDeleted = async () => {
-      const deletionCheck = await this.checkDeletion(
-        url,
-        deletions.take(url),
-        session,
-      ).catch((cause) => {
-        if (cause instanceof GraffitiErrorCursorExpired) throw cause;
-        firstError ??= cause instanceof Error ? cause : new Error(String(cause));
-      });
-      if (deletionCheck?.deleted) throw new GraffitiErrorNotFound("Object deleted");
-    };
+    // A URL tells us the author and content address, but we still need an
+    // inbox to tell us the storage key unless the post is in our outbox.
+    const pending =
+      requestedKind === "object" && (await this.outbox.changes.get(url, session));
+    const { object, inbox, copies, error } = pending
+      ? { object: pending }
+      : await this.lookupRecord(url, requestedKind, inboxes, options);
+    if (!object) throw error ?? new GraffitiErrorNotFound("Object not found");
 
-    // Try the verified key before polling any inbox. An outage or a missing
-    // key still leaves other announcements to try, including a rotated key.
-    const candidates: { inbox: InboxAccess; cached?: Services.InboxMessage[] }[] =
-      inboxes.map((inbox) => ({ inbox }));
-    if (!refresh) {
-      const { entries, storageKey } = await this.cache.lookupUrl(url, recipient);
-      if (storageKey === null) throw new GraffitiErrorNotFound("Object deleted");
-      const cached = storageKey && findCachedAnnouncement(inboxes, entries, storageKey);
-      if (cached) candidates.unshift(cached);
-    }
-
-    // TODO: I got to about here.
-
-    // Another inbox may have an announcement even if the first one is unavailable.
-    for (const { inbox, cached } of candidates) {
-      const messages: Omit<Services.InboxMessage, "payload">[] = [];
-      let object: GraffitiObjectBase | undefined;
-      try {
-        // Cached copies share one verified key. Read one and retain all of them.
-        const results = this.readInbox(query, inbox, { cached: cached?.[0] });
-        for await (const result of results) {
-          if ("object" in result) {
-            object = result.object;
-            messages.push(result.message);
-          } else if ("error" in result) {
-            if (!(result.error instanceof InvalidAnnouncement))
-              firstError ??= result.error;
-          } else deletions.observe(result);
-        }
-      } catch (cause) {
-        // Never conceal a revoked session behind a public copy.
-        if (cause instanceof Services.GraffitiErrorUnauthorized) throw cause;
-        firstError ??= cause instanceof Error ? cause : new Error(String(cause));
-      }
-      // Another inbox may still supply a rotated key. Wait for a match
-      // or the last inbox before concluding that the URL is gone.
-      if (!object) continue;
-      await throwIfDeleted();
-
-      // A URL alone reveals no channels to a reader other than the author.
-      const visibleObject = maskGraffitiObject(object, [], session?.actor);
-      await limitObjectSize(visibleObject, maxSize);
-      await this.pinPersonalMessages(inbox, cached ?? messages);
-      if (!matchesSchema(visibleObject)) {
-        throw new GraffitiErrorSchemaMismatch(
-          "Object exists but does not match the supplied schema",
-        );
-      }
-      return structuredClone(visibleObject);
-    }
-    await throwIfDeleted();
-    throw firstError ?? new GraffitiErrorNotFound("Object not found");
+    // Apply exactly the same visibility, size and schema checks to local
+    // and published posts. Only the author sees channels on a URL lookup.
+    const visible = maskGraffitiObject(object, [], session?.actor);
+    await limitObjectSize(visible, maxSize);
+    if (inbox && copies) await this.pinPersonalMessages(inbox, copies);
+    if (!matchesSchema(visible))
+      throw new GraffitiErrorSchemaMismatch(
+        "Object exists but does not match the supplied schema",
+      );
+    return structuredClone(visible);
   }
 
   get = <Schema extends JSONSchema>(
@@ -1210,219 +1300,245 @@ export class Protocol implements Graffiti {
   };
 
   /**
-   * Remove the author's stored bytes, then tell readers to check their copies.
-   * An inbox message alone can neither establish authorship nor prove deletion.
+   * Delete an object or media descriptor from the author's bucket, then
+   * announce the deletion.
+   *
+   * @returns The deleted object or descriptor as the author saw it.
+   * @throws {@link GraffitiErrorForbidden} if the session belongs to another actor
+   *   or the author has changed buckets since login.
+   * @throws {@link GraffitiErrorNotFound} if no live copy is found.
    */
   async deleteRecord(
     requestedKind: Encodings.RecordKind,
     url: string | GraffitiObjectUrl,
     session: GraffitiSession,
+    queued?: { object: GraffitiObjectBase; data?: PostData },
+    delivery?: Delivery<PostData>,
   ) {
     const storedSession = this.sessions.resolveSession(session);
     const objectUrl = unpackObjectUrl(url);
-    const author = this.authorOf(objectUrl);
+    const { actor: author, contentAddress } = this.decodeObjectUrl(objectUrl);
     if (author !== storedSession.actor) {
       throw new GraffitiErrorForbidden("Cannot delete another actor's object");
     }
 
-    // Key rotation and retried posts can leave several keys for one URL.
-    // Read the author's personal copies and verify every key before deleting
-    // any of them. A cached key could now hold a different record.
-    const deletions = new DeletionChecks();
-    const query: AnnouncementQuery = {
-      target: { url: objectUrl, kind: requestedKind },
-      recipient: author,
-      refresh: true,
-      select: (object) => object,
-    };
-    const storageKeys = new Set<string>();
-    let object: GraffitiObjectBase | undefined;
-    const personalInbox = { ...storedSession.personalInbox, personalActor: author };
-    for await (const result of this.readInbox(query, personalInbox)) {
-      if ("error" in result) {
-        if (result.error instanceof InvalidAnnouncement) continue;
-        // An unavailable key might still hold a valid copy.
-        throw result.error;
-      }
-      if ("object" in result) {
-        storageKeys.add(result.storageBucketKey);
-        object = result.object;
-      } else deletions.observe(result);
-    }
-    // Freshly verified bytes already establish presence. Only check a
-    // deletion hint if we found no live copy and might have a stale cache.
-    if (!object) {
-      await this.checkDeletion(objectUrl, deletions.take(objectUrl), session);
-      throw new GraffitiErrorNotFound(`Object ${objectUrl} not found`);
+    // Storage was already deleted. Only the failed hints need another attempt.
+    if (queued && delivery?.retryingSends) {
+      await this.announce({ object: queued.object }, storedSession, delivery);
+      return queued.object;
     }
 
-    // An actor can move buckets after login. Check that the DID still
-    // names the bucket for which this session holds credentials.
+    // 1. Find the storage keys in our own inbox. During a rotation,
+    // several keys can hold the same object. Verify the current bytes
+    // at each key before deleting anything, in case a key has been reused.
+    const lookup = await this.lookupRecord(
+      objectUrl,
+      requestedKind,
+      this.inboxesFor(session, author),
+      { session, refresh: true },
+    );
+    // An unavailable bucket could hide a valid copy. Stop before
+    // deleting anything so we can try the whole operation again.
+    if (lookup.error) throw lookup.error;
+
+    // We can finish a queued deletion after losing the bucket's reply.
+    // We still have the object needed to send its deletion hint.
+    const object = lookup.object ?? queued?.object;
+    if (!object || object.url !== objectUrl || object.actor !== author)
+      throw new GraffitiErrorNotFound("Object not found");
+
+    const copies = lookup.copies ?? [];
+    const storageKeys = new Set(copies.map(({ storageKey }) => storageKey));
+
+    // 2. Delete every verified copy. The author may have moved buckets
+    // since login, so check that our credentials are for the same bucket.
     const { serviceEndpoint, token } = storedSession.storageBucket;
     if ((await this.bucketFor(session.actor)) !== serviceEndpoint)
       throw new GraffitiErrorForbidden(
         "Your storage bucket has changed. Log in again to delete this object.",
       );
-    // If interrupted, a retry can still find and remove the remaining keys.
-    for (const key of storageKeys)
-      await this.buckets.delete(serviceEndpoint, key, token);
-    await this.cache.retireKey(objectUrl);
 
-    // Only now can we release the pins and send the URL as a deletion hint.
-    await this.unpinDeleted(objectUrl, author, session);
-    await this.announce(object, storedSession);
+    // A cancelled upload may never have reached our inbox. Its key came
+    // from this device. Check the bytes in case the author reused that key.
+    const reference = queued?.data?.storageReference;
+    if (
+      reference &&
+      !storageKeys.has(reference.key) &&
+      (await this.stillHoldsObject(serviceEndpoint, reference, contentAddress))
+    )
+      storageKeys.add(reference.key);
+
+    const cached = await this.objectStorageKeys.lookup(objectUrl);
+    const keysToForget = new Set<string>();
+    try {
+      for (const key of storageKeys) {
+        await this.buckets.delete(serviceEndpoint, key, token);
+        keysToForget.add(key);
+      }
+      // Once all deletes succeed, also forget any old keys the inbox no
+      // longer advertises. We can't safely delete them without rechecking them.
+      if (storageKeys.size) {
+        for (const { key } of cached.storageReferences ?? []) keysToForget.add(key);
+      }
+    } finally {
+      // If interrupted, forget only the keys we managed to delete.
+      if (keysToForget.size)
+        await this.objectStorageKeys.retire(objectUrl, keysToForget);
+    }
+
+    // 3. Release our pins and announce the deletion. Only public posts went
+    // to shared inboxes. Look up those pins in the background so a slow
+    // inbox can't delay the announcement.
+    if (storageKeys.size && !object.allowed) {
+      for (const inbox of storedSession.sharedInboxes)
+        void this.unpinSharedMessages(inbox, objectUrl, storageKeys);
+    }
+    await this.unpinPersonalMessages(copies, session);
+    await this.announce({ object }, storedSession, delivery);
     return object;
   }
 
   delete: Graffiti["delete"] = (url, session) =>
-    this.sessions.withSessionErrors(session, () =>
-      this.deleteRecord("object", url, session),
-    );
+    this.sessions.withSessionErrors(session, () => {
+      this.sessions.resolveSession(session);
+      return this.outbox.delete(unpackObjectUrl(url), session, () =>
+        this.getRecord("object", url, {}, { session }),
+      );
+    });
 
   // ── END    URL lookup and deletion ─────────────────────────────────────────
 
   // ── BEGIN  Channel discovery ───────────────────────────────────────────────
 
   /**
-   * A tombstone must reproduce the original object as visible to this query.
-   * If the cache lost evidence needed to do that, expire the cursor. A hint
-   * for a URL this reader never saw needs no tombstone.
+   * Reconstruct the original object for a tombstone. The app needs to know
+   * which result to remove, and a deletion hint only gives us the URL.
+   *
+   * @returns The verified object, or undefined for a different kind or size.
+   *   The caller applies the same visibility rules as for new announcements.
+   * @throws {@link GraffitiErrorCursorExpired} if we lost the announcement
+   *   or stored bytes needed to reconstruct the object.
    */
   private async tombstoneObject(
     query: AnnouncementQuery,
-    deletionCheck: NonNullable<Awaited<ReturnType<Protocol["checkDeletion"]>>>,
-    expectReceipt: boolean,
+    { url, message }: { url: string; message?: ObjectMessage },
+    inboxes: InboxAccess[],
   ) {
-    const { recipient } = query;
-    const { copies } = deletionCheck;
-    const { entries: receipts, hasMissingReceipts } = copies;
-    if (!receipts.length) {
-      // Ignore hints for unseen objects. Expire a continuation that lost a receipt.
-      if (expectReceipt || hasMissingReceipts)
-        throw new GraffitiErrorCursorExpired(
-          "Verified announcement is no longer cached",
-        );
-      return;
+    // We know the object was deleted. If the saved message is gone,
+    // the caller must rebuild the results from a fresh discovery.
+    const inbox = inboxes.find(
+      ({ serviceEndpoint }) => serviceEndpoint === message?.endpoint,
+    );
+    if (!message || !inbox)
+      throw new GraffitiErrorCursorExpired("Missing original message");
+    const original = await this.inboxes.getMessage(
+      message.endpoint,
+      message.messageId,
+      { token: inbox.token },
+    );
+    if (original?.messageId !== message.messageId)
+      throw new GraffitiErrorCursorExpired("Missing original message");
+
+    // The bucket may still have the original bytes cached. Verify them
+    // as usual, but don't restore the deleted key to ObjectStorageKeys.
+    try {
+      const decoded = this.decodeAnnouncementPayload(original.payload);
+      if (decoded.objectUrl !== url || !decoded.storageReference)
+        throw new InvalidAnnouncement("Invalid original message");
+      if (
+        decoded.kind === "media" ||
+        decoded.storageReference.size > maxRecordBytes(query.maxSize)
+      )
+        return;
+      return await this.verifyAnnouncement(decoded, query.recipient, {
+        channels: query.channels,
+        refresh: false,
+      });
+    } catch {
+      throw new GraffitiErrorCursorExpired(
+        "Missing announcement or value of deleted object",
+      );
     }
-    if (!deletionCheck.deleted) return;
-    if (hasMissingReceipts)
-      throw new GraffitiErrorCursorExpired("Missing verified copy of deleted object");
-
-    const receipt =
-      receipts.find((copy) => copy.storageKey === copies.storageKey) ?? receipts[0];
-    const decoded = this.decodeAnnouncementPayload(receipt.payload);
-    if (!decoded.record || decoded.record.kind === "media") return;
-
-    if (decoded.record.size > recordSizeLimit(query)) return;
-    // The bucket may still have the last download. Verify the bytes to
-    // reconstruct the original view without reviving the deleted key.
-    const verifiedRecord = await this.verifyAnnouncement(decoded, recipient, {
-      refresh: false,
-    }).catch(() => undefined);
-    if (!verifiedRecord)
-      throw new GraffitiErrorCursorExpired("Missing value of deleted object");
-
-    return query.select(verifiedRecord.object, verifiedRecord.channelAttestation);
   }
 
   /**
-   * A new discovery and a continuation ask the same question. The cursor
-   * remembers the channels, schema, reader and progress in each inbox.
-   *
-   * Refreshing discovery checks for new messages, including deletion hints.
-   * It can reuse previous downloads. To recheck a particular record in
-   * storage, use get with refresh enabled.
-   *
-   * Each cursor retries its own failed reads on later polls. If we can no
-   * longer reconstruct a required tombstone, expire the cursor so the app
-   * can rebuild its results.
+   * Read each inbox concurrently. Return a matching object as soon as we
+   * verify it, but wait for all inboxes before reporting deletions.
    */
   private async *discoverFromInboxes<Schema extends JSONSchema>(
-    initialCursor: DiscoveryCursor<Schema> | string,
-    options?: GraffitiReadOptions | GraffitiSession | null,
-  ): GraffitiObjectStream<Schema> {
-    const {
+    cursor: DiscoveryCursor<Schema>,
+    inboxes: InboxAccess[],
+    {
       session,
       refresh = true,
       maxSize = DEFAULT_DISCOVER_MAX_SIZE,
-    } = normalizeGraffitiReadOptions(options);
+    }: GraffitiReadOptions,
+  ) {
     const recipient = session?.actor ?? null;
-
-    const cursor =
-      typeof initialCursor === "string"
-        ? DiscoveryCursor.parse<Schema>(initialCursor, recipient)
-        : initialCursor;
-    const inboxes = this.inboxesFor(session);
-    cursor.validateInboxes(inboxes);
     const { channels, schema, cursors: inboxCursors } = cursor;
 
-    // The inbox filter only uses fields that look the same to every reader.
-    // Select the reader's view by access, attested channels and size. Apply
-    // the full schema only when returning objects or tombstones to the app.
+    // The channels and allowed list in an inbox index can differ from
+    // what a reader sees. Send only the parts of the schema the inbox
+    // can safely filter on. Check the full schema on the reader's view.
     const matchesSchema = await compileGraffitiObjectSchema<Schema>(schema);
-    const inboxFilter = { channels, schema: transformSchema(schema).schema };
-    const requestedChannels = [...new Set(channels)];
-    const select = async (object: GraffitiObjectBase, attestation: Uint8Array) => {
-      if (!isActorAllowedGraffitiObject(object, session)) return;
-      // The author's verified personal copy has every channel. Other readers
-      // can discover only the names in their query that match the attestation.
-      const isAuthor = recipient === object.actor;
-      const attestedChannels = new Set(
-        isAuthor
-          ? object.channels
-          : (await this.channelAttestations.match(attestation, object.actor, channels))
-              .channels,
-      );
-      const matchingChannels = requestedChannels.filter((name) =>
-        attestedChannels.has(name),
-      );
-      if (!matchingChannels.length) return;
+    const inboxSchema = transformSchema(schema).schema;
 
-      const visibleObject = isAuthor
-        ? object
-        : {
-            ...maskGraffitiObject(object, [], recipient),
-            channels: matchingChannels,
-          };
-      if (await fitsMaxSize(visibleObject, maxSize)) return visibleObject;
+    // Apply the same visibility rules to new objects and tombstones.
+    const requestedChannels = new Set(channels);
+    const visibleToReader = async (object: GraffitiObjectBase) => {
+      if (!isActorAllowedGraffitiObject(object, session)) return;
+      if (!object.channels.some((channel) => requestedChannels.has(channel))) return;
+      const visible = maskGraffitiObject(object, channels, recipient);
+      if (await fitsMaxSize(visible, maxSize)) return visible;
     };
 
-    // All inboxes share the same verification and visibility rules.
     const abortController = new AbortController();
     const query: AnnouncementQuery = {
-      target: inboxFilter,
       recipient,
-      refresh,
       maxSize,
-      select,
+      channels,
       signal: abortController.signal,
+      isContinuation: cursor.isContinuation,
     };
 
-    // Guests search the default shared inboxes. A signed-in reader searches
-    // their personal inbox and the shared inboxes listed in their session.
-    const inboxStreams = await Promise.all(
-      inboxes.map(async (inbox) => {
-        const origin = inbox.serviceEndpoint;
-        const inboxCursor = inboxCursors[origin];
-        // Resume from this inbox's cursor or use the same channel names
-        // or personal aliases that the author used when sending the message.
-        let { target } = query;
-        if (inboxCursor !== undefined) target = { cursor: inboxCursor };
-        else if (inbox.personalActor) {
-          target = {
-            ...inboxFilter,
-            channels: await this.maskPersonalChannels(inbox.personalActor, channels),
-          };
-        }
-        return {
-          origin,
-          messages: this.readInbox({ ...query, target }, inbox, { cursor }),
-        };
-      }),
-    );
+    // 1. Search the shared inboxes and, if signed in, our personal inbox.
+    // Each inbox has its own cursor, so we can resume them independently.
+    const protocol = this;
+    async function* readInbox(inbox: InboxAccess) {
+      const { serviceEndpoint, personalActor, token } = inbox;
+      const saved = inboxCursors[serviceEndpoint];
+      // Search personal inboxes with the same masks we used in announce.
+      const filter =
+        saved !== undefined ? { cursor: saved } : { channels, schema: inboxSchema };
+      if (personalActor && filter.channels)
+        filter.channels = await protocol.maskPersonalChannels(personalActor, channels);
 
-    // 1. Read the inboxes concurrently. Stream each matching URL once,
-    // collect possible deletions and save each inbox's position as it finishes.
+      const messages = protocol.inboxes.query(serviceEndpoint, filter, {
+        token,
+        refresh,
+      });
+      const results = protocol.readAnnouncements(messages, inbox, query, cursor);
+      for await (const result of results) {
+        // Retain each verified personal copy, even if another inbox
+        // returned it first or the app's schema filters it out.
+        if ("object" in result) {
+          const object = await visibleToReader(result.object);
+          if (!object) continue;
+          await protocol.pinPersonalMessages(inbox, [result.copy]);
+          yield { object };
+        } else yield result;
+      }
+    }
+
+    // Start each search independently. A slow personal inbox shouldn't
+    // hold up matches from shared inboxes.
+    const inboxStreams = inboxes.map((inbox) => ({
+      origin: inbox.serviceEndpoint,
+      messages: readInbox(inbox),
+    }));
+
+    // Return matches as they arrive, once per URL. Collect deletion hints
+    // until every inbox has had a chance to announce a replacement key.
     const mergedResults = mergeInboxStreams(inboxStreams, (error) =>
       this.sessions.forgetIfUnauthorized(error, session),
     );
@@ -1430,52 +1546,95 @@ export class Protocol implements Graffiti {
     const deliveredUrls = new Set<string>();
     try {
       for await (const result of mergedResults) {
-        if ("error" in result) yield result;
-        else if ("object" in result) {
-          if (deliveredUrls.has(result.object.url) || !matchesSchema(result.object))
-            continue;
-          deliveredUrls.add(result.object.url);
-          yield { object: result.object };
-        } else deletions.observe(result);
+        if ("object" in result) {
+          const { object } = result;
+          if (deliveredUrls.has(object.url) || !matchesSchema(object)) continue;
+          deliveredUrls.add(object.url);
+          yield { object };
+        } else if ("deletionHint" in result) {
+          deletions.observe(result);
+        } else {
+          yield result;
+        }
       }
     } finally {
+      // If the caller stops reading, don't start any more bucket reads.
       abortController.abort();
     }
 
-    // 2. Check each hinted URL once, after all inboxes have had a chance to
-    // announce a new key. A deletion can supersede a result we just returned.
-    // Concurrent discoveries share work but have independent cursors. An
-    // already verified result may arrive while another scan observes its deletion.
-    const checks = deletions.verify(cursor.deletionRetries, (url, evidence) =>
-      this.checkDeletion(url, evidence, session),
-    );
-    for await (const check of checks) {
-      if (check.error) {
-        yield { error: check.error, origin: check.origin };
-        continue;
+    // 2. Check each possible deletion once per URL, including any checks
+    // that failed on an earlier poll and are due for another try.
+    const checks = deletions.verify(cursor.deletionRetries, async (evidence) => {
+      // A fresh scan can retract only what it returned in this scan.
+      const needsTombstone = cursor.isContinuation || deliveredUrls.has(evidence.url);
+      const deletion = await this.checkDeletion(evidence, {
+        session,
+        maxSize,
+        needsTombstone,
+      });
+      if (needsTombstone && deletion) {
+        const original = await this.tombstoneObject(query, deletion, inboxes);
+        if (original) return visibleToReader(original);
       }
-      const delivered = deliveredUrls.has(check.url);
-      if (!cursor.isContinuation && !delivered) continue;
-      const object = await this.tombstoneObject(
-        query,
-        check.result,
-        delivered || check.retried,
-      );
-      if (object && matchesSchema(object)) yield { object, tombstone: true };
+    });
+    for await (const check of checks) {
+      if (check.result) {
+        if (matchesSchema(check.result))
+          yield { object: check.result, tombstone: true as const };
+      } else {
+        this.sessions.forgetIfUnauthorized(check.error, session);
+        yield { error: check.error, origin: check.origin };
+      }
     }
-    return { cursor: cursor.encode(recipient) };
   }
+
+  /**
+   * Start or resume a channel search across the reader's inboxes.
+   *
+   * @yields Verified objects matching the channels and schema, tombstones
+   *   for confirmed deletions, and read errors with their inbox of origin.
+   * @returns `{ cursor }` when the stream ends. Pass the cursor to
+   *   {@link continueDiscover} to poll for changes.
+   * @throws {@link GraffitiErrorCursorExpired} if the cursor is invalid or
+   *   a required tombstone cannot be reconstructed.
+   * @throws {@link GraffitiErrorForbidden} if the cursor belongs to a different
+   *   reader or refers to inboxes the reader no longer uses.
+   */
+  private async *discoverObjects<Schema extends JSONSchema>(
+    query: DiscoveryCursor<Schema> | string,
+    options?: GraffitiReadOptions | GraffitiSession | null,
+  ): GraffitiObjectStream<Schema> {
+    const reads = normalizeGraffitiReadOptions(options);
+    const recipient = reads.session?.actor ?? null;
+    const cursor =
+      typeof query === "string"
+        ? DiscoveryCursor.parse<Schema>(query, recipient)
+        : query;
+    const inboxes = this.inboxesFor(reads.session);
+    cursor.validateInboxes(inboxes);
+
+    // Include pending writes and suppress duplicate results as they reach the inboxes.
+    const announcements = this.discoverFromInboxes(cursor, inboxes, reads);
+    const outbox = yield* this.outbox.changes.merge<Schema>(
+      announcements,
+      cursor,
+      reads,
+    );
+    return { cursor: cursor.encode(recipient, outbox) };
+  }
+
+  // TODO: good after here
 
   discover: Graffiti["discover"] = (channels, schema, options) => {
     // Snapshot even reactive schemas, whose nested proxies cannot be structured-cloned.
-    const cursor = new DiscoveryCursor([...channels], cloneGraffitiData(schema));
-    return this.discoverFromInboxes(cursor, options);
+    const query = new DiscoveryCursor([...channels], cloneGraffitiData(schema));
+    return this.discoverObjects(query, options);
   };
 
   continueDiscover = <Schema extends JSONSchema>(
     cursor: string,
     options?: GraffitiReadOptions | GraffitiSession | null,
-  ) => this.discoverFromInboxes<Schema>(cursor, options);
+  ) => this.discoverObjects<Schema>(cursor, options);
 
   // ── END    Channel discovery ───────────────────────────────────────────────
 
@@ -1495,6 +1654,8 @@ export class Protocol implements Graffiti {
   // ── END    Accounts ────────────────────────────────────────────────────────
 
   // ── BEGIN  Media ───────────────────────────────────────────────────────────
+
+  private readonly media = new Media(this);
 
   // Media will be deprecated soon.
   // A media descriptor follows the same storage and announcement rules as
@@ -1518,20 +1679,11 @@ export class Protocol implements Graffiti {
   // ── END    Media ───────────────────────────────────────────────────────────
 }
 
-/**
- * The public client checks arguments to the Graffiti API at runtime.
- * It also exposes the two steps of posting so an outbox can save a post
- * with its final URL and publish it later.
- */
+/** The public client checks arguments to the Graffiti API at runtime. */
 export class GraffitiDecentralized extends GraffitiRuntimeTypes {
-  readonly preparePost: Protocol["preparePost"];
-  readonly postPrepared: Protocol["postPrepared"];
-
   constructor(options?: GraffitiDecentralizedOptions) {
     const protocol = new Protocol(options);
     // Widen here to avoid expanding the recursive Graffiti schema types a second time.
     super(protocol as Graffiti);
-    this.preparePost = protocol.preparePost;
-    this.postPrepared = protocol.postPrepared;
   }
 }

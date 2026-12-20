@@ -3,7 +3,6 @@ import { afterEach, assert, beforeEach, describe, expect, test, vi } from "vites
 import type { InboxPayload, RecordKind } from "../../../3-encodings/index.js";
 import { Protocol } from "../../index.js";
 import { InvalidAnnouncement } from "../../src/announcements/index.js";
-import type { PreparedPost } from "../../src/storage-records.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { encodingMethods, primitiveMethods } from "../../src/methods.js";
 import {
@@ -59,45 +58,43 @@ describe("record preparation and announcement verification", async () => {
     },
     actor,
   );
-  const { allowedTickets, objectBytes, object } = prepared;
+  const { allowedTickets, recordBytes, object } = prepared;
   assert(Array.isArray(allowedTickets));
 
-  function referenceFor(
-    { object, objectBytes, allowedTickets }: PreparedPost,
+  function payloadFor(
+    { object, recordBytes, allowedTickets }: typeof prepared,
     kind?: RecordKind,
-  ): Required<InboxPayload> {
+  ) {
     return {
       objectUrl: object.url,
-      record: {
-        storageBucketKey: "key",
-        size: objectBytes.byteLength,
-        channels: object.channels,
-        allowed: object.allowed?.map((actor, i) => ({
-          actor,
-          ticket: allowedTickets![i],
-        })),
-        kind,
-      },
-    };
+      storageReference: { key: "key", size: recordBytes.byteLength },
+      channels: object.channels,
+      allowed: object.allowed?.map((actor, i) => ({
+        actor,
+        ticket: allowedTickets![i],
+      })),
+      kind,
+    } satisfies InboxPayload;
   }
-  const reference = referenceFor(prepared);
-  const { record } = reference;
+  const payload = payloadFor(prepared);
+  const { storageReference } = payload;
   function verify(
-    ref: Required<InboxPayload>,
-    bytes = objectBytes,
+    announcement: InboxPayload,
+    bytes = recordBytes,
     recipient: string | null = null,
   ) {
-    vi.mocked(protocol.buckets.get).mockResolvedValueOnce(bytes);
+    assert(announcement.storageReference);
+    vi.mocked(protocol.buckets.get).mockResolvedValue(bytes);
     return protocol.verifyAnnouncement(
-      { ...ref, ...objectUrls.decode(ref.objectUrl) },
+      { ...announcement, ...objectUrls.decode(announcement.objectUrl) },
       recipient,
     );
   }
 
   test("the author needs all channel names while a recipient can use one ticket", async () => {
-    expect((await verify(reference, objectBytes, actor)).object).toEqual(object);
-    const partial = { ...reference, record: { ...record, channels: [channels[0]] } };
-    await expect(verify(partial, objectBytes, actor)).rejects.toBeInstanceOf(
+    expect(await verify(payload, recordBytes, actor)).toEqual(object);
+    const partial = { ...payload, channels: [channels[0]] };
+    await expect(verify(partial, recordBytes, actor)).rejects.toBeInstanceOf(
       InvalidAnnouncement,
     );
 
@@ -105,17 +102,14 @@ describe("record preparation and announcement verification", async () => {
       const visible = maskGraffitiObject(object, [], recipient);
       const result = await verify(
         {
-          ...reference,
-          record: {
-            ...record,
-            channels: visible.channels,
-            allowed: { actor: recipient, ticket: allowedTickets[index], index },
-          },
+          ...payload,
+          channels: visible.channels,
+          allowed: { actor: recipient, ticket: allowedTickets[index], index },
         },
-        objectBytes,
+        recordBytes,
         recipient,
       );
-      expect(result.object).toEqual(visible);
+      expect(result).toEqual(visible);
     }
   });
 
@@ -133,11 +127,10 @@ describe("record preparation and announcement verification", async () => {
       { value: {}, channels },
       actor,
     );
-    expect(storageRecords.decode(encoded.objectBytes).channelAttestation).toEqual(
+    expect(storageRecords.decode(encoded.recordBytes).channelAttestation).toEqual(
       attestation,
     );
-    const verified = await verify(referenceFor(encoded), encoded.objectBytes);
-    expect(verified.channelAttestation).toEqual(attestation);
+    await verify(payloadFor(encoded), encoded.recordBytes);
     expect(match).toHaveBeenCalledWith(attestation, actor, channels);
   });
 
@@ -147,26 +140,26 @@ describe("record preparation and announcement verification", async () => {
       actor,
       "media",
     );
-    expect(storageRecords.decode(encoded.objectBytes).kind).toBe("media");
+    expect(storageRecords.decode(encoded.recordBytes).kind).toBe("media");
     await expect(
-      verify(referenceFor(encoded, "media"), encoded.objectBytes),
-    ).resolves.toMatchObject({ object: encoded.object });
+      verify(payloadFor(encoded, "media"), encoded.recordBytes),
+    ).resolves.toEqual(encoded.object);
     for (const kind of [undefined, "object"] as const) {
       await expect(
-        verify(referenceFor(encoded, kind), encoded.objectBytes),
+        verify(payloadFor(encoded, kind), encoded.recordBytes),
       ).rejects.toMatchObject({
-        cause: { message: "Record kind does not match storage value" },
+        cause: { message: "Announced kind does not match the stored record" },
       });
     }
   });
 
   test("reads the announced key from the author's bucket and restores the value", async () => {
-    expect((await verify(reference)).object.value).toEqual(value);
+    expect((await verify(payload)).value).toEqual(value);
     expect(protocol.dids.resolve).toHaveBeenCalledWith(actor);
     expect(protocol.buckets.get).toHaveBeenCalledWith(
       bucketEndpoint,
-      record.storageBucketKey,
-      expect.objectContaining({ maxBytes: record.size }),
+      storageReference.key,
+      expect.objectContaining({ maxBytes: storageReference.size }),
     );
   });
 
@@ -174,18 +167,18 @@ describe("record preparation and announcement verification", async () => {
     const firstRecipient = allowed[0];
     const visible = maskGraffitiObject(object, channels, firstRecipient);
     const entry = { actor: firstRecipient, ticket: allowedTickets[0], index: 0 };
-    const claim = { ...record, channels: visible.channels, allowed: entry };
+    const claim = { ...payload, channels: visible.channels, allowed: entry };
     const verifyClaim = (
-      record: typeof claim,
-      bytes = objectBytes,
+      announcement: typeof claim,
+      bytes = recordBytes,
       recipient = firstRecipient,
-    ) => verify({ ...reference, record }, bytes, recipient);
+    ) => verify(announcement, bytes, recipient);
 
-    expect((await verifyClaim(claim)).object.value).toEqual(visible.value);
+    expect((await verifyClaim(claim)).value).toEqual(visible.value);
     const partial = { ...claim, channels: [channels[1]] };
-    expect((await verifyClaim(partial)).object.channels).toEqual(partial.channels);
+    expect((await verifyClaim(partial)).channels).toEqual(partial.channels);
 
-    const alteredBytes = objectBytes.slice();
+    const alteredBytes = recordBytes.slice();
     alteredBytes[alteredBytes.length - 1] ^= 1;
     await expect(verifyClaim(claim, alteredBytes)).rejects.toMatchObject({
       cause: { message: "Content address is invalid" },
@@ -195,11 +188,9 @@ describe("record preparation and announcement verification", async () => {
     ).rejects.toMatchObject({
       cause: { message: "Claimed channels do not match the attestation" },
     });
-    await expect(verify({ ...reference, record: claim })).rejects.toBeInstanceOf(
-      InvalidAnnouncement,
-    );
+    await expect(verify(claim)).rejects.toBeInstanceOf(InvalidAnnouncement);
     await expect(
-      verifyClaim(claim, objectBytes, "did:example:other"),
+      verifyClaim(claim, recordBytes, "did:example:other"),
     ).rejects.toBeInstanceOf(InvalidAnnouncement);
     for (const allowed of [
       { ...entry, ticket: allowedTickets[1] },
@@ -214,9 +205,7 @@ describe("record preparation and announcement verification", async () => {
       { value: { text: "new value" }, channels },
       actor,
     );
-    expect(await verify(referenceFor(next), next.objectBytes)).toMatchObject({
-      object: next.object,
-    });
+    expect(await verify(payloadFor(next), next.recordBytes)).toEqual(next.object);
   });
 
   test("incorrect content address", async () => {
@@ -225,13 +214,13 @@ describe("record preparation and announcement verification", async () => {
       await strings.encode(encodingMethods.string, randomBytes()),
     );
 
-    await expect(verify({ ...reference, objectUrl: url })).rejects.toBeInstanceOf(
+    await expect(verify({ ...payload, objectUrl: url })).rejects.toBeInstanceOf(
       InvalidAnnouncement,
     );
   });
 
   test("incorrect bytes", async () => {
-    const wrongObjectBytes = randomBytes();
+    const wrongRecordBytes = randomBytes();
     const correctContentAddress = objectUrls.decode(object.url).contentAddress;
     const correctContentAddressBytes = await strings.decode(correctContentAddress);
     const contentAddresses = new ContentAddresses();
@@ -240,7 +229,7 @@ describe("record preparation and announcement verification", async () => {
     );
     const wrongContentAddressBytes = await contentAddresses.register(
       contentAddressMethod,
-      wrongObjectBytes,
+      wrongRecordBytes,
     );
     const wrongContentAddress = await strings.encode(
       encodingMethods.string,
@@ -252,18 +241,18 @@ describe("record preparation and announcement verification", async () => {
       verify(
         {
           objectUrl: wrongObjectUrl,
-          record: { ...record, size: wrongObjectBytes.byteLength },
+          storageReference: { ...storageReference, size: wrongRecordBytes.byteLength },
         },
-        wrongObjectBytes,
+        wrongRecordBytes,
       ),
     ).rejects.toBeInstanceOf(InvalidAnnouncement);
   });
 
   test("incorrect format", async () => {
     // These bytes have a valid encoding and address, but do not describe a storage record.
-    const wrongObjectBytes = inboxPayloads.encode(encodingMethods.inboxPayload, {
+    const wrongRecordBytes = inboxPayloads.encode(encodingMethods.inboxPayload, {
       objectUrl: object.url,
-      record: { storageBucketKey: "key", size: objectBytes.byteLength },
+      storageReference,
     });
     const correctContentAddress = objectUrls.decode(object.url).contentAddress;
     const correctContentAddressBytes = await strings.decode(correctContentAddress);
@@ -273,7 +262,7 @@ describe("record preparation and announcement verification", async () => {
     );
     const wrongContentAddressBytes = await contentAddresses.register(
       contentAddressMethod,
-      wrongObjectBytes,
+      wrongRecordBytes,
     );
     const wrongContentAddress = await strings.encode(
       encodingMethods.string,
@@ -284,24 +273,22 @@ describe("record preparation and announcement verification", async () => {
       verify(
         {
           objectUrl: wrongObjectUrl,
-          record: { ...record, size: wrongObjectBytes.byteLength },
+          storageReference: { ...storageReference, size: wrongRecordBytes.byteLength },
         },
-        wrongObjectBytes,
+        wrongRecordBytes,
       ),
     ).rejects.toBeInstanceOf(InvalidAnnouncement);
   });
 
   test("missing allowed tickets", async () => {
-    await expect(
-      verify({ ...reference, record: { ...record, allowed: undefined } }),
-    ).rejects.toBeInstanceOf(InvalidAnnouncement);
+    await expect(verify({ ...payload, allowed: undefined })).rejects.toBeInstanceOf(
+      InvalidAnnouncement,
+    );
   });
 
   test("an author's list must account for every stored attestation", async () => {
     const partial = [{ actor: allowed[0], ticket: allowedTickets[0] }];
-    await expect(
-      verify({ ...reference, record: { ...record, allowed: partial } }),
-    ).rejects.toMatchObject({
+    await expect(verify({ ...payload, allowed: partial })).rejects.toMatchObject({
       cause: { message: "Recipient count does not match stored attestations" },
     });
   });
@@ -323,9 +310,9 @@ describe("record preparation and announcement verification", async () => {
       actor,
       ticket: wrongAllowedTickets[i],
     }));
-    await expect(
-      verify({ ...reference, record: { ...record, allowed: entries } }),
-    ).rejects.toBeInstanceOf(InvalidAnnouncement);
+    await expect(verify({ ...payload, allowed: entries })).rejects.toBeInstanceOf(
+      InvalidAnnouncement,
+    );
   });
 
   test("wrong recipients", async () => {
@@ -333,9 +320,9 @@ describe("record preparation and announcement verification", async () => {
       actor: `${actor}-wrong`,
       ticket: allowedTickets[i],
     }));
-    await expect(
-      verify({ ...reference, record: { ...record, allowed: entries } }),
-    ).rejects.toBeInstanceOf(InvalidAnnouncement);
+    await expect(verify({ ...payload, allowed: entries })).rejects.toBeInstanceOf(
+      InvalidAnnouncement,
+    );
   });
 
   test("estimating a draft does not read its binary data", async () => {

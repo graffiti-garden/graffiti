@@ -52,6 +52,7 @@ test("an uncertain negation or alternative cannot exclude a candidate", () => {
   for (const schema of [
     { not: { allOf: [byActor, byChannel] } },
     { anyOf: [byActor, byChannel] },
+    // biome-ignore lint/suspicious/noThenProperty: JSON Schema conditional
     { if: byChannel, then: byValue, else: byActor },
     { additionalProperties: false },
   ]) {

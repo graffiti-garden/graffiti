@@ -3,10 +3,10 @@ import type { InboxMessage } from "../../../index.js";
 import { CACHE_BATCH_SIZE, cacheBatch, createCache } from "../../../../0-shared/cache.js";
 import { equalBytes } from "../../../../0-shared/equal-bytes.js";
 
-export const inboxCacheName = (store: string) => `graffiti-inbox-v1-${store}`;
+export const inboxCacheName = (store: string) => `graffiti-inbox-v2-${store}`;
 
-function messageCacheKey(endpoint: string, id: string) {
-  return `${encodeURIComponent(endpoint)}:${encodeURIComponent(id)}`;
+function messageCacheKey(scope: string, id: string) {
+  return `${encodeURIComponent(scope)}:${encodeURIComponent(id)}`;
 }
 
 // A query's checkpoint stays small. IDs and immutable bodies live separately.
@@ -26,7 +26,7 @@ export type MessageStore = Awaited<ReturnType<typeof createMessageStore>>;
 /** Load one block of IDs and one batch of bodies at a time, releasing the lock before yielding. */
 export async function* replayQuery(
   store: MessageStore,
-  inboxUrl: string,
+  scope: string,
   messageIdsCacheKey: string,
   query: CacheQueryValue,
   numSeen = 0,
@@ -35,7 +35,7 @@ export async function* replayQuery(
     for await (const ids of store.idBlocks(query, numSeen)) {
       for (let start = 0; start < ids.length; start += CACHE_BATCH_SIZE) {
         const batch = ids.slice(start, start + CACHE_BATCH_SIZE);
-        const messages = await store.getMessages(inboxUrl, batch);
+        const messages = await store.getMessages(scope, batch);
         if (!messages.every((message) => message !== undefined))
           throw new GraffitiErrorCursorExpired("Missing inbox message");
         yield* messages;
@@ -137,8 +137,8 @@ export async function createMessageStore() {
     }
   }
 
-  function getMessage(inboxUrl: string, id: string) {
-    return messages.get(messageCacheKey(inboxUrl, id));
+  function getMessage(scope: string, id: string) {
+    return messages.get(messageCacheKey(scope, id));
   }
 
   return {
@@ -146,9 +146,9 @@ export async function createMessageStore() {
     idBlocks,
     appendIds,
     getMessage,
-    getMessages: (inboxUrl: string, ids: string[]) =>
-      messages.lock(() => cacheBatch(ids, (id) => getMessage(inboxUrl, id)), "shared"),
-    async setMessages(inboxUrl: string, batch: InboxMessage[]) {
+    getMessages: (scope: string, ids: string[]) =>
+      messages.lock(() => cacheBatch(ids, (id) => getMessage(scope, id)), "shared"),
+    async setMessages(scope: string, batch: InboxMessage[]) {
       if (!batch.length) return;
       // Check IDs under one lock, then write missing bodies concurrently.
       // Pin hints belong to a reader and must never enter this shared store.
@@ -158,10 +158,10 @@ export async function createMessageStore() {
           if (!first.has(entry.messageId)) first.set(entry.messageId, entry);
         }
         await cacheBatch([...first.values()], async ({ messageId, payload }) => {
-          const previous = await getMessage(inboxUrl, messageId);
+          const previous = await getMessage(scope, messageId);
           if (previous) first.set(messageId, previous);
           else
-            await messages.set(messageCacheKey(inboxUrl, messageId), {
+            await messages.set(messageCacheKey(scope, messageId), {
               messageId,
               payload,
             });
@@ -176,8 +176,8 @@ export async function createMessageStore() {
         }
       });
     },
-    deleteMessage: (inboxUrl: string, messageId: string) =>
-      messages.lock(() => messages.delete(messageCacheKey(inboxUrl, messageId))),
+    deleteMessage: (scope: string, messageId: string) =>
+      messages.lock(() => messages.delete(messageCacheKey(scope, messageId))),
     getQuery: (key: string) => queries.get(key),
     setQuery: (key: string, query: CacheQueryValue) => queries.set(key, query),
     deleteQuery,

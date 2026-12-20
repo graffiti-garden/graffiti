@@ -37,6 +37,39 @@ function concurrentInboxes(error: Error) {
 }
 
 describe("Discovery prefetch", () => {
+  test("closing a busy inbox does not wait for a blocked inbox", async () => {
+    const unblock = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<void>();
+    let reads = 0;
+
+    async function* busy() {
+      for (;;) yield { number: ++reads };
+    }
+    async function* blocked(): AsyncGenerator<never, void> {
+      try {
+        await unblock.promise;
+      } finally {
+        stopped.resolve();
+      }
+    }
+
+    const stream = mergeInboxStreams(
+      [
+        { origin: "busy", messages: busy() },
+        { origin: "blocked", messages: blocked() },
+      ],
+      () => {},
+    );
+    try {
+      for (let number = 1; number <= 100; number++)
+        expect((await stream.next()).value).toEqual({ number });
+      await stream.return();
+    } finally {
+      unblock.resolve();
+    }
+    await stopped.promise;
+  });
+
   test.each(
     [
       new GraffitiErrorCursorExpired("Cursor expired during discovery"),

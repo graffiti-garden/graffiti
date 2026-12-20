@@ -1,3 +1,4 @@
+import { GraffitiDecentralized } from "../../index.js";
 import { createGraffiti, useProtocolTestEnvironment } from "../environment.js";
 import { describe, expect, test, vi } from "vitest";
 import {
@@ -12,6 +13,41 @@ import { decentralizedSharedInbox } from "../../../1-services/src/common/custom-
 
 describe("Read caching", () => {
   const { sessions } = useProtocolTestEnvironment();
+
+  test("a cached query with only a malformed announcement cannot hide a new post", async ({
+    onTestFinished,
+  }) => {
+    const [author] = sessions;
+    // Only the writer has a local copy before delivery.
+    const reader = createGraffiti();
+    mockCacheStorage();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const writer = new GraffitiDecentralized({
+      defaultInboxEndpoints: [decentralizedSharedInbox],
+      gracePeriod: 60_000,
+    });
+    const object = await writer.post(
+      { value: { text: "new" }, channels: [crypto.randomUUID()] },
+      author,
+    );
+    await new Inboxes().send(decentralizedSharedInbox, object, Uint8Array.of(255));
+    await expect(reader.get(object, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+
+    await writer.flush(object.url, author);
+    const visible = { ...object, channels: [] };
+    expect(await reader.get(object, {})).toEqual(visible);
+    const query = vi.spyOn(Inboxes.prototype, "query");
+    try {
+      expect(await reader.get(object, {})).toEqual(visible);
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+    await writer.delete(object, author);
+    await writer.flush(object.url, author);
+  });
 
   test("explicit refresh notices deletion after its shared announcement was lost", async () => {
     const writer = createGraffiti();
@@ -92,7 +128,10 @@ describe("Read caching", () => {
     const original = globalThis.fetch;
     const calls: { url: string; cache?: RequestCache }[] = [];
     globalThis.fetch = (input, init) => {
-      calls.push({ url: String(input), cache: init?.cache });
+      // Pins from earlier reads or writes can finish during a cache hit.
+      const url = String(input);
+      if (!url.endsWith("/pin") && !url.endsWith("/unpin"))
+        calls.push({ url, cache: init?.cache });
       return original(input, init);
     };
     try {
@@ -163,6 +202,7 @@ describe("Read caching", () => {
     let fetched = false;
     try {
       const posted = await writer.post<{}>({ value: {}, channels: [] }, session);
+      await writer.flush(posted.url, session);
       await writer.get<{}>(posted, {}, { session });
       // The owner has verified its announcement. An anonymous reader starts
       // validating a different announcement of the same key before deletion.
@@ -181,13 +221,17 @@ describe("Read caching", () => {
         .catch((error) => expect(error).toBeInstanceOf(GraffitiErrorNotFound));
       await vi.waitFor(() => expect(fetched).toBe(true));
       await writer.delete(posted, session);
+      await writer.flush(posted.url, session);
       release();
       await pending;
       read.mockClear();
       await expect(reader.get<{}>(posted, {})).rejects.toBeInstanceOf(
         GraffitiErrorNotFound,
       );
-      expect(read).not.toHaveBeenCalled();
+      // The anonymous reader never finished verifying the message. Any
+      // later attempt has to check the bucket again, even with cached bytes.
+      for (const [, , options] of read.mock.calls)
+        expect(options?.refresh).not.toBe(false);
     } finally {
       release();
       read?.mockRestore();
@@ -206,8 +250,8 @@ describe("Read caching", () => {
         owner,
       );
       await writer.getMedia(url, {}, { session: owner });
-      // Only the verification receipts and reader markers survive the reload.
-      caches.keepOnly("verification-state", "verified-readers");
+      // A URL query can recover the message from the provider.
+      caches.keepOnly("object-storage-keys", "reader-announcements");
       // Losing the download cache forces a fetch of both the descriptor and file.
       const calls: { url: string; cache?: RequestCache }[] = [];
       globalThis.fetch = (input, init) => {
@@ -218,7 +262,7 @@ describe("Read caching", () => {
       expect(
         await (await reader.getMedia(url, {}, { session: owner })).data.text(),
       ).toBe("private");
-      expect(calls.filter((call) => call.url.endsWith("/query"))).toHaveLength(0);
+      expect(calls.filter((call) => call.url.endsWith("/query"))).toHaveLength(1);
       expect(calls.filter((call) => call.url.includes("/value/"))).toEqual([
         { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "default" },
         { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "default" },
@@ -309,26 +353,33 @@ describe("Read caching", () => {
       globalThis.fetch = original;
     }
   });
-  test("keeps a storage-observed deletion in the cache", async () => {
+  test("a replay after a storage miss needs fresh bucket evidence", async () => {
     const writer = createGraffiti();
     const reader = createGraffiti();
     const session = sessions[0];
     const channels = [crypto.randomUUID()];
     const posted = await writer.post<{}>({ value: {}, channels }, session);
+    // The key must have been verified before a 404 can retire it.
+    await reader.get(posted, {}, { session });
     const storage = vi
       .spyOn(StorageBuckets.prototype, "get")
-      .mockRejectedValue(new GraffitiErrorNotFound("Object was deleted"));
+      .mockRejectedValueOnce(new GraffitiErrorNotFound("Object was deleted"));
     try {
       expect(
         (await collect(reader.discover<{}>(channels, {}, { session }))).objects,
       ).toEqual([]);
-      storage.mockRestore();
-      // A cached missing announcement stays omitted even if its old storage
-      // bytes become available again.
+      // The post is still present on the test server. Replaying the inbox
+      // history must recheck the forgotten key before returning the object.
+      storage.mockClear();
       expect(
         (await collect(reader.discover<{}>(channels, {}, { session, refresh: false })))
           .objects,
-      ).toEqual([]);
+      ).toEqual([posted]);
+      expect(storage).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(String),
+        expect.objectContaining({ refresh: true }),
+      );
     } finally {
       storage.mockRestore();
       await writer.delete(posted, session);

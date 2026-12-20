@@ -329,3 +329,56 @@ test("each key from a batch is reusable even after a deletion", async () => {
   expect((await previous("a"))[0]).toBe(1);
   expect(fetch).toHaveBeenCalledTimes(calls);
 });
+
+test("a partial batch needs no positive timer delay", async () => {
+  // Chromium can throttle even a 2 ms timer in a hidden cross-origin iframe.
+  vi.useFakeTimers();
+  try {
+    const buckets = new StorageBuckets();
+    const fetch = vi.fn(async () => new Response(encode({
+      results: [1, 2].map((n) => ({ status: 200, value: Uint8Array.of(n) })),
+    }).slice()));
+    vi.stubGlobal("fetch", fetch);
+    const reads = ["a", "b"].map((key) => buckets.get(endpoint, key, { maxBytes: 100 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledOnce();
+    await Promise.all(reads);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("records with different sizes share a batch and keep their individual limits", async () => {
+  const buckets = new StorageBuckets();
+  const fetch = vi.fn<typeof globalThis.fetch>(async (_, init) => {
+    if (init?.method !== "POST") return new Response(new Uint8Array(256));
+    const { keys } = decode(init.body as Uint8Array) as { keys: string[] };
+    return new Response(encode({
+      results: keys.map((key) => ({
+        status: 200,
+        value: new Uint8Array(key === "200" ? 201 : Number(key)),
+      })),
+    }).slice());
+  });
+  vi.stubGlobal("fetch", fetch);
+  const reads = Array.from({ length: 32 }, (_, i) =>
+    buckets.get(endpoint, String(200 + i), { maxBytes: 200 + i }),
+  );
+  const results = await Promise.allSettled(reads);
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(results[0]).toMatchObject({ reason: expect.any(GraffitiErrorTooLarge) });
+  expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(31);
+});
+
+test("a failed GET cannot download an unbounded error body", async () => {
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array(64 * 1024)); },
+    pull(controller) { controller.close(); },
+    cancel,
+  }, { highWaterMark: 0 });
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 404 })));
+  await expect(new StorageBuckets().get(endpoint, "error", { maxBytes: 16 }))
+    .rejects.toMatchObject({ name: "Error" });
+  expect(cancel).toHaveBeenCalledOnce();
+});

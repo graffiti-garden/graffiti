@@ -5,11 +5,14 @@ export {
   pairTicketsWithAttestations,
 } from "./verification.js";
 export type { InboxAccess, AnnouncementQuery } from "./query.js";
-export { handleReadFailure } from "./read-failures.js";
 export {
   DeletionChecks,
+  DeletionEvidence,
   type DeletionHint,
-  type DeletionEvidence,
 } from "./deletion-checks.js";
-export { AnnouncementCache, findCachedAnnouncement } from "./cache/index.js";
+export { ObjectStorageKeys } from "./object-storage-keys.js";
+export {
+  ObjectMessages,
+  type ObjectMessage,
+} from "./object-messages.js";
 export { DiscoveryCursor, mergeInboxStreams } from "./discovery/index.js";

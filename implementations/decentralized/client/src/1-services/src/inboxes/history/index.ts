@@ -43,6 +43,12 @@ async function hash(value: unknown) {
   return bytesToHex(await sha256(dagCborEncode(value)));
 }
 
+// Message IDs are scoped to an inbox. A reader can only recover bodies
+// that an earlier query returned under the same access grant.
+function messageScope(endpoint: string, token?: string) {
+  return hash([endpoint, token || null]);
+}
+
 type Scan = {
   batches: Batches<InboxMessage>;
   failedAtStart?: boolean;
@@ -72,6 +78,15 @@ export class InboxHistory {
   protected get store() {
     this.store_ ??= this.openStore();
     return this.store_;
+  }
+
+  async getMessage(
+    endpoint: string,
+    messageId: string,
+    { token }: Parameters<Inboxes["getMessage"]>[2] = {},
+  ) {
+    const scope = await messageScope(endpoint, token);
+    return (await this.store).getMessage(scope, messageId);
   }
 
   protected async withQueryLock<T>(
@@ -115,7 +130,8 @@ export class InboxHistory {
     // Never trust a cursor to choose another reader's cache. Recompute the
     // key from this call's endpoint and token, even for a continuation.
     const filterHash = checkpoint?.filterHash ?? (await hash(filter));
-    const key = await hash({ inboxUrl, token: token || null, filterHash });
+    const scope = await messageScope(inboxUrl, token);
+    const key = await hash([scope, filterHash]);
     const store = await this.store;
     const shared = store.shared && globalThis.caches;
     const scans = shared
@@ -174,7 +190,7 @@ export class InboxHistory {
             !scan.ids.length && !(error instanceof GraffitiErrorCursorExpired);
           throw error;
         });
-      await store.setMessages(inboxUrl, batch);
+      await store.setMessages(scope, batch);
       scan.batch = batch;
       for (const message of batch) {
         scan.ids.push(message.messageId);
@@ -207,7 +223,7 @@ export class InboxHistory {
         });
         const previous = cached ?? scan?.previous;
         if (previous) {
-          const replay = replayQuery(store, inboxUrl, key, previous, offset);
+          const replay = replayQuery(store, scope, key, previous, offset);
           let canRestart = !checkpoint;
           try {
             for await (const message of replay) {
@@ -241,7 +257,7 @@ export class InboxHistory {
           if (index >= 0) {
             yield structuredClone(scan.batch[index]);
           } else {
-            const message = await store.getMessage(inboxUrl, scan.ids[i]);
+            const message = await store.getMessage(scope, scan.ids[i]);
             if (!message) throw new GraffitiErrorCursorExpired("Missing inbox message");
             yield { ...message, pinnedByMe: scan.pins[i] };
           }

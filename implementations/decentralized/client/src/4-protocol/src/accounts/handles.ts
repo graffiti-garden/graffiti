@@ -2,16 +2,16 @@ import type { Graffiti } from "@graffiti-garden/api";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import type { DecentralizedIdentifiers } from "../../../1-services/index.js";
 
-// Handles used a fixed method
+// Handles use a fixed method.
 const HANDLE_DID_PREFIX = "did:web:";
 
 export class Handles {
-  constructor(protected readonly services: { dids: DecentralizedIdentifiers }) {}
+  constructor(private readonly dids: DecentralizedIdentifiers) {}
 
   // Handle lookups report missing identities through the Graffiti API.
   private async aliasesOf(did: string) {
     try {
-      const document = await this.services.dids.resolve(did);
+      const document = await this.dids.resolve(did);
       return document.alsoKnownAs ?? [];
     } catch (cause) {
       const error = new GraffitiErrorNotFound(`Could not resolve ${did}`);

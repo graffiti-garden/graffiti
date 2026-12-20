@@ -3,7 +3,7 @@ import type { Inboxes } from "../index.js";
 import { randomIndex, readMessages } from "./utils.js";
 
 export const inboxTests = (
-  useInboxes: () => Pick<Inboxes, "send" | "query" | "pin" | "unpin">,
+  useInboxes: () => Pick<Inboxes, "send" | "query" | "getMessage" | "pin" | "unpin">,
   endpoint: string,
   token: string,
 ) => {
@@ -40,6 +40,21 @@ export const inboxTests = (
           expect(match.pinnedByMe).toBeTypeOf("boolean");
         }
       }
+    });
+
+    it("returns the original payload whenever a message is available by ID", async () => {
+      const index = randomIndex();
+      const payload = Uint8Array.of(1, 2, 3);
+      const messageId = await inboxes.send(endpoint, index, payload);
+      const check = async () => {
+        const message = await inboxes.getMessage(endpoint, messageId, { token });
+        if (message !== undefined) expect(message).toMatchObject({ messageId, payload });
+      };
+      await check();
+      await readMessages(
+        inboxes.query(endpoint, { url: index.url, schema: {} }, { token }),
+      );
+      await check();
     });
 
     it("distinguishes a post's URL from a channel named after it", async () => {

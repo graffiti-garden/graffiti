@@ -91,15 +91,12 @@ describe("Discovery cursors", () => {
     const actor = "did:web:reader.test";
     const grant = (name: string) => ({
       serviceEndpoint: `https://reader.test/${name}`,
-      authorizationEndpoint: "https://reader.test/auth",
       token: `token-for-${name}`,
     });
     const personalInbox = grant("personal");
     const sharedInboxes = [grant("shared-a"), grant("shared-b")];
     vi.spyOn(graffiti.sessions, "resolveSession").mockReturnValue({
       actor,
-      tokens: [],
-      servicesByAuthorization: [],
       personalInbox,
       sharedInboxes,
       storageBucket: grant("bucket"),

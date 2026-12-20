@@ -156,58 +156,70 @@ export interface ObjectUrlEncoder {
   ): { actor: string; contentAddress: string };
 }
 
-/**
- * Announce a stored record, or send its URL alone to ask readers to recheck a deletion.
- */
-export interface InboxPayload {
+/** How to retrieve a {@link StorageRecord} from the author's bucket. */
+export interface StorageReference {
   /**
-   * The Graffiti URL identifying the actor and the content address of the stored record.
+   * The key under which the author stored the record.
    */
-  objectUrl: string;
+  key: string;
   /**
-   * Omit the record to announce a possible deletion. Each reader rechecks
-   * the last key they verified for this URL.
+   * The byte length of the encoded record, including its format byte.
    */
-  record?: {
-    /**
-     * The key at which the reader can fetch the record from the actor's bucket.
-     */
-    storageBucketKey: string;
-    /**
-     * The byte length of the encoded record, including its format byte.
-     * Readers bound the download by this size and check for equality. Only the
-     * content address can establish that the returned bytes match the URL.
-     */
-    size: number;
-    /**
-     * Whether this refers to an ordinary object or a media descriptor, when specified.
-     */
-    kind?: RecordKind;
-    /**
-     * Channel names disclosed to this reader. Their membership is verified against
-     * the channel attestation in the stored record.
-     */
-    channels?: string[];
-    /**
-     * Omit this field or use null for a public object.
-     * The author receives every actor and ticket in attestation order.
-     * An empty list means only the author can read the object.
-     * A recipient receives just their own actor and ticket, with the index
-     * of the corresponding attestation in the stored record.
-     */
-    allowed?:
-      | null
-      | { actor: string; ticket: Uint8Array }[]
-      | { actor: string; ticket: Uint8Array; index: number };
-  };
+  size: number;
 }
+
+/**
+ * An announcement identifying that an object has been posted or deleted.
+ * All announcements carry the object's URL. Post announcement also carry
+ * a {@link StorageReference} to find the object and additional fields disclosed
+ * specifically to the announced reader.
+ */
+export type InboxPayload =
+  | {
+      objectUrl: string;
+      storageReference?: never;
+      kind?: never;
+      channels?: never;
+      allowed?: never;
+    }
+  | {
+      /**
+       * The Graffiti URL identifying the actor and the content address of the stored record.
+       */
+      objectUrl: string;
+      /**
+       * Where to fetch the record. Check the bytes against the content address
+       * in the URL before trusting them.
+       */
+      storageReference: StorageReference;
+      /**
+       * Whether this refers to an ordinary object or a media descriptor, when specified.
+       */
+      kind?: RecordKind;
+      /**
+       * Channel names disclosed to this reader. Their membership is verified against
+       * the channel attestation in the stored record.
+       */
+      channels?: string[];
+      /**
+       * Omit this field or use null for a public object.
+       * The author receives every actor and ticket in attestation order.
+       * An empty list means only the author can read the object.
+       * A recipient receives just their own actor and ticket, with the index
+       * of the corresponding attestation in the stored record.
+       */
+      allowed?:
+        | null
+        | { actor: string; ticket: Uint8Array }[]
+        | { actor: string; ticket: Uint8Array; index: number };
+    };
 
 /**
  * Convert an inbox payload to and from the bytes sent with an announcement.
  */
 export interface InboxPayloadEncoder {
   /**
-   * Encode a reference to a stored object or a hint that it has been deleted.
+   * Encode an object URL and its optional storage reference.
    *
    * @returns The bytes to send as the inbox payload.
    * @throws If the method is unsupported or the payload is malformed.
@@ -218,7 +230,7 @@ export interface InboxPayloadEncoder {
      */
     method: string,
     /**
-     * The object reference or deletion hint visible to the reader.
+     * The announcement or deletion hint visible to the reader.
      */
     payload: InboxPayload,
   ): Uint8Array;
@@ -226,8 +238,9 @@ export interface InboxPayloadEncoder {
   /**
    * Decode an inbox payload using the method identified by its first byte.
    *
-   * @returns The reference or deletion hint. The protocol verifies it against
-   * storage before trusting the object or its deletion.
+   * @returns The object URL and, for a stored object, its storage reference
+   *   and the fields disclosed to this reader. The protocol checks the
+   *   author's bucket before trusting the announcement.
    * @throws If the payload is malformed or its method is unsupported.
    */
   decode(

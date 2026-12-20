@@ -9,13 +9,13 @@ export async function createCache<T>(
     decode(bytes: ArrayBuffer): T;
   } = { encode, decode },
 ) {
-  const locks = globalThis.navigator?.locks;
+  let locks: LockManager | undefined;
   let cache: Cache | undefined;
-  if (globalThis.caches && locks) {
-    try {
-      cache = await caches.open(name);
-    } catch {}
-  }
+  // In some embedding contexts even accessing the storage APIs can throw.
+  try {
+    locks = globalThis.navigator?.locks;
+    if (locks) cache = await globalThis.caches?.open(name);
+  } catch {}
   // Node and browsers that block storage keep the existing in-memory behavior.
   const memory = new Map<string, T>();
   let pending: Promise<unknown> = Promise.resolve();
@@ -62,9 +62,10 @@ export async function createCache<T>(
       work: () => Promise<R>,
       mode: LockMode = "exclusive",
       scope = "",
+      signal?: AbortSignal,
     ): Promise<R> {
       if (cache && locks)
-        return locks.request(`graffiti:cache:${name}${scope}`, { mode }, work);
+        return locks.request(`graffiti:cache:${name}${scope}`, { mode, signal }, work);
       const result = pending.then(work, work);
       pending = result.catch(() => {});
       return result;
@@ -78,10 +79,11 @@ export const CACHE_BATCH_SIZE = 128;
 export async function cacheBatch<T, R>(
   items: T[],
   work: (item: T) => Promise<R>,
+  batchSize = CACHE_BATCH_SIZE,
 ): Promise<R[]> {
   const values: R[] = [];
-  for (let start = 0; start < items.length; start += CACHE_BATCH_SIZE) {
-    const batch = items.slice(start, start + CACHE_BATCH_SIZE);
+  for (let start = 0; start < items.length; start += batchSize) {
+    const batch = items.slice(start, start + batchSize);
     const results = await Promise.allSettled(batch.map(work));
     for (const result of results) {
       if (result.status === "rejected") throw result.reason;

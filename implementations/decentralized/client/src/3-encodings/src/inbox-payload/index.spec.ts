@@ -9,7 +9,7 @@ inboxPayloadEncoderTests(() => new InboxPayloadEncoder(), method);
 const inboxPayloads = new InboxPayloadEncoder();
 
 test("round-trips a zero size even though a framed record needs at least one byte", () => {
-  const payload = { objectUrl: "url", record: { storageBucketKey: "key", size: 0 } };
+  const payload = { objectUrl: "url", storageReference: { key: "key", size: 0 } };
   expect(inboxPayloads.decode(inboxPayloads.encode(method, payload))).toEqual(payload);
 });
 
@@ -19,17 +19,14 @@ test("encodes a deletion as just the URL", () => {
   );
 });
 
-test("packs a live reference, including the recipient proof, into short fields", () => {
+test("packs the storage reference and recipient proof into short fields", () => {
   const ticket = Uint8Array.of(255);
   const bytes = inboxPayloads.encode(method, {
     objectUrl: "url",
-    record: {
-      storageBucketKey: "key",
-      size: 9,
-      channels: ["a"],
-      kind: "object",
-      allowed: { actor: "reader", ticket, index: 0 },
-    },
+    storageReference: { key: "key", size: 9 },
+    channels: ["a"],
+    kind: "object",
+    allowed: { actor: "reader", ticket, index: 0 },
   });
   expect(decode(bytes.subarray(1))).toEqual({
     u: "url",
@@ -46,14 +43,11 @@ test("packs the author's actors and tickets without repeating field names", () =
   const tickets = [Uint8Array.of(12), Uint8Array.of(34)];
   const bytes = inboxPayloads.encode(method, {
     objectUrl: "url",
-    record: {
-      storageBucketKey: "key",
-      size: 9,
-      allowed: [
-        { actor: "bob", ticket: tickets[0] },
-        { actor: "carol", ticket: tickets[1] },
-      ],
-    },
+    storageReference: { key: "key", size: 9 },
+    allowed: [
+      { actor: "bob", ticket: tickets[0] },
+      { actor: "carol", ticket: tickets[1] },
+    ],
   });
   expect(decode(bytes.subarray(1))).toEqual({
     u: "url",
@@ -67,7 +61,8 @@ test("packs the author's actors and tickets without repeating field names", () =
 test("keeps the media code on the wire and rejects unknown format bytes", () => {
   const payload = {
     objectUrl: "url",
-    record: { storageBucketKey: "key", size: 9, kind: "media" },
+    storageReference: { key: "key", size: 9 },
+    kind: "media",
   } as const;
   const bytes = inboxPayloads.encode(method, payload);
   expect(decode(bytes.subarray(1))).toMatchObject({ r: 1 });
@@ -87,6 +82,6 @@ test.each([
   { u: "url", k: "key", s: 1, a: null, p: [] },
   { u: "url", k: "key", s: 1, a: ["bob"], p: [] },
   { u: "url", k: "key", s: 1, a: ["bob", "carol"], p: { t: Uint8Array.of(0), i: 1 } },
-])("rejects incomplete or inconsistent records", (record) => {
-  expect(() => inboxPayloads.decode(Uint8Array.of(1, ...encode(record)))).toThrow();
+])("rejects incomplete or inconsistent inbox payloads", (payload) => {
+  expect(() => inboxPayloads.decode(Uint8Array.of(1, ...encode(payload)))).toThrow();
 });

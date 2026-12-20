@@ -31,21 +31,21 @@ afterEach(() => {
 async function referenceOnlyInbox(size?: number) {
   const graffiti = new ValidationGraffiti();
   const { object, bytes } = await graffiti.announcement("key");
-  const reference = {
+  const message = {
     messageId: "key",
     pinnedByMe: false,
     payload: graffiti.inboxPayloadEncoder.encode(encodingMethods.inboxPayload, {
       objectUrl: object.url,
-      record: { storageBucketKey: "key", size: size ?? bytes.byteLength },
+      storageReference: { key: "key", size: size ?? bytes.byteLength },
     }),
   };
-  serveMessages(graffiti, [reference]);
+  serveMessages(graffiti, [message]);
   const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(bytes);
   return { graffiti, object, bytes, read };
 }
 
 test("uses the payload URL and verified bucket value even when the inbox indexes a different object", async () => {
-  const caches = mockCacheStorage();
+  mockCacheStorage();
   const graffiti = new ValidationGraffiti();
   const { object, message, bytes } = await graffiti.announcement("original");
   // An inbox may return extra index fields. Only the announced reference authenticates a value.
@@ -65,7 +65,6 @@ test("uses the payload URL and verified bucket value even when the inbox indexes
   } as const;
   const discover = () => collectDiscovery(graffiti.discover<{}>([channel], schema));
   expect((await discover()).entries).toEqual([{ object }]);
-  expect(caches("verified-readers").entries.size).toBe(1);
   read.mockClear();
 
   // A change to the discarded index value does not invalidate the cached reference.
@@ -79,7 +78,7 @@ test("uses the payload URL and verified bucket value even when the inbox indexes
   expect(read).not.toHaveBeenCalled();
 });
 
-test("get uses a verified shared copy before polling any of the reader's inboxes", async () => {
+test("get searches the current inboxes by URL and can reuse the verified bucket bytes", async () => {
   mockCacheStorage();
   const graffiti = new ValidationGraffiti();
   const { object, message, bytes } = await graffiti.announcement("shared");
@@ -103,10 +102,16 @@ test("get uses a verified shared copy before polling any of the reader's inboxes
   await expect(
     graffiti.get(object.url, {}, { session: viewer, refresh: false }),
   ).resolves.toEqual(visible);
-  expect(graffiti.inboxes.query).not.toHaveBeenCalled();
+  expect(graffiti.inboxes.query).toHaveBeenCalledWith(
+    shared,
+    { url: object.url, schema: {} },
+    { token: session.personalInbox.token, refresh: false },
+  );
+  expect(graffiti.inboxes.getMessage).not.toHaveBeenCalled();
   expect(read).not.toHaveBeenCalled();
   expect(graffiti.inboxes.pin).not.toHaveBeenCalled();
 
+  graffiti.inboxes.query.mockClear();
   // An explicit refresh still contacts the services, even after discovery.
   // An unavailable personal inbox must not hide a reachable shared copy.
   graffiti.inboxes.query.mockImplementation(async function* (endpoint) {
@@ -117,13 +122,14 @@ test("get uses a verified shared copy before polling any of the reader's inboxes
   await expect(
     graffiti.get(object.url, {}, { session: viewer, refresh: true }),
   ).resolves.toEqual(visible);
-  expect(graffiti.inboxes.query.mock.calls.map(([url]) => url)).toEqual([
-    inboxEndpoint,
+  expect(graffiti.inboxes.query).toHaveBeenCalledWith(
     shared,
-  ]);
+    { url: object.url, schema: {} },
+    { token: session.personalInbox.token, refresh: true },
+  );
   expect(read).toHaveBeenCalledOnce();
 
-  // A cached reference stops being eligible when the inbox leaves the session.
+  // A saved message cannot grant access once the inbox leaves the session.
   session.sharedInboxes.length = 0;
   graffiti.inboxes.query.mockImplementation(() => inboxStream([]));
   await expect(graffiti.get(object.url, {}, viewer)).rejects.toBeInstanceOf(
@@ -140,12 +146,10 @@ test("the public API keeps the reader of a cached get when the caller mutates it
   const viewer = { actor: "did:web:bob.test" };
   const client = new GraffitiRuntimeTypes(graffiti);
   await client.get(object.url, {}, viewer);
-  graffiti.inboxes.query.mockClear();
 
   const pending = client.get(object.url, {}, viewer);
   viewer.actor = actor;
   await expect(pending).resolves.toEqual({ ...object, channels: [] });
-  expect(graffiti.inboxes.query).not.toHaveBeenCalled();
 });
 
 test("get tries the next inbox on failure and preserves the error if none can answer", async () => {
@@ -171,30 +175,40 @@ test("get tries the next inbox on failure and preserves the error if none can an
   await expect(graffiti.get(object.url, {}, { refresh: true })).rejects.toBe(failure);
 });
 
-test("get keeps a verified object when the next inbox page fails", async () => {
+// One verified copy is enough for get. A second page could hold another
+// storage key, so delete has to wait until it can check the whole inbox.
+test.each(["get", "delete"])("%s when the next inbox page fails", async (operation) => {
   const graffiti = new ValidationGraffiti();
   const { object, message, bytes } = await graffiti.announcement("first");
+  mockSession(graffiti);
   serveMessages(graffiti, []);
   mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+  const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
 
   const nextPage = Promise.withResolvers<void>();
+  const failure = new TypeError("Next inbox page unavailable");
   graffiti.inboxes.query.mockImplementationOnce(async function* () {
     yield message;
     await nextPage.promise;
-    throw new TypeError("Next inbox page unavailable");
+    throw failure;
   });
 
-  const result = graffiti.get(object.url, {});
+  const result =
+    operation === "get"
+      ? graffiti.get(object.url, {}, { actor })
+      : graffiti.delete(object.url, { actor });
   try {
     // Fail the next page only after the first result has verified.
     await vi.waitFor(async () => {
-      const { storageKey } = await graffiti.cache.lookupUrl(object.url, null);
-      expect(storageKey).toBe("first");
+      const known = await graffiti.objectStorageKeys.lookup(object.url);
+      expect(known.storageReferences?.[0]?.key).toBe("first");
     });
   } finally {
     nextPage.resolve();
   }
-  await expect(result).resolves.toEqual({ ...object, channels: [] });
+  if (operation === "get") await expect(result).resolves.toEqual(object);
+  else await expect(result).rejects.toBe(failure);
+  expect(remove).not.toHaveBeenCalled();
 });
 
 test("an available shared copy cannot hide a revoked session on refresh", async () => {
@@ -220,8 +234,7 @@ test("an available shared copy cannot hide a revoked session on refresh", async 
   expect(graffiti.inboxes.query).toHaveBeenCalledOnce();
 });
 
-test("a cached URL reads its verification receipts once across all eligible inboxes", async () => {
-  const caches = mockCacheStorage();
+test("get can find a replacement in a later inbox without using tombstone history", async () => {
   const endpoints = Array.from({ length: 4 }, (_, i) => `${inboxEndpoint}/${i}`);
   const graffiti = new ValidationGraffiti(endpoints);
   const { object, message, bytes } = await graffiti.announcement("repeated");
@@ -237,15 +250,23 @@ test("a cached URL reads its verification receipts once across all eligible inbo
   const { entries } = await collectDiscovery(graffiti.discover([channel], {}));
   expect(entries).toEqual([{ object }]);
 
-  const reads = caches("verification-copies").match.mockClear();
+  const replacement = {
+    messageId: "moved",
+    payload: inboxPayload(object, { key: "new", size: bytes.length }),
+  };
+  graffiti.inboxes.query.mockImplementation((endpoint) =>
+    inboxStream(endpoint === endpoints.at(-1) ? [replacement] : []),
+  );
+  const read = vi.spyOn(graffiti.buckets, "get").mockImplementation(async (_, key) => {
+    if (key === "new") return bytes;
+    throw new GraffitiErrorNotFound();
+  });
   await expect(graffiti.get(object.url, {})).resolves.toEqual({
     ...object,
     channels: [],
   });
-  expect(reads.mock.calls.length).toBeLessThanOrEqual(copies.length);
-  expect(new Set(reads.mock.calls.map(([key]) => key)).size).toBe(
-    reads.mock.calls.length,
-  );
+  expect(read).toHaveBeenCalledWith(bucketEndpoint, "new", expect.anything());
+  expect(graffiti.inboxes.getMessage).not.toHaveBeenCalled();
 });
 
 test("URL and channel queries each reveal only their own channels, including on cache hits", async () => {
@@ -346,7 +367,7 @@ test.each(["shared first", "personal first", "shared only", "complete shared onl
       payload: inboxPayload(
         { ...object, channels: [] },
         {
-          storageBucketKey: "key",
+          key: "key",
           size: bytes.byteLength,
         },
       ),
@@ -389,22 +410,19 @@ test("a private announcement containing the author's full copy still respects ea
   const graffiti = new ValidationGraffiti();
   const bob = { actor: "did:web:bob.test" };
   const allowed = [bob.actor, "did:web:carol.test"];
-  const { object, objectBytes, allowedTickets } = await graffiti.prepareForStorage<{}>(
+  const { object, recordBytes, allowedTickets } = await graffiti.prepareForStorage<{}>(
     { value: {}, channels: ["garden", "party"], allowed },
     actor,
   );
   const payload = graffiti.inboxPayloadEncoder.encode(encodingMethods.inboxPayload, {
     objectUrl: object.url,
-    record: {
-      storageBucketKey: "key",
-      size: objectBytes.byteLength,
-      channels: object.channels,
-      allowed: allowed.map((actor, i) => ({ actor, ticket: allowedTickets![i] })),
-    },
+    storageReference: { key: "key", size: recordBytes.byteLength },
+    channels: object.channels,
+    allowed: allowed.map((actor, i) => ({ actor, ticket: allowedTickets![i] })),
   });
   serveMessages(graffiti, [{ messageId: "full-copy", payload, pinnedByMe: false }]);
   mockSession(graffiti);
-  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(objectBytes);
+  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(recordBytes);
 
   expect(await graffiti.get(object.url, {}, { actor })).toEqual(object);
   const { entries } = await collectDiscovery(graffiti.discover(["garden"], {}, bob));
@@ -455,7 +473,7 @@ test("discovers an object from its URL and bounded storage reference alone", asy
 
 test("a small read skips a large record without losing it for a fresh query", async () => {
   const graffiti = new ValidationGraffiti();
-  const { object, objectBytes } = await graffiti.prepareForStorage<{}>(
+  const { object, recordBytes } = await graffiti.prepareForStorage<{}>(
     { value: { data: new Blob([new Uint8Array(128 * 1024)]) }, channels: [channel] },
     actor,
   );
@@ -464,15 +482,15 @@ test("a small read skips a large record without losing it for a fresh query", as
       messageId: "large",
       pinnedByMe: false,
       payload: inboxPayload(object, {
-        storageBucketKey: "large",
-        size: objectBytes.byteLength,
+        key: "large",
+        size: recordBytes.byteLength,
       }),
     },
   ]);
-  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(objectBytes);
+  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(recordBytes);
   const small = await collectDiscovery(graffiti.discover([channel], {}));
   expect(small.entries).toEqual([]);
-  const maxSize = objectBytes.byteLength - MAX_STORAGE_OVERHEAD - 1;
+  const maxSize = recordBytes.byteLength - MAX_STORAGE_OVERHEAD - 1;
   await expect(graffiti.get(object.url, {}, { maxSize })).rejects.toThrow(
     GraffitiErrorNotFound,
   );
@@ -496,14 +514,11 @@ test("a small read skips a large record without losing it for a fresh query", as
     GraffitiErrorNotFound,
   );
   expect(read).toHaveBeenCalledOnce();
-  // An unbounded get can reuse the verified reference. Only the bucket
-  // needs to supply its large value, possibly from the HTTP cache.
-  graffiti.inboxes.query.mockClear();
+  // A larger read can reuse the location but may need the bucket to supply the bytes.
   expect((await graffiti.get(object.url, {})).value).toEqual(object.value);
-  expect(graffiti.inboxes.query).not.toHaveBeenCalled();
   expect(read).toHaveBeenCalledTimes(2);
   expect(read).toHaveBeenLastCalledWith(bucketEndpoint, "large", {
-    maxBytes: objectBytes.byteLength,
+    maxBytes: recordBytes.byteLength,
     refresh: false,
   });
 });
@@ -518,7 +533,7 @@ test("accepts channel matches in a different order with duplicates removed", asy
   );
   const claimed = { ...object, channels: ["beta", "alpha", "beta"] };
   message.payload = inboxPayload(claimed, {
-    storageBucketKey: "key",
+    key: "key",
     size: bytes.byteLength,
   });
   serveMessages(graffiti, [message]);
@@ -533,7 +548,14 @@ test("accepts channel matches in a different order with duplicates removed", asy
   const { entries } = await collectDiscovery(
     graffiti.discover(["beta", "absent", "alpha"], {}),
   );
-  expect(entries).toEqual([{ object: { ...claimed, channels: ["beta", "alpha"] } }]);
+  expect(entries).toHaveLength(1);
+  const [entry] = entries;
+  if (entry.error) throw entry.error;
+  // Order is up to the primitive. The reader must see exactly the matching set.
+  const sorted = { ...entry.object, channels: entry.object.channels.toSorted() };
+  expect({ ...entry, object: sorted }).toEqual({
+    object: { ...claimed, channels: attested },
+  });
 
   // The author sees the same set when opening a URL, including on a cache hit.
   mockSession(graffiti);
@@ -543,7 +565,7 @@ test("accepts channel matches in a different order with duplicates removed", asy
       session: { actor },
       refresh,
     });
-    expect(copy.channels).toEqual(["beta", "alpha"]);
+    expect(copy.channels.toSorted()).toEqual(attested);
   }
 });
 
@@ -616,11 +638,8 @@ test.each([true, false])(
       messageId: "partial",
       payload: inboxPayload(
         { ...object, channels: ["garden"] },
-        {
-          storageBucketKey: "whole",
-          size: bytes.byteLength,
-          kind: "object",
-        },
+        { key: "whole", size: bytes.byteLength },
+        { kind: "object" },
       ),
     };
     mockSession(graffiti);
@@ -637,7 +656,13 @@ test.each([true, false])(
       "whole",
       "session-token",
     );
-    expect((await discover({})).entries).toEqual([{ object }]);
+    const replay = await discover({});
+    expect(replay.entries).toHaveLength(2);
+    expect(replay.entries).toContainEqual({ object });
+    expect(replay.entries).toContainEqual({
+      error: expect.any(Error),
+      origin: inboxEndpoint,
+    });
     await expect(graffiti.get(object.url, {}, { actor })).resolves.toEqual(object);
     await expect(
       graffiti.get(object.url, {}, { session: { actor }, refresh: true }),
@@ -645,7 +670,7 @@ test.each([true, false])(
   },
 );
 
-test("duplicate announcements mark a URL as seen once per reader", async () => {
+test("duplicate announcements write the verified location and original message only once", async () => {
   const stores = mockCacheStorage();
   const graffiti = new ValidationGraffiti();
   const { object, message, bytes } = await graffiti.announcement("same");
@@ -655,39 +680,21 @@ test("duplicate announcements mark a URL as seen once per reader", async () => {
   }));
   serveMessages(graffiti, copies);
   const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
-  const index = stores("verification-state");
-  const receipts = stores("verification-copies");
-  const pages = stores("verification-pages");
-  const seen = stores("verified-readers");
+  const index = stores("object-storage-keys");
+  const history = stores("reader-announcements");
   const refresh = () => graffiti.get(object.url, {}, { refresh: true });
 
   await expect(refresh()).resolves.toEqual({ ...object, channels: [] });
-  expect(seen.put).toHaveBeenCalledOnce();
-  // Additional copies write one receipt each. The index changes only
-  // when a new page starts, never for each copy in the page.
-  expect(receipts.put.mock.calls.length).toBe(copies.length - 1);
-  expect(index.put.mock.calls.length).toBeLessThanOrEqual(pages.entries.size + 1);
-  for (const cache of [index, receipts, pages]) cache.put.mockClear();
+  expect(index.put).toHaveBeenCalledOnce();
+  expect(history.put).toHaveBeenCalledOnce();
+  for (const cache of [index, history]) cache.put.mockClear();
   read.mockClear();
   await refresh();
   expect(read).toHaveBeenCalled();
-  for (const cache of [index, receipts, pages])
-    expect(cache.put).not.toHaveBeenCalled();
-  expect(seen.put).toHaveBeenCalledOnce();
-
-  // An evicted marker is restored once even if the receipts survived.
-  seen.entries.clear();
-  await refresh();
-  expect(seen.put).toHaveBeenCalledTimes(2);
-  read.mockClear();
-  await expect(graffiti.get(object.url, {})).resolves.toEqual({
-    ...object,
-    channels: [],
-  });
-  expect(read).not.toHaveBeenCalled();
+  for (const cache of [index, history]) expect(cache.put).not.toHaveBeenCalled();
 
   // Without the index a fresh lookup must rebuild from the inbox.
-  pages.entries.clear();
+  index.entries.clear();
   await expect(graffiti.get(object.url, {})).resolves.toEqual({
     ...object,
     channels: [],
@@ -698,14 +705,12 @@ test("duplicate announcements mark a URL as seen once per reader", async () => {
 test.each([false, true])(
   "a URL refresh searches for a complete author copy only once (available: %s)",
   async (hasFullCopy) => {
-    const stores = mockCacheStorage();
     const graffiti = new ValidationGraffiti();
     const { object, bytes, message } = await graffiti.announcement("post");
-    const payload = inboxPayload(object, {
-      storageBucketKey: "post",
-      size: bytes.byteLength,
-      channels: [],
-    });
+    const payload = inboxPayload(
+      { ...object, channels: [] },
+      { key: "post", size: bytes.byteLength },
+    );
     const copies = Array.from({ length: 12 }, (_, i) => ({
       ...message,
       messageId: `partial-${i}`,
@@ -722,19 +727,9 @@ test.each([false, true])(
     if (hasFullCopy) await expect(result).resolves.toEqual(object);
     else await expect(result).rejects.toBeInstanceOf(GraffitiErrorNotFound);
 
-    // Decode each arrival once. Only the complete receipt can require an
-    // additional decode, regardless of the number of partial copies.
-    expect(reads.mock.calls.length).toBeLessThanOrEqual(
-      copies.length + Number(hasFullCopy),
-    );
-
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(copies.length);
     if (hasFullCopy) {
-      // A live reference and the author's complete copy share one receipt scan.
-      const receipts = stores("verification-copies").match.mockClear();
-      reads.mockClear();
       await expect(graffiti.get(object.url, {}, { actor })).resolves.toEqual(object);
-      expect(reads.mock.calls.length).toBeLessThanOrEqual(2);
-      expect(receipts.mock.calls.length).toBeLessThanOrEqual(copies.length);
     }
   },
 );
@@ -752,7 +747,7 @@ test("an author cannot assemble a personal copy from partial announcements", asy
     payload: inboxPayload(
       { ...object, channels: [name] },
       {
-        storageBucketKey: "post",
+        key: "post",
         size: bytes.byteLength,
       },
     ),
@@ -760,7 +755,10 @@ test("an author cannot assemble a personal copy from partial announcements", asy
   mockSession(graffiti);
   serveMessages(graffiti, copies);
   mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
-  const result = await collectDiscovery(graffiti.discover(["garden"], {}, { actor }));
+  // Even if we guessed all the missing names, they must come from the author's copy.
+  const result = await collectDiscovery(
+    graffiti.discover(object.channels, {}, { actor }),
+  );
   expect(result.entries).toEqual(
     copies.map(() => ({ error: expect.any(Error), origin: inboxEndpoint })),
   );
@@ -786,7 +784,7 @@ test("a partial copy alone cannot produce a partial author tombstone", async () 
   message.payload = inboxPayload(
     { ...object, channels: [] },
     {
-      storageBucketKey: "post",
+      key: "post",
       size: bytes.byteLength,
     },
   );
@@ -813,11 +811,11 @@ test("a partial copy alone cannot produce a partial author tombstone", async () 
 test("all channels with a single ticket cannot narrow the author's allowed list", async () => {
   const graffiti = new ValidationGraffiti();
   const allowed = [actor, "did:web:second.test"];
-  const { object, objectBytes, allowedTickets } = await graffiti.prepareForStorage<{}>(
+  const { object, recordBytes, allowedTickets } = await graffiti.prepareForStorage<{}>(
     { value: {}, channels: [channel], allowed },
     actor,
   );
-  const record = { storageBucketKey: "post", size: objectBytes.byteLength };
+  const storageReference = { key: "post", size: recordBytes.byteLength };
   const tickets = allowed.map((actor, index) => ({
     actor,
     ticket: allowedTickets![index],
@@ -827,18 +825,17 @@ test("all channels with a single ticket cannot narrow the author's allowed list"
     {
       messageId: "one",
       pinnedByMe: false,
-      payload: inboxPayload(object, {
-        ...record,
+      payload: inboxPayload(object, storageReference, {
         allowed: { ...tickets[0], index: 0 },
       }),
     },
     {
       messageId: "all",
       pinnedByMe: false,
-      payload: inboxPayload(object, { ...record, allowed: tickets }),
+      payload: inboxPayload(object, storageReference, { allowed: tickets }),
     },
   ]);
-  mockBucketDownloads(graffiti.buckets).mockResolvedValue(objectBytes);
+  mockBucketDownloads(graffiti.buckets).mockResolvedValue(recordBytes);
   const schema = { properties: { allowed: { maxItems: 1 } } } as const;
   const result = await collectDiscovery(
     graffiti.discover([channel], schema, { actor }),
@@ -854,23 +851,24 @@ test("all channels with a single ticket cannot narrow the author's allowed list"
 test("a recipient's copy sent back to the author cannot block the original", async () => {
   const graffiti = new ValidationGraffiti();
   const recipient = "did:web:bob.test";
-  const { object, objectBytes, allowedTickets } = await graffiti.prepareForStorage<{}>(
+  const { object, recordBytes, allowedTickets } = await graffiti.prepareForStorage<{}>(
     { value: {}, channels: [channel], allowed: [recipient] },
     actor,
   );
-  const record = { storageBucketKey: "post", size: objectBytes.byteLength };
+  const storageReference = { key: "post", size: recordBytes.byteLength };
   const ticket = { actor: recipient, ticket: allowedTickets![0] };
   const forwarded = graffiti.inboxPayloadEncoder.encode(encodingMethods.inboxPayload, {
     objectUrl: object.url,
-    record: { ...record, allowed: { ...ticket, index: 0 } },
+    storageReference,
+    allowed: { ...ticket, index: 0 },
   });
-  const original = inboxPayload(object, { ...record, allowed: [ticket] });
+  const original = inboxPayload(object, storageReference, { allowed: [ticket] });
   mockSession(graffiti);
   serveMessages(graffiti, [
     { messageId: "forwarded", payload: forwarded, pinnedByMe: false },
     { messageId: "original", payload: original, pinnedByMe: false },
   ]);
-  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(objectBytes);
+  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(recordBytes);
   const discover = () => collectDiscovery(graffiti.discover([channel], {}, { actor }));
 
   expect((await discover()).entries).toEqual([
@@ -883,9 +881,15 @@ test("a recipient's copy sent back to the author cannot block the original", asy
     "session-token",
   );
 
-  // Replaying the same inbox messages should reuse both verification results.
+  // The bucket can reuse the download, but both messages are checked again.
   read.mockClear();
-  expect((await discover()).entries).toEqual([{ object }]);
+  const replay = await discover();
+  expect(replay.entries).toHaveLength(2);
+  expect(replay.entries).toContainEqual({ object });
+  expect(replay.entries).toContainEqual({
+    error: expect.any(Error),
+    origin: inboxEndpoint,
+  });
   expect(read).not.toHaveBeenCalled();
 });
 
@@ -908,11 +912,8 @@ test("a late shared copy cannot narrow the author's view from an earlier poll", 
     messageId: "later",
     payload: inboxPayload(
       { ...object, channels: [] },
-      {
-        storageBucketKey: "post",
-        size: bytes.byteLength,
-        kind: "object",
-      },
+      { key: "post", size: bytes.byteLength },
+      { kind: "object" },
     ),
   };
   graffiti.inboxes.query.mockImplementation((endpoint, query) => {

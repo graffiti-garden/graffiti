@@ -306,6 +306,24 @@ describe("Sessions", () => {
     return first;
   }
 
+  it("one grant for several services fits in a single login cookie", async () => {
+    const first = sessionFixture();
+    await first.ready;
+    const token = "x".repeat(1400);
+    first.authorizationIssuers.authorize.mockResolvedValueOnce({ token });
+    await first.sessions.login("did:example:alice");
+    const key = "graffiti-sessions-logged-in";
+    // Simulate losing both local storage and access to the shared cookie.
+    window.localStorage.removeItem(key);
+    mocks.cookies.clear();
+    const restored = sessionFixture();
+    await restored.ready;
+    const session = restored.sessions.resolveSession({ actor: "did:example:alice" });
+    expect(session.storageBucket.token).toBe(token);
+    expect(session.personalInbox.token).toBe(token);
+    expect(session.sharedInboxes[0].token).toBe(token);
+  });
+
   it("restores a saved login without cookies or network access", async () => {
     await savedLogin();
     mocks.cookies.clear(); // Safari after a refresh, before storage access.
@@ -318,8 +336,9 @@ describe("Sessions", () => {
     await restored.ready;
     expect(network).not.toHaveBeenCalled();
     expect(
-      restored.sessions.resolveSession({ actor: "did:example:alice" }).tokens,
-    ).toEqual(["saved-token"]);
+      restored.sessions.resolveSession({ actor: "did:example:alice" }).storageBucket
+        .token,
+    ).toBe("saved-token");
     expect(restored.events).toEqual([{ session: { actor: "did:example:alice" } }]);
     expect(logout).not.toHaveBeenCalled();
   });
@@ -340,8 +359,9 @@ describe("Sessions", () => {
       await restored.ready;
 
       expect(
-        restored.sessions.resolveSession({ actor: "did:example:alice" }).tokens,
-      ).toEqual(["saved-token"]);
+        restored.sessions.resolveSession({ actor: "did:example:alice" }).storageBucket
+          .token,
+      ).toBe("saved-token");
       expect(restored.events).toEqual([{ session: { actor: "did:example:alice" } }]);
       // A spurious logout here would erase the guard's restored site approval.
       expect(logout).not.toHaveBeenCalled();
@@ -372,8 +392,9 @@ describe("Sessions", () => {
     const current = sessionFixture();
     await current.ready;
     expect(
-      current.sessions.resolveSession({ actor: "did:example:alice" }).tokens,
-    ).toEqual(["x".repeat(4000)]);
+      current.sessions.resolveSession({ actor: "did:example:alice" }).storageBucket
+        .token,
+    ).toBe("x".repeat(4000));
     expect(mocks.partitioned.get(`${key}-partitioned`)).toBe("");
     mocks.cookies.clear();
     window.localStorage.removeItem(key);
@@ -397,8 +418,9 @@ describe("Sessions", () => {
     await restored.ready;
     expect(order).toEqual(["logout", "login"]);
     expect(
-      restored.sessions.resolveSession({ actor: "did:example:alice" }).tokens,
-    ).toEqual(["new-token"]);
+      restored.sessions.resolveSession({ actor: "did:example:alice" }).storageBucket
+        .token,
+    ).toBe("new-token");
   });
 
   it("honors shared-cookie logout before making a request and clears the local fallback", async () => {
@@ -475,8 +497,9 @@ describe("Sessions", () => {
     const nextLoad = sessionFixture();
     await nextLoad.ready;
     expect(
-      nextLoad.sessions.resolveSession({ actor: "did:example:alice" }).tokens,
-    ).toEqual(["replacement-token"]);
+      nextLoad.sessions.resolveSession({ actor: "did:example:alice" }).storageBucket
+        .token,
+    ).toBe("replacement-token");
   });
 
   it.each([true, false])(
@@ -601,8 +624,9 @@ describe("Sessions", () => {
     const restored = sessionFixture();
     await restored.ready;
     expect(
-      restored.sessions.resolveSession({ actor: "did:example:alice" }).tokens,
-    ).toEqual(["replacement-token"]);
+      restored.sessions.resolveSession({ actor: "did:example:alice" }).storageBucket
+        .token,
+    ).toBe("replacement-token");
     expect(restored.events).toEqual([{ session: { actor: "did:example:alice" } }]);
   });
 
@@ -912,15 +936,16 @@ describe("Sessions", () => {
   it.each([undefined, 0, 1])(
     "keeps logout correlation through multiple providers (failed step=%s)",
     async (failedStep) => {
-      const { sessions, authorizationIssuers, ready } = sessionFixture();
+      const { sessions, authorizationIssuers, ready } = sessionFixture(
+        undefined,
+        "oauth2:https://second.example",
+      );
       await ready;
+      authorizationIssuers.authorize
+        .mockResolvedValueOnce({ token: "saved-token" })
+        .mockResolvedValueOnce({ token: "second-token" });
       const actor = "did:example:alice";
-      const attempt = sessions.loginAttempts.begin("login-request");
-      await sessions.login(actor, attempt);
-      const stored = sessions.resolveSession({ actor });
-      stored.tokens.push("second-token");
-      stored.servicesByAuthorization.push(["oauth2:https://second.example", []]);
-      mocks.cookies.set("graffiti-sessions-logged-in", JSON.stringify([stored]));
+      await sessions.login(actor, sessions.loginAttempts.begin("login-request"));
       const events: GraffitiLogoutEvent["detail"][] = [];
       sessions.sessionEvents.addEventListener("logout", (event) =>
         events.push((event as GraffitiLogoutEvent).detail),

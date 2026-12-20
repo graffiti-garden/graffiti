@@ -119,6 +119,21 @@ describe("Cloudflare inbox transport", () => {
   });
 
   describe("cursor transport", () => {
+    test("checks the cursor deadline again if a timer wakes early", async () => {
+      let now = Date.now();
+      const waitTil = now + 1000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      vi.stubGlobal("setTimeout", (callback: () => void, delay: number) => {
+        now += Math.max(1, delay - 1);
+        callback();
+      });
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => queryPage([], "next"));
+      vi.stubGlobal("fetch", fetch);
+      const cursor = JSON.stringify({ cursor: "start", waitTil });
+      await new Inboxes().query(inboxUrl, { cursor }).next();
+      expect(now).toBeGreaterThanOrEqual(waitTil);
+    });
+
     test.each(["query", "export"] as const)("%s cursors use stable URLs and CBOR bodies", async (type) => {
       const fetch = vi.fn<typeof globalThis.fetch>(async () => queryPage([{ ...message, pinnedByMe: true }], "next"));
       vi.stubGlobal("fetch", fetch);

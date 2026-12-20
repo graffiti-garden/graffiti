@@ -15,10 +15,11 @@ async function* page(messages: InboxMessage[], cursor: string) {
   return { cursor };
 }
 
-function setup() {
+function setup(getMessage?: InboxService["getMessage"]) {
   const query = vi.fn<InboxService["query"]>();
   const inboxes = new Inboxes({
     query,
+    getMessage,
     getAuthorizationEndpoint: vi.fn(),
     send: vi.fn(),
     pin: vi.fn(),
@@ -56,6 +57,36 @@ test("an empty result is reusable and an older cursor can replay later arrivals"
   expect(replay.messages).toEqual([{ messageId: "one", payload: message.payload }]);
   expect(replay.cursor).toBe(live.cursor);
   expect(query).toHaveBeenCalledTimes(2);
+});
+
+test("only the same reader and inbox can recover a message from history", async () => {
+  mockCacheStorage(inboxCacheName);
+  const { inboxes, query } = setup();
+  query.mockReturnValueOnce(page([message], "end"));
+  await readMessages(inboxes.query(endpoint, filter, { token: "alice" }));
+  const { inboxes: reloaded } = setup();
+  const id = message.messageId;
+  const alice = { token: "alice" };
+  expect(await reloaded.getMessage(endpoint, id, alice)).toEqual({
+    messageId: id,
+    payload: message.payload,
+  });
+  expect(await reloaded.getMessage(endpoint, id)).toBeUndefined();
+  expect(await reloaded.getMessage(endpoint, id, { token: "bob" })).toBeUndefined();
+  expect(await reloaded.getMessage(endpoint + "/other", id, alice)).toBeUndefined();
+  expect(await reloaded.getMessage(endpoint, "other", alice)).toBeUndefined();
+});
+
+test("a provider can retrieve a message by ID without a prior query", async () => {
+  const getMessage = vi.fn<InboxService["getMessage"]>().mockResolvedValue(message);
+  const { inboxes, query } = setup(getMessage);
+  const options = { token: "alice" };
+  expect(await inboxes.getMessage(endpoint, message.messageId, options)).toEqual(message);
+  expect(getMessage).toHaveBeenCalledWith(endpoint, message.messageId, options);
+  expect(query).not.toHaveBeenCalled();
+  await expect(inboxes.getMessage(endpoint, "other", options)).rejects.toThrow(
+    "different message ID",
+  );
 });
 
 test("a cursor cannot replay another token's or endpoint's history", async () => {

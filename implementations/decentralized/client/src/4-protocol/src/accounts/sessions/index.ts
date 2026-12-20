@@ -16,7 +16,12 @@ import {
 } from "../../../../1-services/index.js";
 import { loginEndpoints } from "../endpoints.js";
 import { LoginAttempts, type LoginAttempt } from "./login-attempt.js";
-import { SessionStore, type StoredSession } from "./session-store.js";
+import { SessionStore } from "./session-store.js";
+
+export type AuthorizedService = {
+  token: string;
+  serviceEndpoint: string;
+};
 
 export class Sessions {
   sessionEvents: Graffiti["sessionEvents"] = new EventTarget();
@@ -66,50 +71,29 @@ export class Sessions {
     }
   }
 
-  private async acceptToken(attempt: LoginAttempt, issuer: string, token: string) {
+  private async acceptToken(
+    attempt: LoginAttempt,
+    issuer: string,
+    token: string,
+  ): Promise<void> {
     if (this.loginAttempts.current !== attempt) {
       await this.services.authorizationIssuers.revoke(issuer, token);
       return;
     }
     this.loginAttempts.endRequest(attempt);
-    const inProgressLogin = attempt.authorization!;
-    const actor = inProgressLogin.actor;
-    inProgressLogin.tokens.push(token);
+    const progress = attempt.authorization!;
+    progress.tokens.push(token);
+    if (progress.tokens.length < progress.servicesByAuthorization.length)
+      return await this.authorizeNext(attempt, "replace");
 
-    if (
-      inProgressLogin.tokens.length === inProgressLogin.servicesByAuthorization.length
-    ) {
-      // Build the completed session
-      const services = inProgressLogin.servicesByAuthorization.flatMap(
-        ([authorizationEndpoint, services], index) =>
-          services.map((service) => ({
-            token: inProgressLogin.tokens[index],
-            serviceEndpoint: service.endpoint,
-            authorizationEndpoint,
-            type: service.type,
-          })),
-      );
-
-      const session: StoredSession = {
-        ...inProgressLogin,
-        storageBucket: services.find((s) => s.type === "bucket")!,
-        personalInbox: services.find((s) => s.type === "personal-inbox")!,
-        sharedInboxes: services.filter((s) => s.type === "shared-inbox")!,
-      };
-
-      // A fresh authorization is a new login even when the actor is unchanged.
-      this.sessionEvents.dispatchEvent(
-        new CustomEvent("logout", { detail: { actor } }),
-      );
-      this.store.save(session);
-
-      this.loginAttempts.finish(attempt, { session: { actor } });
-    } else {
-      await this.authorizeNext(attempt, "replace");
-    }
+    // A fresh authorization is a new login even when the actor is unchanged.
+    const { actor } = progress;
+    this.sessionEvents.dispatchEvent(new CustomEvent("logout", { detail: { actor } }));
+    this.store.save(progress);
+    this.loginAttempts.finish(attempt, { session: { actor } });
   }
 
-  protected async login_(
+  private async authorizeActor(
     actor: string,
     attempt: LoginAttempt,
     initialAuthorizationNavigation: "assign" | "replace",
@@ -203,7 +187,7 @@ export class Sessions {
         this.redirect(attempt, result, navigation);
       } else {
         actor = result.actor;
-        await this.login_(actor, attempt, navigation);
+        await this.authorizeActor(actor, attempt, navigation);
       }
     } catch (error) {
       this.handleLoginError(attempt, error, actor);
@@ -344,8 +328,6 @@ export class Sessions {
       if (!session) throw new Error(`No session found for actor ${actor}`);
 
       this.store.remove(session);
-      if (!session.tokens.length) throw new Error("No tokens found in session");
-
       await this.revokeGrants(session);
     } catch (error) {
       detail = {
@@ -356,7 +338,22 @@ export class Sessions {
     this.sessionEvents.dispatchEvent(new CustomEvent("logout", { detail }));
   }
 
+  /** Look up the current grant for each service in this session. */
   resolveSession(session: GraffitiSession) {
-    return this.store.resolveSession(session);
+    const grants = this.store.requireSession(session);
+    let storageBucket: AuthorizedService | undefined;
+    let personalInbox: AuthorizedService | undefined;
+    const sharedInboxes: AuthorizedService[] = [];
+    for (const [i, [, services]] of grants.servicesByAuthorization.entries()) {
+      for (const { type, endpoint } of services) {
+        const grant = { token: grants.tokens[i], serviceEndpoint: endpoint };
+        if (type === "bucket") storageBucket = grant;
+        else if (type === "personal-inbox") personalInbox = grant;
+        else sharedInboxes.push(grant);
+      }
+    }
+    if (!storageBucket || !personalInbox || !sharedInboxes.length)
+      throw new Error("Incomplete session");
+    return { actor: grants.actor, storageBucket, personalInbox, sharedInboxes };
   }
 }

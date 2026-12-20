@@ -22,7 +22,7 @@ import {
 } from "../dag-cbor.js";
 
 const unsignedInteger = int().check(nonnegative());
-const liveRecord = strictObject({
+const liveAnnouncement = strictObject({
   u: string(),
   k: string(),
   s: unsignedInteger,
@@ -36,17 +36,21 @@ const liveRecord = strictObject({
     ]),
   ),
 });
-const wirePayload = union([liveRecord, strictObject({ u: string() })]);
+const wirePayload = union([liveAnnouncement, strictObject({ u: string() })]);
 
-function pack({ objectUrl, record, ...extra }: InboxPayload) {
-  if (record === undefined) {
-    if (Object.keys(extra).length)
+function pack({ objectUrl, storageReference, ...fields }: InboxPayload) {
+  if (storageReference === undefined) {
+    if (Object.keys(fields).length)
       throw new Error("A deletion hint takes only an object URL");
     return { u: objectUrl };
   }
 
-  const { storageBucketKey, size, kind, channels, allowed } = record;
-  const wire: Infer<typeof liveRecord> = { u: objectUrl, k: storageBucketKey, s: size };
+  const { kind, channels, allowed } = fields;
+  const wire: Infer<typeof liveAnnouncement> = {
+    u: objectUrl,
+    k: storageReference.key,
+    s: storageReference.size,
+  };
   if (kind !== undefined) wire.r = encodeRecordKind(kind);
   if (channels !== undefined) wire.c = channels;
 
@@ -74,25 +78,25 @@ export class InboxPayloadEncoder implements API {
     const wire = wirePayload.parse(decodeDagCborV1(bytes));
     if (!("k" in wire)) return { objectUrl: wire.u };
 
-    const record: NonNullable<InboxPayload["record"]> = {
-      storageBucketKey: wire.k,
-      size: wire.s,
+    const payload: InboxPayload = {
+      objectUrl: wire.u,
+      storageReference: { key: wire.k, size: wire.s },
     };
-    if (wire.r !== undefined) record.kind = recordKinds[wire.r];
-    if (wire.c !== undefined) record.channels = wire.c;
+    if (wire.r !== undefined) payload.kind = recordKinds[wire.r];
+    if (wire.c !== undefined) payload.channels = wire.c;
 
     const { a: actors, p: proof } = wire;
     if (proof === undefined) {
       if (Array.isArray(actors)) throw new Error("Missing recipient tickets");
-      if (actors === null) record.allowed = null;
+      if (actors === null) payload.allowed = null;
     } else if (Array.isArray(proof)) {
       if (actors?.length !== proof.length)
         throw new Error("Expected one ticket per recipient");
-      record.allowed = actors.map((actor, i) => ({ actor, ticket: proof[i] }));
+      payload.allowed = actors.map((actor, i) => ({ actor, ticket: proof[i] }));
     } else {
       if (actors?.length !== 1) throw new Error("Expected a single recipient");
-      record.allowed = { actor: actors[0], ticket: proof.t, index: proof.i };
+      payload.allowed = { actor: actors[0], ticket: proof.t, index: proof.i };
     }
-    return { objectUrl: wire.u, record };
+    return payload;
   }
 }

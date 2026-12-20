@@ -28,44 +28,120 @@ describe("Deleted announcement cleanup", () => {
     vi.unstubAllGlobals();
   });
 
-  test("remembering the author's shared pin requires no bucket check", async () => {
+  test("only the deleted keys are unpinned in the author's shared inbox", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("post");
+    const other = await graffiti.announcement("other");
     mockSession(graffiti);
     const session = { actor };
     const shared = "https://example.test/shared";
     const author = graffiti.sessions.resolveSession(session);
-    author.sharedInboxes.push({ ...author.personalInbox, serviceEndpoint: shared });
+    author.sharedInboxes.push({
+      ...author.personalInbox,
+      serviceEndpoint: shared,
+      token: "shared-token",
+    });
     serveMessages(graffiti, []);
-    let personal = false;
-    graffiti.inboxes.query.mockImplementation((endpoint) =>
-      inboxStream(
-        endpoint === shared
-          ? [{ ...message, messageId: "sponsored", pinnedByMe: true }]
-          : personal
-            ? [message]
-            : [],
-      ),
-    );
-    const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
     const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
-    const first = await collectDiscovery(graffiti.discover([channel], {}, session));
-    expect(first.entries).toEqual([]);
-    expect(read).not.toHaveBeenCalled();
-    expect(has).not.toHaveBeenCalled();
-
-    personal = true;
-    const second = await collectDiscovery(graffiti.discover([channel], {}, session));
-    expect(second.entries).toEqual([{ object }]);
-    expect(has).not.toHaveBeenCalled();
     vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
     vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+    const reference = { key: "post", size: bytes.length };
+    graffiti.inboxes.query.mockImplementation((endpoint, query) => {
+      if (!("url" in query)) {
+        // Discovery can ignore the author's shared copy altogether.
+        return inboxStream(endpoint === shared ? [message] : []);
+      }
+      if (endpoint !== shared) return inboxStream([message]);
+      return inboxStream([
+        { messageId: "invalid", payload: new Uint8Array() },
+        { messageId: "different-url", payload: inboxPayload(other.object, reference) },
+        { messageId: "hint", payload: inboxPayload(object) },
+        {
+          messageId: "newer",
+          payload: inboxPayload(object, { ...reference, key: "new" }),
+        },
+        // A pin may be pending or its status unknown.
+        { ...message, messageId: "pending", pinnedByMe: false },
+        { messageId: "unknown", payload: message.payload },
+      ]);
+    });
+
+    const scan = await collectDiscovery(graffiti.discover([channel], {}, session));
+    expect(scan.entries).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+
     await graffiti.delete(object.url, session);
-    expect(graffiti.inboxes.unpin).toHaveBeenCalledWith(
+    expect(graffiti.inboxes.query).toHaveBeenCalledWith(
       shared,
-      "sponsored",
-      "session-token",
+      { url: object.url, schema: {} },
+      { token: "shared-token", refresh: true },
     );
+    await vi.waitFor(() => {
+      const calls = graffiti.inboxes.unpin.mock.calls.filter(
+        ([endpoint]) => endpoint === shared,
+      );
+      expect(calls).toHaveLength(2);
+      expect(calls).toContainEqual([shared, "pending", "shared-token"]);
+      expect(calls).toContainEqual([shared, "unknown", "shared-token"]);
+    });
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  test("the author deletes one key and releases both personal copies found during deletion", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    mockSession(graffiti);
+    serveMessages(graffiti, [message, { ...message, messageId: "resend" }]);
+    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
+    vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+
+    await graffiti.delete(object.url, { actor });
+
+    expect(remove).toHaveBeenCalledOnce();
+    const unpin = graffiti.inboxes.unpin;
+    expect(unpin).toHaveBeenCalledTimes(2);
+    for (const id of [message.messageId, "resend"])
+      expect(unpin).toHaveBeenCalledWith(inboxEndpoint, id, "session-token");
+  });
+
+  test("a stalled shared lookup cannot delay deletion or prevent cleanup elsewhere", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("post");
+    mockSession(graffiti);
+    const owner = graffiti.sessions.resolveSession({ actor });
+    const slow = "https://example.test/slow";
+    const other = "https://example.test/other";
+    for (const serviceEndpoint of [slow, other])
+      owner.sharedInboxes.push({ ...owner.personalInbox, serviceEndpoint });
+    serveMessages(graffiti, [message]);
+    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
+    const send = vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+    const wait = Promise.withResolvers<void>();
+    async function* stalled(): ReturnType<typeof inboxStream> {
+      await wait.promise;
+      throw new Error("Offline");
+    }
+    graffiti.inboxes.query.mockImplementation((endpoint) =>
+      endpoint === slow ? stalled() : inboxStream([message]),
+    );
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(graffiti.delete(object.url, { actor })).resolves.toEqual(object);
+      expect(send.mock.calls.map(([endpoint]) => endpoint)).toContain(slow);
+      await vi.waitFor(() =>
+        expect(graffiti.inboxes.unpin).toHaveBeenCalledWith(
+          other,
+          message.messageId,
+          "session-token",
+        ),
+      );
+    } finally {
+      wait.resolve();
+    }
+    await vi.waitFor(() => expect(warn).toHaveBeenCalled());
   });
 
   test("an unverified 404 leaves an orphaned pin alone", async () => {
@@ -88,6 +164,7 @@ describe("Deleted announcement cleanup", () => {
       (await collectDiscovery(graffiti.continueDiscover(missing.cursor, { actor })))
         .entries,
     ).toEqual([]);
+    expect(read).toHaveBeenCalledOnce();
     expect(
       (
         await collectDiscovery(
@@ -96,7 +173,6 @@ describe("Deleted announcement cleanup", () => {
       ).entries,
     ).toEqual([]);
     expect(graffiti.inboxes.unpin).not.toHaveBeenCalled();
-    expect(read).toHaveBeenCalledTimes(1);
   });
 
   test.each(["unpinned", "anonymous", "invalid"])(
@@ -126,12 +202,7 @@ describe("Deleted announcement cleanup", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("original");
-    // The inbox service handles HTTP batching for all the known originals.
-    const originals = Array.from({ length: 101 }, (_, index) => ({
-      ...original.message,
-      messageId: `original-${index}`,
-    }));
-    serveMessages(graffiti, originals);
+    serveMessages(graffiti, [original.message]);
     mockSession(graffiti);
     const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(
       original.bytes,
@@ -155,11 +226,10 @@ describe("Deleted announcement cleanup", () => {
     );
     expect(deleted.entries).toEqual([{ tombstone: true, object: original.object }]);
     expect(JSON.parse(deleted.cursor).hints).toEqual([]);
-    expect(unpin.mock.calls).toHaveLength(originals.length);
-    expect(unpin.mock.calls).toEqual(
-      expect.arrayContaining(
-        originals.map(({ messageId }) => [inboxEndpoint, messageId, "session-token"]),
-      ),
+    expect(unpin).toHaveBeenCalledExactlyOnceWith(
+      inboxEndpoint,
+      original.message.messageId,
+      "session-token",
     );
     clock.mockReturnValue(Date.now() + 1000);
     read.mockClear();
@@ -168,19 +238,19 @@ describe("Deleted announcement cleanup", () => {
       graffiti.continueDiscover(deleted.cursor, { actor }),
     );
     expect(continued.entries).toEqual([]);
-    // A new discovery skips old deletions and leaves their pins alone.
+    expect(read).not.toHaveBeenCalled();
+    // Replaying old announcements may recheck storage but never retries cleanup.
     for (const refresh of [false, true]) {
       const replay = await collectDiscovery(
         graffiti.discover([channel], {}, { session: { actor }, refresh }),
       );
       expect(replay.entries).toEqual([]);
     }
-    expect(unpin).toHaveBeenCalledTimes(originals.length);
-    expect(read).not.toHaveBeenCalled();
+    expect(unpin).toHaveBeenCalledOnce();
   });
 
   test.each(["originals", "hint only"])(
-    "a refreshed get releases each deleted copy once (%s)",
+    "a refreshed get releases the saved personal message once despite key rotation (%s)",
     async (mode) => {
       const graffiti = new ValidationGraffiti();
       const { object, message, bytes } = await graffiti.announcement("original");
@@ -189,13 +259,15 @@ describe("Deleted announcement cleanup", () => {
         ...message,
         messageId: String(i),
         payload: inboxPayload(object, {
-          storageBucketKey: String(i % 3),
+          key: String(i % 3),
           size: bytes.length,
         }),
       }));
-      serveMessages(graffiti, copies);
+      serveMessages(graffiti, [message]);
       mockSession(graffiti);
       const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+      await collectDiscovery(graffiti.discover([channel], {}, { actor }));
+      graffiti.inboxes.query.mockImplementation(() => inboxStream(copies));
       await collectDiscovery(graffiti.discover([channel], {}, { actor }));
       if (mode === "hint only") {
         graffiti.inboxes.query.mockReturnValueOnce(
@@ -209,11 +281,12 @@ describe("Deleted announcement cleanup", () => {
         graffiti.get(object.url, {}, { session: { actor }, refresh: true });
       await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
       const unpin = graffiti.inboxes.unpin;
-      expect(unpin).toHaveBeenCalledTimes(copies.length);
-      for (const { messageId } of copies)
-        expect(unpin).toHaveBeenCalledWith(inboxEndpoint, messageId, "session-token");
       await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
-      expect(unpin).toHaveBeenCalledTimes(copies.length);
+      expect(unpin).toHaveBeenCalledExactlyOnceWith(
+        inboxEndpoint,
+        message.messageId,
+        "session-token",
+      );
     },
   );
 
@@ -259,16 +332,8 @@ describe("Deleted announcement cleanup with server", () => {
       );
     await expect.poll(sponsored).toHaveLength(2);
 
-    const query = vi.spyOn(Inboxes.prototype, "query");
-    try {
-      await writer.delete(original, session);
-      await expect.poll(sponsored).toHaveLength(0);
-      expect(
-        query.mock.calls.every(([endpoint]) => endpoint === owner.inboxEndpoint),
-      ).toBe(true);
-    } finally {
-      query.mockRestore();
-    }
+    await writer.delete(original, session);
+    await expect.poll(sponsored).toHaveLength(0);
   });
 
   test("omits old deletions without repeating unpin requests", async () => {
@@ -344,7 +409,7 @@ describe("Deleted announcement cleanup with server", () => {
     ).toEqual([sharedId]);
   });
 
-  test("deletion on a new device cleans only known announcements without scanning other inboxes", async () => {
+  test("deleting by URL on a new device releases only the author's pins for that post", async () => {
     const [session] = sessions;
     const writer = createGraffiti();
     const unrelated = await writer.post(
@@ -365,28 +430,22 @@ describe("Deleted announcement cleanup with server", () => {
     const originalRows = await environment.inboxMessagesFor(original.url);
     const authorSharedId = originalRows.find((row) => row.inbox_id === "shared")!.id;
     await inboxes.pin(decentralizedSharedInbox, authorSharedId, recipient.token);
-    // Deletion reads the personal original to find storage. Do not scan the
-    // shared inbox just to find more pins; a separate audit can remove them.
-    const query = vi.spyOn(Inboxes.prototype, "query");
-    try {
-      await createGraffiti().delete(original, session);
-      expect(
-        query.mock.calls.every(([endpoint]) => endpoint === owner.inboxEndpoint),
-      ).toBe(true);
-    } finally {
-      query.mockRestore();
-    }
+    // This device has no publication history and has never read either inbox.
+    await expect(createGraffiti().delete(original.url, session)).resolves.toEqual(
+      original,
+    );
     await expect
       .poll(async () =>
         (await environment.inboxMessagesFor(original.url)).filter(
           (row) => row.sponsor === owner.accountId,
         ),
       )
-      .toHaveLength(1);
+      .toHaveLength(0);
+    // Another account can keep its pin, but the post is gone from storage.
+    await expect(createGraffiti().get(original.url, {})).rejects.toBeInstanceOf(
+      GraffitiErrorNotFound,
+    );
     const after = await environment.inboxMessagesFor(original.url);
-    expect(
-      after.filter((row) => row.sponsor === owner.accountId).map((row) => row.id),
-    ).toEqual([authorSharedId]);
     expect(
       after.filter((row) => row.sponsor === recipient.accountId).map((row) => row.id),
     ).toEqual([authorSharedId]);
@@ -401,7 +460,7 @@ describe("Deleted announcement cleanup with server", () => {
     const inboxPayloads = new InboxPayloadEncoder();
     const hints = after.filter((row) => {
       const bytes = dagCborDecode<Uint8Array>(new Uint8Array(row.metadata));
-      return inboxPayloads.decode(bytes).record === undefined;
+      return inboxPayloads.decode(bytes).storageReference === undefined;
     });
     expect(hints).toHaveLength(2);
     expect(hints.every((row) => row.sponsor === null)).toBe(true);
@@ -430,7 +489,16 @@ describe("Deleted announcement cleanup with server", () => {
         ),
       )
       .toBe(true);
-    await writer.delete(original, authorSession);
+    // A private post's URL must never be sent to shared inboxes for cleanup.
+    const query = vi.spyOn(InboxService.prototype, "query");
+    try {
+      await writer.delete(original, authorSession);
+      expect(query.mock.calls.map(([endpoint]) => endpoint)).toEqual([
+        owner.inboxEndpoint,
+      ]);
+    } finally {
+      query.mockRestore();
+    }
     const deleted = await collectDiscovery(
       reader.continueDiscover(first.cursor, { session: recipientSession }),
     );

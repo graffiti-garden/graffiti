@@ -53,7 +53,7 @@ describe("Verified deletion hints", () => {
       messageId: "later",
       pinnedByMe: false,
       payload: inboxPayload(partial, {
-        storageBucketKey: "later",
+        key: "later",
         size: bytes.byteLength,
       }),
     };
@@ -76,6 +76,43 @@ describe("Verified deletion hints", () => {
     expect(send.mock.calls[0][1].channels).toEqual(
       await Promise.all(object.channels.map((name) => personalChannel(actor, name))),
     );
+  });
+
+  test("a forwarded ticket for someone else cannot block deletion when its key is unavailable", async () => {
+    const graffiti = new ValidationGraffiti();
+    const recipient = "did:web:bob.test";
+    const { object, recordBytes, allowedTickets } =
+      await graffiti.prepareForStorage<{}>(
+        { value: {}, channels: [channel], allowed: [recipient] },
+        actor,
+      );
+    const ticket = { actor: recipient, ticket: allowedTickets![0] };
+    const size = recordBytes.byteLength;
+    serveMessages(graffiti, [
+      {
+        messageId: "forwarded",
+        payload: inboxPayload(
+          object,
+          { key: "old", size },
+          { allowed: { ...ticket, index: 0 } },
+        ),
+      },
+      {
+        messageId: "original",
+        payload: inboxPayload(object, { key: "current", size }, { allowed: [ticket] }),
+      },
+    ]);
+    mockSession(graffiti);
+    const read = mockBucketDownloads(graffiti.buckets).mockImplementation(
+      async (_, key) => {
+        if (key === "old") throw new Error("Unavailable");
+        return recordBytes;
+      },
+    );
+    vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
+    vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+    await expect(graffiti.delete(object.url, { actor })).resolves.toEqual(object);
+    expect(read.mock.calls.map(([, key]) => key)).toEqual(["current"]);
   });
 
   test("a false hint cannot block deletion of a freshly verified copy", async () => {
@@ -186,9 +223,9 @@ describe("Verified deletion hints", () => {
       const graffiti = new ValidationGraffiti();
       const { object, message, bytes } = await graffiti.announcement("live");
       const unrelated = await graffiti.announcement("unrelated");
-      const copy = (id: string, storageBucketKey: string, size = bytes.byteLength) => ({
+      const copy = (id: string, key: string, size = bytes.byteLength) => ({
         messageId: id,
-        payload: inboxPayload(object, { storageBucketKey, size }),
+        payload: inboxPayload(object, { key, size }),
         pinnedByMe: false,
       });
       const other = [
@@ -201,7 +238,7 @@ describe("Verified deletion hints", () => {
           payload: inboxPayload(
             { ...object, channels: ["invented"] },
             {
-              storageBucketKey: "live",
+              key: "live",
               size: bytes.byteLength,
             },
           ),
@@ -248,7 +285,7 @@ describe("Verified deletion hints", () => {
       ...message,
       messageId: "replacement",
       payload: inboxPayload(object, {
-        storageBucketKey: "new",
+        key: "new",
         size: bytes.byteLength,
       }),
     };
@@ -267,7 +304,10 @@ describe("Verified deletion hints", () => {
     const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
     vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
     expect(await graffiti.delete(object.url, { actor })).toEqual(object);
-    expect(read.mock.calls.filter(([, key]) => key === "old")).toHaveLength(1);
+    // Refresh and delete may each recheck the old key. Neither may use
+    // the cached bytes as evidence that the old location is still live.
+    for (const [, key, options] of read.mock.calls)
+      if (key === "old") expect(options?.refresh).not.toBe(false);
     expect(remove).toHaveBeenCalledExactlyOnceWith(
       bucketEndpoint,
       "new",
@@ -286,40 +326,45 @@ describe("Verified deletion hints", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  test("expires a continuation when the reader marker survives a reload but its storage key is lost", async () => {
-    const caches = mockCacheStorage();
-    const first = new ValidationGraffiti();
-    const { object, message, bytes } = await first.announcement("original");
-    serveMessages(first, [message]);
-    mockBucketDownloads(first.buckets).mockResolvedValue(bytes);
-    const initial = await collectDiscovery(first.discover([channel], {}));
-    expect(initial.entries).toEqual([{ object }]);
+  test.each(["hint", "404"])(
+    "a %s expires a cursor if only the saved message survives a reload",
+    async (evidence) => {
+      const caches = mockCacheStorage();
+      const first = new ValidationGraffiti();
+      const { object, message, bytes } = await first.announcement("original");
+      serveMessages(first, [message]);
+      mockBucketDownloads(first.buckets).mockResolvedValue(bytes);
+      const initial = await collectDiscovery(first.discover([channel], {}));
+      expect(initial.entries).toEqual([{ object }]);
 
-    caches("verification-state").entries.clear();
-    const reloaded = new ValidationGraffiti();
-    const deletion = hint(message);
-    serveMessages(reloaded, [deletion]);
-    reloaded.inboxes.query.mockReturnValueOnce(inboxStream([deletion]));
-    const read = mockBucketDownloads(reloaded.buckets).mockRejectedValue(
-      new GraffitiErrorNotFound("Gone"),
-    );
-    await expect(
-      collectDiscovery(reloaded.continueDiscover(initial.cursor)),
-    ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
-    await expect(reloaded.get(object.url, {})).rejects.toBeInstanceOf(
-      GraffitiErrorNotFound,
-    );
-    expect(read).not.toHaveBeenCalled();
+      caches("object-storage-keys").entries.clear();
+      const reloaded = new ValidationGraffiti();
+      const deletion = hint(message);
+      serveMessages(reloaded, [deletion]);
+      const arrival = evidence === "hint" ? deletion : message;
+      reloaded.inboxes.query.mockReturnValueOnce(inboxStream([arrival]));
+      const read = mockBucketDownloads(reloaded.buckets).mockRejectedValue(
+        new GraffitiErrorNotFound("Gone"),
+      );
+      await expect(
+        collectDiscovery(reloaded.continueDiscover(initial.cursor)),
+      ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+      read.mockClear();
+      await expect(reloaded.get(object.url, {})).rejects.toBeInstanceOf(
+        GraffitiErrorNotFound,
+      );
+      expect(read).not.toHaveBeenCalled();
 
-    const rebuilt = await collectDiscovery(reloaded.discover([channel], {}));
-    expect(rebuilt.entries).toEqual([]);
-    expect(
-      (await collectDiscovery(reloaded.continueDiscover(rebuilt.cursor))).entries,
-    ).toEqual([]);
-  });
+      const rebuilt = await collectDiscovery(reloaded.discover([channel], {}));
+      expect(rebuilt.entries).toEqual([]);
+      expect(
+        (await collectDiscovery(reloaded.continueDiscover(rebuilt.cursor))).entries,
+      ).toEqual([]);
+    },
+  );
 
   test.each([true, false])(
-    "an author's deletion depends on keeping the complete receipt (evicted: %s)",
+    "an author's deletion depends on keeping the complete announcement (evicted: %s)",
     async (evicted) => {
       const caches = mockCacheStorage();
       const graffiti = new ValidationGraffiti();
@@ -334,23 +379,28 @@ describe("Verified deletion hints", () => {
         payload: inboxPayload(
           { ...object, channels: [] },
           {
-            storageBucketKey: "full",
+            key: "full",
             size: bytes.length,
           },
         ),
       };
       mockSession(graffiti);
-      serveMessages(graffiti, [message, partial]);
+      serveMessages(graffiti, [partial]);
       const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
       // An incomplete announcement can never supply the author's view.
-      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([partial]));
       await expect(graffiti.get(object.url, {}, { actor })).rejects.toBeInstanceOf(
         GraffitiErrorNotFound,
       );
+      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([message, partial]));
       const initial = await collectDiscovery(
         graffiti.discover([channel], {}, { actor }),
       );
-      expect(initial.entries).toEqual([{ object }]);
+      expect(initial.entries).toHaveLength(2);
+      expect(initial.entries).toContainEqual({ object });
+      expect(initial.entries).toContainEqual({
+        error: expect.any(Error),
+        origin: inboxEndpoint,
+      });
 
       // A false hint can still be dismissed by reading the live key.
       graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
@@ -359,14 +409,9 @@ describe("Verified deletion hints", () => {
       );
       expect(live.entries).toEqual([]);
 
-      if (evicted) {
-        const receipts = caches("verification-copies");
-        expect(await receipts.values()).toMatchObject([{ id: message.messageId }]);
-        receipts.entries.clear();
-      }
+      if (evicted) caches("test-messages").entries.clear();
 
-      // The complete receipt can reproduce the author's result without asking
-      // the inbox for its original message again.
+      // Only the verified ID can recover the author's original disclosures.
       read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
       graffiti.inboxes.query.mockReturnValueOnce(
         inboxStream([{ ...hint(message), messageId: "confirmed" }]),
@@ -401,7 +446,7 @@ describe("Verified deletion hints", () => {
     },
   );
 
-  test("losing a page of receipts and the reader marker expires a deletion cursor", async () => {
+  test("losing the reader's history only expires a cursor after confirming deletion", async () => {
     const stores = mockCacheStorage();
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
@@ -410,33 +455,40 @@ describe("Verified deletion hints", () => {
     const first = await collectDiscovery(graffiti.discover([channel], {}));
     expect(first.entries).toEqual([{ object }]);
 
-    stores("verification-pages").entries.clear();
-    stores("verified-readers").entries.clear();
-    vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+    stores("reader-announcements").entries.clear();
+    const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    const live = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(live.entries).toEqual([]);
+
+    has.mockResolvedValue(false);
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
     await expect(
-      collectDiscovery(graffiti.continueDiscover(first.cursor)),
+      collectDiscovery(graffiti.continueDiscover(live.cursor)),
     ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
   });
 
-  test("a missing receipt does not lose the current key or a confirmed deletion", async () => {
+  test("a missing message does not lose the current key or a confirmed deletion", async () => {
     const stores = mockCacheStorage();
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("old");
     serveMessages(graffiti, [message]);
-    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     const initial = await collectDiscovery(graffiti.discover([channel], {}));
     const replacement = {
       ...message,
       messageId: "replacement",
       payload: inboxPayload(object, {
-        storageBucketKey: "new",
+        key: "new",
         size: bytes.byteLength,
       }),
     };
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
     const rotated = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
-    stores("verification-copies").entries.clear();
+    const bodies = stores("test-messages").entries;
+    for (const id of bodies.keys()) {
+      if (id.includes("replacement")) bodies.delete(id);
+    }
 
     // The current key is part of the URL index, even if this copy was evicted.
     const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
@@ -445,32 +497,28 @@ describe("Verified deletion hints", () => {
     expect(live.entries).toEqual([]);
     expect(has).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "new");
 
-    // A continuation must still expire if a deletion needs the missing receipt.
+    // The surviving original is enough to reconstruct the tombstone.
     has.mockResolvedValue(false);
+    read.mockRejectedValue(new GraffitiErrorNotFound());
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
-    await expect(
-      collectDiscovery(graffiti.continueDiscover(live.cursor)),
-    ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+    const deleted = await collectDiscovery(graffiti.continueDiscover(live.cursor));
+    expect(deleted.entries).toEqual([{ object, tombstone: true }]);
     const reopened = new ValidationGraffiti();
     serveMessages(reopened, [message, replacement]);
-    const reload = mockBucketDownloads(reopened.buckets).mockResolvedValue(bytes);
-    // Losing a receipt does not make the cached bytes live again.
+    const reload = mockBucketDownloads(reopened.buckets).mockRejectedValue(
+      new GraffitiErrorNotFound(),
+    );
+    // Losing a message does not make the cached bytes live again.
     await expect(reopened.get(object.url, {})).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
     );
-    expect(reload).not.toHaveBeenCalled();
-
-    // An explicit refresh can establish that the bytes are available again.
-    await expect(reopened.get(object.url, {}, { refresh: true })).resolves.toEqual({
-      ...object,
-      channels: [],
-    });
-    expect(reload).toHaveBeenCalled();
+    for (const [, , options] of reload.mock.calls)
+      expect(options?.refresh).not.toBe(false);
   });
 
   test.each([true, false])(
-    "a 404 expires a cursor that lost the reader's only receipt (reader marker retained: %s)",
-    async (keepMarker) => {
+    "a 404 expires a cursor that lost the reader's only announcement (ID lost: %s)",
+    async (lostId) => {
       const stores = mockCacheStorage();
       const graffiti = new ValidationGraffiti();
       const { message, object, bytes } = await graffiti.announcement("original");
@@ -478,14 +526,25 @@ describe("Verified deletion hints", () => {
       mockSession(graffiti);
       const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
 
-      // Keep the guest's receipt and the shared key, but lose the author's copy.
+      // The two readers share a storage key. Lose the URL entry or
+      // just the body of the author's personal message.
       await graffiti.get(object.url, {});
       const first = await collectDiscovery(graffiti.discover([channel], {}, { actor }));
       expect(first.entries).toEqual([{ object }]);
-      stores("verification-copies").entries.clear();
-      if (!keepMarker) stores("verified-readers").entries.clear();
+      if (lostId) {
+        stores("reader-announcements").entries.clear();
+      } else {
+        const bodies = stores("test-messages").entries;
+        for (const key of bodies.keys()) {
+          if (key.includes("session-token")) bodies.delete(key);
+        }
+      }
 
-      read.mockRejectedValue(new GraffitiErrorNotFound());
+      // Simulate a real bucket miss on the resend, even if the adapter
+      // could otherwise serve bytes from the guest's earlier read.
+      vi.mocked(graffiti.buckets.get).mockRejectedValueOnce(
+        new GraffitiErrorNotFound(),
+      );
       graffiti.inboxes.query.mockReturnValueOnce(
         inboxStream([{ ...message, messageId: "second" }, hint(message)]),
       );
@@ -533,6 +592,7 @@ describe("Verified deletion hints", () => {
 
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([]));
     const guest = await collectDiscovery(graffiti.discover([channel], {}));
+    const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
     expect(guest.entries).toEqual([]);
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
     read.mockClear();
@@ -540,6 +600,7 @@ describe("Verified deletion hints", () => {
       (await collectDiscovery(graffiti.continueDiscover(guest.cursor))).entries,
     ).toEqual([]);
     expect(read).not.toHaveBeenCalled();
+    expect(has).not.toHaveBeenCalled();
   });
 
   test.each(["available", "evicted"])(
@@ -548,11 +609,7 @@ describe("Verified deletion hints", () => {
       const graffiti = new ValidationGraffiti();
       const { object, message, bytes } = await graffiti.announcement("original");
       serveMessages(graffiti, [message]);
-      const read =
-        bytesState === "available"
-          ? mockBucketDownloads(graffiti.buckets)
-          : vi.spyOn(graffiti.buckets, "get");
-      read.mockResolvedValue(bytes);
+      const read = vi.spyOn(graffiti.buckets, "get").mockResolvedValue(bytes);
       const first = await collectDiscovery(graffiti.discover([channel], {}));
       const second = await collectDiscovery(
         graffiti.discover([channel], { required: ["value"] }),
@@ -564,14 +621,19 @@ describe("Verified deletion hints", () => {
       // Only the original announcement can supply the tombstone's channels.
       const copy = {
         messageId: "another",
-        payload: inboxPayload(object, {
-          storageBucketKey: "original",
-          size: bytes.length,
-          channels: ["forged"],
-        }),
+        payload: inboxPayload(
+          { ...object, channels: ["forged"] },
+          { key: "original", size: bytes.length },
+        ),
       };
       graffiti.inboxes.query.mockImplementation(() => inboxStream([copy]));
-      read.mockRejectedValue(new GraffitiErrorNotFound());
+      // A bucket may go to storage even when cache reuse is allowed. A later
+      // request for the tombstone may still recover the original bytes.
+      read.mockRejectedValueOnce(new GraffitiErrorNotFound());
+      read.mockImplementation(async (_, __, options) => {
+        if (bytesState === "available" && options?.refresh === false) return bytes;
+        throw new GraffitiErrorNotFound();
+      });
       for (const { cursor } of [first, second]) {
         const next = collectDiscovery(graffiti.continueDiscover(cursor));
         if (bytesState === "evicted")
@@ -584,6 +646,230 @@ describe("Verified deletion hints", () => {
     },
   );
 
+  test("repeated misses for one URL read the saved message only once per poll", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    const copies = Array.from({ length: 12 }, (_, i) => ({
+      ...message,
+      messageId: String(i),
+    }));
+    serveMessages(graffiti, copies);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const initial = await collectDiscovery(graffiti.discover([channel], {}));
+
+    // Another poll has already confirmed the deletion. This cursor still
+    // needs the original object, even if it only sees repeated announcements.
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+    await collectDiscovery(graffiti.continueDiscover(initial.cursor));
+    graffiti.inboxes.getMessage.mockClear();
+    read.mockRejectedValue(new GraffitiErrorNotFound());
+    graffiti.inboxes.query.mockReturnValueOnce(
+      inboxStream(
+        copies.map((copy) => ({ ...copy, messageId: `again-${copy.messageId}` })),
+      ),
+    );
+    const next = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
+    expect(next.entries).toEqual([{ object, tombstone: true }]);
+    expect(graffiti.inboxes.getMessage).toHaveBeenCalledOnce();
+  });
+
+  test.each(["missing", "offline"])(
+    "rotation preserves the first message for tombstones even when it is %s",
+    async (failure) => {
+      const graffiti = new ValidationGraffiti();
+      const { object, message, bytes } = await graffiti.announcement("original");
+      const copy = {
+        messageId: "copy",
+        payload: inboxPayload(object, { key: "rotated", size: bytes.length }),
+      };
+      serveMessages(graffiti, [message]);
+      const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+      const first = await collectDiscovery(graffiti.discover([channel], {}));
+      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([copy]));
+      const moved = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+      expect(moved.entries).toEqual([{ object }]);
+
+      const offline = new TypeError("Offline");
+      if (failure === "offline")
+        graffiti.inboxes.getMessage.mockRejectedValueOnce(offline);
+      else graffiti.inboxes.getMessage.mockResolvedValueOnce(undefined);
+      read.mockRejectedValue(new GraffitiErrorNotFound());
+      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+      const next = collectDiscovery(graffiti.continueDiscover(moved.cursor));
+      if (failure === "missing")
+        await expect(next).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+      else
+        expect((await next).entries).toEqual([
+          { error: offline, origin: inboxEndpoint },
+        ]);
+      expect(graffiti.inboxes.getMessage).toHaveBeenCalledExactlyOnceWith(
+        inboxEndpoint,
+        message.messageId,
+        { token: undefined },
+      );
+    },
+  );
+
+  test("two discoveries can both retract a post after its storage key changes", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("A");
+    const rotated = {
+      messageId: "rotated",
+      payload: inboxPayload(object, { key: "B", size: bytes.length }),
+    };
+
+    // The first discovery sees the original announcement, then the rotation.
+    serveMessages(graffiti, [message]);
+    const read = vi.spyOn(graffiti.buckets, "get").mockResolvedValue(bytes);
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+    expect(first.entries).toEqual([{ object }]);
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([rotated]));
+    const updated = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(updated.entries).toEqual([{ object }]);
+
+    // A second discovery only knows the new announcement.
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([rotated]));
+    const second = await collectDiscovery(
+      graffiti.discover([channel], { required: ["value"] }),
+    );
+    expect(second.entries).toEqual([{ object }]);
+
+    // Both keys are gone. Cached bytes are still available for tombstones.
+    vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+    read.mockImplementation(async (_, __, options) => {
+      if (options?.refresh === false) return bytes;
+      throw new GraffitiErrorNotFound();
+    });
+
+    // One cursor gets a deletion hint and confirms both keys are missing.
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    const deleted = await collectDiscovery(graffiti.continueDiscover(updated.cursor));
+    expect(deleted.entries).toEqual([{ object, tombstone: true }]);
+
+    // The other only gets a resend pointing to B. It still owes the app a tombstone.
+    graffiti.inboxes.query.mockReturnValueOnce(
+      inboxStream([{ ...rotated, messageId: "resend" }]),
+    );
+    const next = await collectDiscovery(graffiti.continueDiscover(second.cursor));
+    expect(next.entries).toEqual([{ object, tombstone: true }]);
+  });
+
+  test("a resend in a different inbox cannot displace the original message", async () => {
+    const other = "https://example.test/other";
+    const graffiti = new ValidationGraffiti([inboxEndpoint, other]);
+    const { object, message, bytes } = await graffiti.announcement("original");
+    serveMessages(graffiti, []);
+    graffiti.inboxes.query.mockImplementation((endpoint) =>
+      inboxStream(endpoint === inboxEndpoint ? [message] : []),
+    );
+    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+    expect(first.entries).toEqual([{ object }]);
+
+    graffiti.inboxes.query.mockImplementation((endpoint) =>
+      inboxStream(endpoint === other ? [{ ...message, messageId: "resend" }] : []),
+    );
+    const second = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(second.entries).toEqual([{ object }]);
+
+    // Only the original remains available when we need the tombstone.
+    graffiti.inboxes.getMessage.mockImplementation(async (endpoint, id) =>
+      endpoint === inboxEndpoint && id === message.messageId ? message : undefined,
+    );
+    graffiti.inboxes.query.mockImplementation((endpoint) =>
+      inboxStream(endpoint === inboxEndpoint ? [hint(message)] : []),
+    );
+    vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+    const next = await collectDiscovery(graffiti.continueDiscover(second.cursor));
+    expect(next.entries).toEqual([{ object, tombstone: true }]);
+    expect(graffiti.inboxes.getMessage).toHaveBeenCalledOnce();
+  });
+
+  test("losing the first copy cannot turn a false deletion hint into an expired cursor", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    serveMessages(graffiti, [message]);
+    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+
+    // The original is gone from the inbox, but its key is still live.
+    graffiti.inboxes.getMessage.mockResolvedValue(undefined);
+    const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    const live = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(live.entries).toEqual([]);
+    expect(graffiti.inboxes.getMessage).not.toHaveBeenCalled();
+
+    // A normal URL lookup can still search the inbox for a new copy.
+    const resend = { ...message, messageId: "resend" };
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([resend]));
+    await expect(graffiti.get(object.url, {})).resolves.toEqual({
+      ...object,
+      channels: [],
+    });
+
+    // Only a confirmed deletion needs the original message for a tombstone.
+    has.mockResolvedValue(false);
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    await expect(
+      collectDiscovery(graffiti.continueDiscover(live.cursor)),
+    ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+  });
+
+  test("a temporary failure to recover the original message retries only the tombstone", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    serveMessages(graffiti, [message]);
+    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    const offline = new TypeError("Offline");
+    graffiti.inboxes.getMessage.mockRejectedValueOnce(offline);
+    const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+    const failed = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(failed.entries).toEqual([{ error: offline, origin: inboxEndpoint }]);
+
+    clock.mockReturnValue(Date.now() + 60_000);
+    const retry = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
+    expect(retry.entries).toEqual([{ object, tombstone: true }]);
+    expect(has).toHaveBeenCalledOnce();
+  });
+
+  test("a resend can reuse the bytes but must prove its own channel claims", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    serveMessages(graffiti, [message]);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const has = vi.spyOn(graffiti.buckets, "has");
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+
+    read.mockClear();
+    const forged = {
+      messageId: "forged",
+      payload: inboxPayload(
+        { ...object, channels: ["invented"] },
+        { key: "original", size: bytes.length },
+      ),
+    };
+    graffiti.inboxes.query.mockReturnValueOnce(
+      inboxStream([forged, { ...message, messageId: "copy" }]),
+    );
+    const next = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(next.entries).toContainEqual({ object });
+    expect(next.entries).toContainEqual({
+      error: expect.any(Error),
+      origin: inboxEndpoint,
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(has).not.toHaveBeenCalled();
+    expect(await graffiti.objectMessages.lookup(object.url)).toEqual([
+      { reader: null, endpoint: inboxEndpoint, messageId: message.messageId },
+    ]);
+  });
+
   test("replaying an old miss cannot retire a newly verified key", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
@@ -594,7 +880,7 @@ describe("Verified deletion hints", () => {
     // The replacement was announced before its bytes reached storage.
     const early = {
       messageId: "early",
-      payload: inboxPayload(object, { storageBucketKey: "new", size: bytes.length }),
+      payload: inboxPayload(object, { key: "new", size: bytes.length }),
     };
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([early]));
     read.mockRejectedValueOnce(new GraffitiErrorNotFound());
@@ -606,9 +892,10 @@ describe("Verified deletion hints", () => {
     const moved = await collectDiscovery(graffiti.continueDiscover(missing.cursor));
     expect(moved.entries).toEqual([{ object }]);
 
-    vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
+    const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([early]));
     const replay = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(has).not.toHaveBeenCalled();
     expect(replay.entries.some((entry) => "tombstone" in entry)).toBe(false);
     await expect(graffiti.get(object.url, {})).resolves.toEqual({
       ...object,
@@ -616,25 +903,31 @@ describe("Verified deletion hints", () => {
     });
   });
 
-  test("get uses the live copy when a retired key has been verified again", async () => {
+  test("a resend cannot restore a missing key using cached bytes", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
     serveMessages(graffiti, [message]);
     const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
-    const visible = await graffiti.get(object.url, {});
-    read.mockRejectedValueOnce(new GraffitiErrorNotFound());
+    await graffiti.get(object.url, {});
+    read.mockRejectedValue(new GraffitiErrorNotFound());
     await expect(
       graffiti.get(object.url, {}, { refresh: true }),
     ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
 
-    const fresh = { ...message, messageId: "fresh" };
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([fresh]));
+    read.mockClear();
+    const has = vi.spyOn(graffiti.buckets, "has");
+    graffiti.inboxes.query.mockReturnValueOnce(
+      inboxStream([message, { ...message, messageId: "resent" }]),
+    );
     const scan = await collectDiscovery(graffiti.discover([channel], {}));
-    expect(scan.entries).toEqual([{ object }]);
-
-    graffiti.inboxes.query.mockClear().mockImplementation(() => inboxStream([]));
-    await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
-    expect(graffiti.inboxes.query).not.toHaveBeenCalled();
+    expect(scan.entries).toEqual([]);
+    await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
+      GraffitiErrorNotFound,
+    );
+    expect(read).toHaveBeenCalled();
+    for (const [, , options] of read.mock.calls)
+      expect(options?.refresh).not.toBe(false);
+    expect(has).not.toHaveBeenCalled();
   });
 
   test("a guest's 404 on a verified key invalidates the author's cached copy too", async () => {
@@ -645,10 +938,10 @@ describe("Verified deletion hints", () => {
     const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     await expect(graffiti.get(object.url, {}, { actor })).resolves.toEqual(object);
     read.mockRejectedValue(new GraffitiErrorNotFound());
-    // A guest has no earlier result to retract.
-    expect((await collectDiscovery(graffiti.discover([channel], {}))).entries).toEqual(
-      [],
-    );
+    // The guest explicitly refreshes. A resend alone can reuse the download.
+    await expect(
+      graffiti.get(object.url, {}, { refresh: true }),
+    ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
     read.mockClear().mockResolvedValue(bytes);
     await expect(graffiti.get(object.url, {}, { actor })).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
@@ -667,7 +960,7 @@ describe("Verified deletion hints", () => {
     const forged = {
       messageId: "forged",
       payload: inboxPayload(original.object, {
-        storageBucketKey: "unrelated",
+        key: "unrelated",
         size: original.bytes.length,
       }),
     };
@@ -676,15 +969,13 @@ describe("Verified deletion hints", () => {
     expect(
       (await collectDiscovery(graffiti.continueDiscover(first.cursor))).entries,
     ).toEqual([]);
-    // The original verified copy is still available without another read.
+    // The original key is still eligible for bucket cache reuse.
     read.mockClear();
-    graffiti.inboxes.query.mockClear();
     expect(await graffiti.get(original.object.url, {})).toEqual({
       ...original.object,
       channels: [],
     });
     expect(read).not.toHaveBeenCalled();
-    expect(graffiti.inboxes.query).not.toHaveBeenCalled();
   });
 
   test("a pending replacement can verify after we observed the previous key disappear", async () => {
@@ -700,7 +991,7 @@ describe("Verified deletion hints", () => {
       ...original.message,
       messageId: "rotated",
       payload: inboxPayload(original.object, {
-        storageBucketKey: "rotated",
+        key: "rotated",
         size: original.bytes.byteLength,
       }),
     };
@@ -730,6 +1021,7 @@ describe("Verified deletion hints", () => {
     );
     expect(read.mock.lastCall?.[2]?.refresh).not.toBe(false);
     read.mockClear();
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([rotated]));
     await expect(graffiti.get(original.object.url, {})).resolves.toEqual({
       ...original.object,
       channels: [],
@@ -750,13 +1042,15 @@ describe("Verified deletion hints", () => {
 
     const replacement = (key: string) => ({
       messageId: key,
-      payload: inboxPayload(object, { storageBucketKey: key, size: bytes.length }),
+      payload: inboxPayload(object, { key, size: bytes.length }),
     });
-    // A miss on an unrelated key must not produce a second tombstone.
+    // This URL is already known to be deleted. A miss can repeat the
+    // tombstone, but it cannot make the replacement readable.
     read.mockRejectedValueOnce(new GraffitiErrorNotFound());
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement("unrelated")]));
     const missing = await collectDiscovery(graffiti.continueDiscover(gone.cursor));
-    expect(missing.entries).toEqual([]);
+    for (const entry of missing.entries)
+      expect(entry).toEqual({ object, tombstone: true });
 
     // A URL and an old cached value alone prove nothing about this key.
     read.mockResolvedValueOnce(new Uint8Array([0]));
@@ -900,7 +1194,7 @@ describe("Verified deletion hints", () => {
 
   test("a smaller budget still distinguishes a large object from a deleted one", async () => {
     const graffiti = new ValidationGraffiti();
-    const { object, objectBytes } = await graffiti.prepareForStorage<{}>(
+    const { object, recordBytes } = await graffiti.prepareForStorage<{}>(
       { value: { text: "x".repeat(64 * 1024) }, channels: [channel] },
       actor,
     );
@@ -908,12 +1202,12 @@ describe("Verified deletion hints", () => {
       messageId: "large",
       pinnedByMe: false,
       payload: inboxPayload(object, {
-        storageBucketKey: "key",
-        size: objectBytes.byteLength,
+        key: "key",
+        size: recordBytes.byteLength,
       }),
     };
     serveMessages(graffiti, [message]);
-    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(objectBytes);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(recordBytes);
     const first = await collectDiscovery(
       graffiti.discover([channel], {}, { maxSize: Infinity }),
     );
@@ -987,7 +1281,7 @@ describe("Verified deletion hints", () => {
     // Neither an empty poll nor a repeated hint should recheck the cache
     // or report another error before the retry is due.
     const attempts = read.mock.calls.length;
-    const lookup = vi.spyOn(graffiti.cache, "lookupUrl");
+    const lookup = vi.spyOn(graffiti.objectStorageKeys, "lookup");
     const idle = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
     expect(idle.entries).toEqual([]);
     graffiti.inboxes.query.mockReturnValueOnce(
@@ -1002,17 +1296,16 @@ describe("Verified deletion hints", () => {
     read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
     const deleted = await collectDiscovery(graffiti.continueDiscover(repeated.cursor));
     expect(deleted.entries).toEqual([{ tombstone: true, object: original.object }]);
-    // A fresh scan over the cached page need not reconstruct the deleted object.
-    const load = vi.spyOn(graffiti, "verifyAnnouncement");
-    load.mockClear();
+    // A fresh scan can check the original key again. It has no object to retract.
+    graffiti.inboxes.getMessage.mockClear();
     expect(
       (await collectDiscovery(graffiti.discover([channel], {}, { refresh: false })))
         .entries,
     ).toEqual([]);
-    expect(load).not.toHaveBeenCalled();
+    expect(graffiti.inboxes.getMessage).not.toHaveBeenCalled();
     // Losing evidence while a check is pending must expire the cursor,
     // not silently discard the deletion that this consumer still needs.
-    caches("verification-state").entries.clear();
+    caches("object-storage-keys").entries.clear();
     await expect(
       collectDiscovery(graffiti.continueDiscover(failed.cursor)),
     ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
@@ -1026,7 +1319,7 @@ describe("Verified deletion hints", () => {
       messageId: "masked",
       pinnedByMe: false,
       payload: inboxPayload(maskedObject, {
-        storageBucketKey: "original",
+        key: "original",
         size: original.bytes.byteLength,
       }),
     };
@@ -1072,7 +1365,7 @@ describe("Verified deletion hints", () => {
     read.mockRejectedValue(new GraffitiErrorNotFound());
     const other = {
       messageId: "other",
-      payload: inboxPayload(object, { storageBucketKey: "other", size: bytes.length }),
+      payload: inboxPayload(object, { key: "other", size: bytes.length }),
     };
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([other]));
     const waiting = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
@@ -1080,11 +1373,18 @@ describe("Verified deletion hints", () => {
     expect(waiting.entries).toEqual([]);
     expect(JSON.parse(waiting.cursor).hints).toEqual(JSON.parse(failed.cursor).hints);
 
-    // A fresh miss on the verified key settles the same question immediately.
+    // A resend can use the cached bytes while the deletion check is waiting.
     graffiti.inboxes.query.mockReturnValueOnce(
       inboxStream([{ ...message, messageId: "another-copy" }]),
     );
-    const deleted = await collectDiscovery(graffiti.continueDiscover(waiting.cursor));
+    const replay = await collectDiscovery(graffiti.continueDiscover(waiting.cursor));
+    expect(replay.entries).toEqual([{ object }]);
+    expect(JSON.parse(replay.cursor).hints).toEqual(JSON.parse(failed.cursor).hints);
+
+    // If the bucket actually returns a 404, it settles the question immediately.
+    vi.mocked(graffiti.buckets.get).mockRejectedValueOnce(new GraffitiErrorNotFound());
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([message]));
+    const deleted = await collectDiscovery(graffiti.continueDiscover(replay.cursor));
     expect(deleted.entries).toEqual([{ object, tombstone: true }]);
     expect(has).toHaveBeenCalledOnce();
     expect(JSON.parse(deleted.cursor).hints).toEqual([]);
@@ -1175,7 +1475,7 @@ describe("Verified deletion hints", () => {
       const { message, object, bytes } = await graffiti.announcement("old");
       const replacement = {
         messageId: "new",
-        payload: inboxPayload(object, { storageBucketKey: "new", size: bytes.length }),
+        payload: inboxPayload(object, { key: "new", size: bytes.length }),
       };
       serveMessages(graffiti, [message]);
       mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
@@ -1199,35 +1499,118 @@ describe("Verified deletion hints", () => {
     },
   );
 
-  test("a reused old key cannot keep a deleted object alive", async () => {
+  test.each(["delete", "refresh"])(
+    "%s cannot leave a stale cached key readable after a rotation",
+    async (operation) => {
+      const graffiti = new ValidationGraffiti();
+      const { object, message, bytes } = await graffiti.announcement("old");
+      serveMessages(graffiti, [message]);
+      mockSession(graffiti);
+      const session = { actor };
+      const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+      await graffiti.get(object.url, {}, session);
+
+      // The inbox now returns only the new key. Both keys have cached bytes.
+      const replacement = {
+        messageId: "replacement",
+        payload: inboxPayload(object, { key: "new", size: bytes.length }),
+      };
+      graffiti.inboxes.query.mockImplementation(() => inboxStream([replacement]));
+      const refresh = () => graffiti.get(object.url, {}, { session, refresh: true });
+      await refresh();
+      vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+      read.mockImplementation(async (_, key) => {
+        if (operation === "delete" && key === "new") return bytes;
+        throw new GraffitiErrorNotFound();
+      });
+      if (operation === "delete") {
+        const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
+        vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+        await expect(graffiti.delete(object.url, session)).resolves.toEqual(object);
+        expect(remove).toHaveBeenCalledExactlyOnceWith(
+          bucketEndpoint,
+          "new",
+          "session-token",
+        );
+        read.mockRejectedValue(new GraffitiErrorNotFound());
+      } else {
+        await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      }
+      await expect(graffiti.get(object.url, {}, session)).rejects.toBeInstanceOf(
+        GraffitiErrorNotFound,
+      );
+    },
+  );
+
+  test("after a miss, stale cached copies do not stop a URL lookup finding a replacement", async () => {
     const graffiti = new ValidationGraffiti();
-    const { object, message, bytes } = await graffiti.announcement("old");
+    const { object, message, bytes } = await graffiti.announcement("first");
     serveMessages(graffiti, [message]);
     const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
-    const first = await collectDiscovery(graffiti.discover([channel], {}));
-    const replacement = {
-      messageId: "replacement",
-      payload: inboxPayload(object, { storageBucketKey: "new", size: bytes.length }),
-    };
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
-    const rotated = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    const rotated = (key: string) => ({
+      messageId: key,
+      payload: inboxPayload(object, { key, size: bytes.length }),
+    });
+    const visible = await graffiti.get(object.url, {});
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([rotated("second")]));
+    await graffiti.get(object.url, {}, { refresh: true });
 
-    // The bucket has reused the old key for a different object.
-    const unrelated = await graffiti.announcement("unrelated");
+    // The preferred key misses. The bucket still has cached bytes for the
+    // first one, but the only live location is in a new announcement.
+    vi.mocked(graffiti.buckets.get).mockRejectedValueOnce(new GraffitiErrorNotFound());
     vi.spyOn(graffiti.buckets, "has").mockImplementation(
-      async (_, key) => key === "old",
+      async (_, key) => key === "third",
     );
     read.mockImplementation(async (_, key) => {
-      if (key === "old") return unrelated.bytes;
+      if (key === "third") return bytes;
       throw new GraffitiErrorNotFound();
     });
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
-    const deleted = await collectDiscovery(graffiti.continueDiscover(rotated.cursor));
-    expect(deleted.entries).toEqual([{ object, tombstone: true }]);
-    await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
-      GraffitiErrorNotFound,
-    );
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([rotated("second")]));
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([rotated("third")]));
+    await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
   });
+
+  test.each(["hint", "miss", "both"])(
+    "a reused old key cannot keep a deleted object alive (%s)",
+    async (evidence) => {
+      const graffiti = new ValidationGraffiti();
+      const { object, message, bytes } = await graffiti.announcement("old");
+      serveMessages(graffiti, [message]);
+      const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+      const first = await collectDiscovery(graffiti.discover([channel], {}));
+      const replacement = {
+        messageId: "replacement",
+        payload: inboxPayload(object, { key: "new", size: bytes.length }),
+      };
+      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
+      const rotated = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+
+      // The bucket has reused the old key for a different object.
+      const unrelated = await graffiti.announcement("unrelated");
+      vi.spyOn(graffiti.buckets, "has").mockImplementation(
+        async (_, key) => key === "old",
+      );
+      read.mockImplementation(async (_, key) => {
+        if (key === "old") return unrelated.bytes;
+        throw new GraffitiErrorNotFound();
+      });
+      if (evidence !== "hint")
+        vi.mocked(graffiti.buckets.get).mockRejectedValueOnce(
+          new GraffitiErrorNotFound(),
+        );
+      graffiti.inboxes.query.mockReturnValueOnce(
+        inboxStream([
+          ...(evidence === "hint" ? [] : [replacement]),
+          ...(evidence === "miss" ? [] : [hint(message)]),
+        ]),
+      );
+      const deleted = await collectDiscovery(graffiti.continueDiscover(rotated.cursor));
+      expect(deleted.entries).toEqual([{ object, tombstone: true }]);
+      await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
+        GraffitiErrorNotFound,
+      );
+    },
+  );
 
   test("a live key still counts when the query filters out the object", async () => {
     const graffiti = new ValidationGraffiti();
@@ -1237,7 +1620,7 @@ describe("Verified deletion hints", () => {
     const { cursor } = await collectDiscovery(graffiti.discover([channel], {}));
     const replacement = {
       messageId: "new",
-      payload: inboxPayload(object, { storageBucketKey: "new", size: bytes.length }),
+      payload: inboxPayload(object, { key: "new", size: bytes.length }),
     };
     graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
     await collectDiscovery(graffiti.continueDiscover(cursor));
@@ -1256,12 +1639,13 @@ describe("Verified deletion hints", () => {
     );
     expect(filtered.entries).toEqual([]);
 
-    // A later lookup can still use the original without rediscovering it.
-    graffiti.inboxes.query.mockImplementation(() => inboxStream([]));
+    // When the inbox returns the original, its verified bytes can be reused.
+    read.mockClear();
     await expect(graffiti.get(object.url, {})).resolves.toEqual({
       ...object,
       channels: [],
     });
+    expect(read).not.toHaveBeenCalled();
   });
 
   test("holds an early hint through validation and keeps a rotated storage key", async () => {
@@ -1276,7 +1660,7 @@ describe("Verified deletion hints", () => {
       ...original.message,
       messageId: "rotated",
       payload: inboxPayload(original.object, {
-        storageBucketKey: "rotated",
+        key: "rotated",
         size: original.bytes.byteLength,
       }),
     };
@@ -1307,7 +1691,7 @@ describe("Verified deletion hints", () => {
         ...original.message,
         messageId: "rotated",
         payload: inboxPayload(original.object, {
-          storageBucketKey: "rotated",
+          key: "rotated",
           size: original.bytes.byteLength,
         }),
       };
@@ -1326,10 +1710,15 @@ describe("Verified deletion hints", () => {
         if (key === "original") throw new GraffitiErrorNotFound("Old key gone");
         return original.bytes;
       });
+      const has = vi.spyOn(graffiti.buckets, "has");
+      read.mockClear();
       const visible = { ...original.object, channels: [] };
       expect(
         await graffiti.get<{}>(original.object.url, {}, { refresh: true }),
       ).toEqual(visible);
+      // A fresh read of the surviving copy is already proof it still exists.
+      expect(has).not.toHaveBeenCalled();
+      expect(read.mock.calls.filter(([, key]) => key === "rotated")).toHaveLength(1);
       expect(await graffiti.get<{}>(original.object.url, {})).toEqual(visible);
     },
   );
@@ -1346,7 +1735,7 @@ describe("Verified deletion hints", () => {
 
       const replacement = {
         messageId: "replacement",
-        payload: inboxPayload(object, { storageBucketKey: "new", size: bytes.length }),
+        payload: inboxPayload(object, { key: "new", size: bytes.length }),
       };
       graffiti.inboxes.query.mockReturnValueOnce(inboxStream([message, replacement]));
       read.mockImplementation(async (_, key) => {
@@ -1358,28 +1747,252 @@ describe("Verified deletion hints", () => {
       });
 
       await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
-      // Subsequent lookups use the replacement directly.
-      graffiti.inboxes.query.mockClear();
+      graffiti.inboxes.query.mockImplementation(() => inboxStream([replacement]));
       await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
-      expect(graffiti.inboxes.query).not.toHaveBeenCalled();
+      expect(graffiti.inboxes.getMessage).not.toHaveBeenCalled();
     },
   );
+
+  test("a fresh verification can establish the same key again after a miss", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("old");
+    serveMessages(graffiti, [message]);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const refresh = () => graffiti.get(object.url, {}, { refresh: true });
+    const visible = await graffiti.get(object.url, {});
+
+    read.mockRejectedValue(new GraffitiErrorNotFound());
+    await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    // A fresh inbox scan sees the old announcement again. Its key now
+    // works, but retained bytes alone cannot establish that.
+    read.mockClear().mockResolvedValue(bytes);
+    await expect(refresh()).resolves.toEqual(visible);
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      bucketEndpoint,
+      "old",
+      expect.objectContaining({ refresh: true }),
+    );
+  });
 
   test("a refresh can confirm deletion when only the hint remains in the inbox", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
     serveMessages(graffiti, [message]);
-    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     await graffiti.get(object.url, {});
 
-    graffiti.inboxes.query.mockImplementation(() => inboxStream([hint(message)]));
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
     vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+    read.mockRejectedValue(new GraffitiErrorNotFound());
     await expect(
       graffiti.get(object.url, {}, { refresh: true }),
     ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
     await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
     );
+    // A later refresh that encounters the original announcement checks
+    // the bucket again. The local copy is only useful for a tombstone.
+    read.mockClear();
+    await expect(
+      graffiti.get(object.url, {}, { refresh: true }),
+    ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    expect(read).toHaveBeenCalledWith(
+      bucketEndpoint,
+      "original",
+      expect.objectContaining({ refresh: true }),
+    );
+  });
+
+  test("a refresh can verify a surviving key without using a saved message for get", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("live");
+    serveMessages(graffiti, [message]);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const publicView = await graffiti.get(object.url, {});
+    const newer = {
+      messageId: "newer",
+      payload: inboxPayload(object, { key: "gone", size: bytes.length }),
+    };
+    graffiti.inboxes.query.mockImplementation(() => inboxStream([newer]));
+    const refresh = () => graffiti.get(object.url, {}, { refresh: true });
+    await refresh();
+
+    // An inbox can replay a prior result along with a missing key.
+    read.mockClear().mockImplementation(async (_, key) => {
+      if (key === "gone") throw new GraffitiErrorNotFound();
+      return bytes;
+    });
+    graffiti.inboxes.query.mockImplementation(() => inboxStream([message, newer]));
+    await expect(refresh()).resolves.toEqual(publicView);
+    expect(graffiti.inboxes.getMessage).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledWith(
+      bucketEndpoint,
+      "live",
+      expect.objectContaining({ refresh: true }),
+    );
+    read.mockClear();
+    await expect(graffiti.get(object.url, {})).resolves.toEqual(publicView);
+    // Only the retired key needs a fresh check when the inbox replays it.
+    expect(read.mock.calls.some(([, key]) => key === "live")).toBe(false);
+  });
+
+  test("a refresh invalidates a missing key even when the original message was evicted", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    serveMessages(graffiti, [message]);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    await graffiti.get(object.url, {});
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    graffiti.inboxes.getMessage.mockResolvedValueOnce(undefined);
+    vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
+    read.mockRejectedValue(new GraffitiErrorNotFound());
+    await expect(
+      graffiti.get(object.url, {}, { refresh: true }),
+    ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    // Even if the original message becomes available again, cached bytes
+    // cannot establish that the deleted key is live.
+    read.mockClear();
+    await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
+      GraffitiErrorNotFound,
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test("discovery verifies a fallback key with one bounded read", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    serveMessages(graffiti, [message]);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+    const replacement = {
+      messageId: "replacement",
+      payload: inboxPayload(object, { key: "replacement", size: bytes.byteLength }),
+    };
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
+    const second = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    const has = vi
+      .spyOn(graffiti.buckets, "has")
+      .mockImplementation(async (_, key) => key === "original");
+    read.mockClear().mockImplementation(async (_, key) => {
+      if (key === "original") return bytes;
+      throw new GraffitiErrorNotFound();
+    });
+    const result = await collectDiscovery(graffiti.continueDiscover(second.cursor));
+    expect(result.entries).toEqual([]);
+    expect(has).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "replacement");
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      bucketEndpoint,
+      "original",
+      expect.objectContaining({ maxBytes: bytes.length, refresh: true }),
+    );
+  });
+
+  test.each(["discover", "get"])(
+    "a deletion hint cannot trigger an oversized fallback download (%s)",
+    async (method) => {
+      const graffiti = new ValidationGraffiti();
+      const { object, recordBytes } = await graffiti.prepareForStorage<{}>(
+        {
+          channels: [channel],
+          value: { data: new Blob([new Uint8Array(1024 * 1024)]) },
+        },
+        actor,
+      );
+      const original = {
+        messageId: "original",
+        payload: inboxPayload(object, { key: "original", size: recordBytes.length }),
+      };
+      const replacement = {
+        messageId: "replacement",
+        payload: inboxPayload(object, { key: "replacement", size: recordBytes.length }),
+      };
+      serveMessages(graffiti, [original]);
+      const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(recordBytes);
+      const first = await collectDiscovery(
+        graffiti.discover([channel], {}, { maxSize: Infinity }),
+      );
+      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
+      const second = await collectDiscovery(
+        graffiti.continueDiscover(first.cursor, { maxSize: Infinity }),
+      );
+      vi.spyOn(graffiti.buckets, "has").mockImplementation(
+        async (_, key) => key === "original",
+      );
+      read.mockClear().mockImplementation(async (_, key) => {
+        if (key === "original") return recordBytes;
+        throw new GraffitiErrorNotFound();
+      });
+      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(original)]));
+      if (method === "discover") {
+        const result = await collectDiscovery(
+          graffiti.continueDiscover(second.cursor, { maxSize: 256 }),
+        );
+        expect(result.entries).toEqual([]);
+      } else {
+        await expect(
+          graffiti.get(object.url, {}, { maxSize: 256, refresh: true }),
+        ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      }
+      expect(read).not.toHaveBeenCalled();
+      // The smaller read left the rotation unresolved. A larger read
+      // can verify the original when its announcement is available again.
+      graffiti.inboxes.query.mockReturnValueOnce(
+        inboxStream([hint(original), original]),
+      );
+      expect(
+        (await graffiti.get(object.url, {}, { maxSize: Infinity, refresh: true })).url,
+      ).toBe(object.url);
+    },
+  );
+
+  test("rotation still works when the replacement announcement arrived first", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("old");
+    const replacement = {
+      messageId: "replacement",
+      payload: inboxPayload(object, { key: "new", size: bytes.length }),
+    };
+    serveMessages(graffiti, [message, replacement]);
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const refresh = () => graffiti.get(object.url, {}, { refresh: true });
+
+    // Both keys work during the overlap. The client happens to see the old key last.
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
+    const visible = await refresh();
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([message]));
+    await refresh();
+
+    // A hint can prompt a check of both keys. It cannot supply the
+    // reader's announcement, even when the replacement still exists.
+    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint(message)]));
+    vi.spyOn(graffiti.buckets, "has").mockImplementation(
+      async (_, key) => key === "new",
+    );
+    read.mockImplementation(async (_, key) => {
+      if (key === "old") throw new GraffitiErrorNotFound();
+      return bytes;
+    });
+    read.mockClear();
+    await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    expect(read).toHaveBeenCalledWith(
+      bucketEndpoint,
+      "new",
+      expect.objectContaining({ refresh: true }),
+    );
+    expect(read.mock.calls.filter(([, key]) => key === "new")).toHaveLength(1);
+
+    // When both announcements reappear, the old key is still gone.
+    read.mockClear();
+    await expect(refresh()).resolves.toEqual(visible);
+    expect(read).toHaveBeenCalledWith(
+      bucketEndpoint,
+      "new",
+      expect.objectContaining({ refresh: true }),
+    );
+    read.mockClear();
+    await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
+    expect(read.mock.calls.some(([, key]) => key === "new")).toBe(false);
   });
 
   test("a URL refresh can find the replacement in a later inbox", async () => {
@@ -1392,7 +2005,7 @@ describe("Verified deletion hints", () => {
     const replacement = {
       ...message,
       messageId: "replacement",
-      payload: inboxPayload(object, { storageBucketKey: "new", size: bytes.length }),
+      payload: inboxPayload(object, { key: "new", size: bytes.length }),
     };
     graffiti.inboxes.query.mockImplementation((endpoint) =>
       inboxStream([endpoint === other ? replacement : message]),
@@ -1406,7 +2019,8 @@ describe("Verified deletion hints", () => {
     );
     read.mockClear();
     await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
-    expect(read).not.toHaveBeenCalled();
+    // The stale announcement can cost a lookup, but the live copy can use cached bytes.
+    expect(read.mock.calls.some(([, key]) => key === "new")).toBe(false);
   });
 
   test("an unverified 404 needs neither a retry nor a tombstone", async () => {
@@ -1424,10 +2038,118 @@ describe("Verified deletion hints", () => {
     expect(
       (await collectDiscovery(graffiti.continueDiscover(first.cursor))).entries,
     ).toEqual([]);
-    expect((await collectDiscovery(graffiti.discover([channel], {}))).entries).toEqual(
-      [],
+    expect(read).toHaveBeenCalledOnce();
+
+    // A fresh lookup can find an upload that was unavailable on the first read.
+    read.mockResolvedValue(original.bytes);
+    await expect(
+      graffiti.get(original.object.url, {}, { refresh: true }),
+    ).resolves.toEqual({
+      ...original.object,
+      channels: [],
+    });
+  });
+
+  test("invented keys and hints cannot expire a cursor or request old message bodies", async () => {
+    const graffiti = new ValidationGraffiti();
+    const post = await graffiti.announcement("original");
+    const unseen = await graffiti.announcement("unseen");
+    const next = await graffiti.announcement("next");
+    serveMessages(graffiti, [post.message]);
+    mockBucketDownloads(graffiti.buckets).mockImplementation(async (_, key) => {
+      if (key === "original") return post.bytes;
+      if (key === "next") return next.bytes;
+      throw new GraffitiErrorNotFound();
+    });
+    const initial = await collectDiscovery(graffiti.discover([channel], {}));
+    const fake = {
+      messageId: "forged",
+      payload: inboxPayload(post.object, { key: "invented", size: post.bytes.length }),
+    };
+    graffiti.inboxes.getMessage.mockResolvedValue(undefined);
+    graffiti.inboxes.query.mockReturnValueOnce(
+      inboxStream([
+        fake,
+        hint(unseen.message),
+        { ...hint(post.message), messageId: "false-hint" },
+        next.message,
+      ]),
     );
-    expect(read).toHaveBeenCalledTimes(1);
+    const result = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
+    expect(result.entries).toEqual([{ object: next.object }]);
+    expect(graffiti.inboxes.getMessage).not.toHaveBeenCalled();
+    expect(
+      (await collectDiscovery(graffiti.continueDiscover(result.cursor))).entries,
+    ).toEqual([]);
+  });
+
+  test("each cursor can retract a post when two bucket reads observe its loss together", async () => {
+    const graffiti = new ValidationGraffiti();
+    const post = await graffiti.announcement("original");
+    serveMessages(graffiti, [post.message]);
+    const bucket = vi.spyOn(graffiti.buckets, "get").mockResolvedValue(post.bytes);
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+    const second = await collectDiscovery(
+      graffiti.discover([channel], { required: ["value"] }),
+    );
+    const waiting = Promise.withResolvers<void>();
+    let reads = 0;
+    async function miss(): Promise<never> {
+      if (++reads === 2) waiting.resolve();
+      await waiting.promise;
+      throw new GraffitiErrorNotFound();
+    }
+    bucket.mockImplementationOnce(miss).mockImplementationOnce(miss);
+    graffiti.inboxes.query.mockImplementation(() =>
+      inboxStream([{ ...post.message, messageId: "resend" }]),
+    );
+    const results = await Promise.all(
+      [first, second].map(({ cursor }) =>
+        collectDiscovery(graffiti.continueDiscover(cursor)),
+      ),
+    );
+    for (const result of results)
+      expect(result.entries).toEqual([{ object: post.object, tombstone: true }]);
+  });
+
+  test("a replacement can finish verifying while another reader forgets the old key", async () => {
+    mockCacheStorage();
+    const reader = new ValidationGraffiti();
+    const { object, message, bytes } = await reader.announcement("old");
+    serveMessages(reader, [message]);
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Uint8Array>();
+    const read = mockBucketDownloads(reader.buckets).mockResolvedValue(bytes);
+    const initial = await collectDiscovery(reader.discover([channel], {}));
+
+    const replacement = {
+      messageId: "replacement",
+      payload: inboxPayload(object, { key: "new", size: bytes.byteLength }),
+    };
+    reader.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
+    read.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const rotated = collectDiscovery(reader.continueDiscover(initial.cursor));
+    await started.promise;
+
+    try {
+      // Another tab sees only the old announcement and learns its key is gone.
+      const other = new ValidationGraffiti();
+      serveMessages(other, [message]);
+      mockBucketDownloads(other.buckets).mockRejectedValue(new GraffitiErrorNotFound());
+      await expect(other.get(object.url, {}, { refresh: true })).rejects.toBeInstanceOf(
+        GraffitiErrorNotFound,
+      );
+    } finally {
+      pending.resolve(bytes);
+    }
+
+    expect((await rotated).entries).toEqual([{ object }]);
+    expect(
+      (await reader.objectStorageKeys.lookup(object.url)).storageReferences,
+    ).toEqual([{ key: "new", size: bytes.byteLength }]);
   });
 
   test("keeps a new key verified by another discovery while a deletion check waits", async () => {
@@ -1442,7 +2164,7 @@ describe("Verified deletion hints", () => {
       ...original.message,
       messageId: "rotated",
       payload: inboxPayload(original.object, {
-        storageBucketKey: "rotated",
+        key: "rotated",
         size: original.bytes.byteLength,
       }),
     };
@@ -1484,7 +2206,7 @@ describe("Verified deletion hints", () => {
       ...original.message,
       messageId: "rotated",
       payload: inboxPayload(original.object, {
-        storageBucketKey: "rotated",
+        key: "rotated",
         size: original.bytes.byteLength,
       }),
     };

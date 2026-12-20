@@ -1,0 +1,695 @@
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
+import {
+  GraffitiErrorCursorExpired,
+  GraffitiErrorNotFound,
+} from "@graffiti-garden/api";
+import { mockCacheStorage } from "../../../0-shared/tests/mock-cache-storage.js";
+import { decentralizedSharedInbox as shared } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+import { Protocol } from "../../index.js";
+import { OutboxStore } from "../../src/outbox/store.js";
+import { collectDiscovery } from "../announcements/discovery-fixture.js";
+import { createGraffiti, useProtocolTestEnvironment } from "../environment.js";
+
+const { sessions } = useProtocolTestEnvironment();
+
+beforeEach(() => {
+  mockCacheStorage();
+});
+afterEach(() => vi.unstubAllGlobals());
+
+const draft = () => ({ value: { text: "hello" }, channels: [crypto.randomUUID()] });
+
+// A second device sees the same servers but has no access to this outbox.
+function otherDevice() {
+  const open = vi.spyOn(OutboxStore, "open").mockResolvedValueOnce(undefined);
+  try {
+    return createGraffiti();
+  } finally {
+    open.mockRestore();
+  }
+}
+
+async function setup(gracePeriod = 60_000) {
+  const client = () =>
+    new Protocol({
+      defaultInboxEndpoints: [shared],
+      gracePeriod,
+    });
+  const store = await OutboxStore.open();
+  if (!store) throw new Error("Test storage is unavailable");
+  const waitForRetry = (url: string) =>
+    vi.waitFor(
+      async () => {
+        expect((await store.get(url))?.retryAt).toBeDefined();
+      },
+      { timeout: 4000 },
+    );
+  return { author: sessions[0], writer: client(), client, store, waitForRetry };
+}
+
+test("the default client saves locally and starts delivery without a grace period", async () => {
+  const author = sessions[0];
+  const client = new Protocol({ defaultInboxEndpoints: [shared] });
+  const store = await OutboxStore.open();
+  const gate = Promise.withResolvers<void>();
+  const upload = client.buckets.put.bind(client.buckets);
+  const put = vi
+    .spyOn(client.buckets, "put")
+    .mockImplementationOnce(async (...args) => {
+      await gate.promise;
+      await upload(...args);
+    });
+  const object = await client.post(draft(), author);
+  try {
+    expect((await store?.get(object.url))?.due).toBeLessThanOrEqual(Date.now());
+    await vi.waitFor(() => expect(put).toHaveBeenCalledOnce());
+    expect(await createGraffiti().get(object, {}, author)).toEqual(object);
+  } finally {
+    gate.resolve();
+    await client.flush(object.url, author);
+  }
+  expect(await otherDevice().get(object, {}, author)).toEqual(object);
+});
+
+test.each(["cache unavailable", "locks unavailable", "storage denied"])(
+  "without persistent storage, post and delete await delivery (%s)",
+  async (reason) => {
+    if (reason === "cache unavailable") vi.stubGlobal("caches", undefined);
+    else if (reason === "locks unavailable") vi.stubGlobal("navigator", {});
+    else
+      vi.stubGlobal("caches", {
+        open: async () => {
+          throw new DOMException("Denied", "SecurityError");
+        },
+      });
+
+    const writer = new Protocol({ defaultInboxEndpoints: [shared] });
+    const author = sessions[0];
+    const put = vi.spyOn(writer.buckets, "put");
+    const remove = vi.spyOn(writer.buckets, "delete");
+    const object = await writer.post(draft(), author);
+    expect(put).toHaveBeenCalledOnce();
+    const reader = createGraffiti();
+    expect(await reader.get(object, {}, author)).toEqual(object);
+    expect(await writer.delete(object, author)).toEqual(object);
+    expect(remove).toHaveBeenCalledOnce();
+    await writer.flush(object.url, author);
+    await expect(
+      reader.get(object, {}, { session: author, refresh: true }),
+    ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  },
+);
+
+test("losing the outbox alone expires only cursors that depend on a local change", async () => {
+  const { writer, author } = await setup();
+  const unrelated = await writer.discover([crypto.randomUUID()], {}).next();
+  const post = await writer.post(draft(), author);
+  const stream = writer.discover(post.channels, {});
+  expect((await stream.next()).value).toEqual({ object: post });
+  const related = await stream.next();
+  if (!unrelated.done || !related.done) throw new Error("Expected cursors");
+
+  // Keep the inbox's own history, which a continuation independently needs.
+  const other = otherDevice();
+  expect((await other.continueDiscover(unrelated.value.cursor).next()).done).toBe(true);
+  await expect(
+    other.continueDiscover(related.value.cursor).next(),
+  ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+  await writer.delete(post, author);
+});
+
+test("after losing all browser storage, a fresh discovery recovers published posts", async () => {
+  const { writer, author } = await setup();
+  const post = await writer.post(draft(), author);
+  await writer.flush(post.url, author);
+  const stream = writer.discover(post.channels, {});
+  expect((await stream.next()).value).toEqual({ object: post });
+  const end = await stream.next();
+  if (!end.done) throw new Error("Expected a cursor");
+
+  vi.stubGlobal("caches", undefined);
+  const other = createGraffiti();
+  await expect(other.continueDiscover(end.value.cursor).next()).rejects.toBeInstanceOf(
+    GraffitiErrorCursorExpired,
+  );
+  expect(await Array.fromAsync(other.discover(post.channels, {}))).toEqual([
+    { object: post },
+  ]);
+});
+
+test("continuing discovery cannot resurrect a delivered post deleted on another device", async () => {
+  const { writer, author } = await setup();
+  const object = draft();
+  const first = await collectDiscovery(writer.discover(object.channels, {}));
+  const post = await writer.post(object, author);
+  await writer.flush(post.url, author);
+  await otherDevice().delete(post, author);
+
+  const { entries } = await collectDiscovery(writer.continueDiscover(first.cursor));
+  for (const entry of entries) expect(entry).toMatchObject({ tombstone: true });
+});
+
+test("an object seen while pending can be retracted after deletion on another device", async () => {
+  const { writer, author } = await setup();
+  const post = await writer.post(draft(), author);
+  const first = await collectDiscovery(writer.discover(post.channels, {}));
+  expect(first.entries).toEqual([{ object: post }]);
+  await writer.flush(post.url, author);
+  await otherDevice().delete(post, author);
+  try {
+    const next = await collectDiscovery(writer.continueDiscover(first.cursor));
+    expect(next.entries).toContainEqual({ object: post, tombstone: true });
+  } catch (error) {
+    if (!(error instanceof GraffitiErrorCursorExpired)) throw error;
+  }
+});
+
+test("a post delivered just after the inbox poll can be confirmed on the next poll", async () => {
+  const { writer, author } = await setup();
+  const post = await writer.post(draft(), author);
+  const first = await collectDiscovery(writer.discover(post.channels, {}));
+  expect(first.entries).toEqual([{ object: post }]);
+
+  // The inbox has already answered, but we haven't saved the cursor yet.
+  const query = writer.inboxes.query.bind(writer.inboxes);
+  vi.spyOn(writer.inboxes, "query").mockImplementationOnce(async function* (...args) {
+    const end = yield* query(...args);
+    await writer.flush(post.url, author);
+    return end;
+  });
+  const next = await collectDiscovery(writer.continueDiscover(first.cursor));
+  expect(next.entries).toEqual([]);
+  const confirmed = await collectDiscovery(writer.continueDiscover(next.cursor));
+  expect(confirmed.entries).toEqual([]);
+});
+
+test("a failed inbox poll can still confirm a pending post on the next poll", async () => {
+  const { writer, author } = await setup();
+  const post = await writer.post(draft(), author);
+  const first = await collectDiscovery(writer.discover(post.channels, {}));
+  expect(first.entries).toEqual([{ object: post }]);
+  await writer.flush(post.url, author);
+
+  const offline = new Error("Inbox offline");
+  vi.spyOn(writer.inboxes, "query").mockImplementationOnce(() => {
+    throw offline;
+  });
+  const next = await collectDiscovery(writer.continueDiscover(first.cursor));
+  expect(next.entries).toEqual([{ error: offline, origin: shared }]);
+  const confirmed = await collectDiscovery(writer.continueDiscover(next.cursor));
+  expect(confirmed.entries).toEqual([]);
+});
+
+test("a local post is visible across tabs and can be cancelled without sending it", async () => {
+  const { author, writer, client } = await setup();
+  const put = vi.spyOn(writer.buckets, "put");
+  const send = vi.spyOn(writer.inboxes, "send");
+  const post = await writer.post(draft(), author);
+  const other = client();
+  expect(await other.get(post, {}, author)).toEqual(post);
+  const stream = writer.discover(post.channels, {}, author);
+  expect(await stream.next()).toMatchObject({ value: { object: post } });
+  const end = await stream.next();
+  if (!end.done) throw new Error("Expected a cursor");
+
+  await other.delete(post, author);
+  await writer.flush(post.url, author);
+  expect(put).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  const changes = writer.continueDiscover(end.value.cursor, author);
+  expect(await Array.fromAsync(changes)).toEqual([{ object: post, tombstone: true }]);
+});
+
+test("the grace period delays new posts but lets deletions through", async () => {
+  const { writer, author } = await setup(60_000);
+  const reader = otherDevice();
+  const read = (url: string) => reader.get(url, {}, { session: author, refresh: true });
+
+  const published = await writer.post(draft(), author);
+  await writer.flush(published.url, author);
+  expect(await read(published.url)).toEqual(published);
+
+  const pending = await writer.post(draft(), author);
+  try {
+    await writer.delete(published, author);
+    await vi.waitFor(
+      () => expect(read(published.url)).rejects.toBeInstanceOf(GraffitiErrorNotFound),
+      { timeout: 4000 },
+    );
+    await expect(read(pending.url)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  } finally {
+    await writer.delete(pending, author);
+  }
+});
+
+test("a failed local save cannot start publication", async () => {
+  const { writer, author } = await setup(0);
+  const save = vi
+    .spyOn(OutboxStore.prototype, "put")
+    .mockRejectedValueOnce(new Error("No space"));
+  onTestFinished(() => save.mockRestore());
+  const put = vi.spyOn(writer.buckets, "put");
+  await expect(writer.post(draft(), author)).rejects.toThrow("No space");
+  expect(put).not.toHaveBeenCalled();
+});
+
+test("if saving upload progress fails, flush rolls back before announcing", async () => {
+  const { writer, author, store } = await setup();
+  const post = await writer.post(draft(), author);
+  const checkpoint = vi
+    .spyOn(OutboxStore.prototype, "update")
+    .mockRejectedValueOnce(new Error("No space"));
+  onTestFinished(() => checkpoint.mockRestore());
+  const send = vi.spyOn(writer.inboxes, "send");
+  const remove = vi.spyOn(writer.buckets, "delete");
+  await expect(writer.flush(post.url, author)).rejects.toThrow("No space");
+  expect(send).not.toHaveBeenCalled();
+  expect(remove).toHaveBeenCalledOnce();
+  expect(await store.get(post.url)).toBeUndefined();
+});
+
+test("a delete in another tab waits for an in-flight post, then removes it", async () => {
+  const { writer, author, client } = await setup();
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const put = writer.buckets.put.bind(writer.buckets);
+  vi.spyOn(writer.buckets, "put").mockImplementationOnce(async (...args) => {
+    started.resolve();
+    await gate.promise;
+    await put(...args);
+  });
+  const post = await writer.post(draft(), author);
+  const other = client();
+  const publishing = writer.flush(post.url, author);
+  await started.promise;
+  const deleting = other.delete(post, author);
+  gate.resolve();
+  await publishing;
+  expect(await deleting).toEqual(post);
+  await other.flush(post.url, author);
+  await expect(
+    createGraffiti().get(post, {}, { session: author, refresh: true }),
+  ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+});
+
+test("two simultaneous flushes publish once and wait for the bucket", async () => {
+  const { author, writer, client } = await setup();
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const put = writer.buckets.put.bind(writer.buckets);
+  vi.spyOn(writer.buckets, "put").mockImplementationOnce(async (...args) => {
+    started.resolve();
+    await gate.promise;
+    await put(...args);
+  });
+  const other = client();
+  const secondPut = vi.spyOn(other.buckets, "put");
+  const send = vi.spyOn(writer.inboxes, "send");
+  const post = await writer.post(draft(), author);
+  const first = writer.flush(post.url, author);
+  await started.promise;
+  const second = other.flush(post.url, author);
+  expect(send).not.toHaveBeenCalled();
+  gate.resolve();
+  await Promise.all([first, second]);
+  expect(secondPut).not.toHaveBeenCalled();
+  expect(await createGraffiti().get(post, {}, author)).toEqual(post);
+});
+
+test("reopening a client resumes overdue writes without a read or an explicit flush", async () => {
+  const { author, writer, client, store } = await setup();
+  const post = await writer.post(draft(), author);
+  const pending = await store.get(post.url);
+  if (!pending) throw new Error("Missing post");
+  await store.update({ ...pending, due: 0 });
+  client();
+  await vi.waitFor(async () => expect(await store.get(post.url)).toBeUndefined(), {
+    timeout: 4000,
+  });
+  expect(await createGraffiti().get(post, {}, author)).toEqual(post);
+});
+
+test("a lost PUT reply retries under the same key", async () => {
+  const { writer, client, author, waitForRetry } = await setup(0);
+  const put = writer.buckets.put.bind(writer.buckets);
+  const first = vi
+    .spyOn(writer.buckets, "put")
+    .mockImplementationOnce(async (...args) => {
+      await put(...args);
+      throw new Error("Lost reply");
+    });
+  const post = await writer.post(draft(), author);
+  await waitForRetry(post.url);
+  const next = client();
+  const retry = vi.spyOn(next.buckets, "put");
+  await next.flush(post.url, author);
+  expect(retry.mock.calls).toEqual(first.mock.calls);
+  expect(await createGraffiti().get(post, {}, author)).toEqual(post);
+});
+
+test.each(["retry", "cancel", "deleted elsewhere"])(
+  "after publication succeeds but removing the queued entry fails, %s",
+  async (action) => {
+    const { writer, client, author, waitForRetry } = await setup(0);
+    const remove = vi
+      .spyOn(OutboxStore.prototype, "remove")
+      .mockRejectedValueOnce(new Error("Page closed"));
+    onTestFinished(() => remove.mockRestore());
+    const post = await writer.post(draft(), author);
+    await waitForRetry(post.url);
+    const remote = otherDevice();
+    expect(await remote.get(post, {}, author)).toEqual(post);
+    const next = client();
+    const put = vi.spyOn(next.buckets, "put");
+    if (action === "deleted elsewhere") {
+      await remote.delete(post, author);
+      await remote.flush(post.url, author);
+      await expect(next.flush(post.url, author)).rejects.toBeInstanceOf(
+        GraffitiErrorNotFound,
+      );
+    } else {
+      if (action === "cancel") await next.delete(post, author);
+      await next.flush(post.url, author);
+    }
+    expect(put).not.toHaveBeenCalled();
+    const read = remote.get(post, {}, { refresh: true, session: author });
+    if (action === "retry") await expect(read).resolves.toEqual(post);
+    else await expect(read).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  },
+);
+
+test.each([false, true])(
+  "cancel an upload missing from the author's inbox (key reused: %s)",
+  async (reused) => {
+    const { writer, client, author, waitForRetry } = await setup(0);
+    const put = vi.spyOn(writer.buckets, "put");
+    vi.spyOn(writer.inboxes, "send").mockRejectedValueOnce(
+      new GraffitiErrorNotFound("Author inbox offline"),
+    );
+    const post = await writer.post(draft(), author);
+    await waitForRetry(post.url);
+    const [serviceEndpoint, key, bytes, token] = put.mock.calls[0];
+    const replacement = new Uint8Array(bytes.byteLength).fill(7);
+    if (reused) await writer.buckets.put(serviceEndpoint, key, replacement, token);
+    const next = client();
+    await next.delete(post, author);
+    await next.flush(post.url, author);
+    const read = writer.buckets.get(serviceEndpoint, key);
+    if (reused) await expect(read).resolves.toEqual(replacement);
+    else await expect(read).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  },
+);
+
+test("a lost DELETE reply still lets the next tab send a deletion hint", async () => {
+  const { writer, client, author, waitForRetry } = await setup(0);
+  const reader = otherDevice();
+  const post = await reader.post(draft(), author);
+  await reader.flush(post.url, author);
+  const feed = reader.discover(post.channels, {});
+  expect(await feed.next()).toMatchObject({ value: { object: { url: post.url } } });
+  const end = await feed.next();
+  if (!end.done) throw new Error("Expected a cursor");
+  const remove = writer.buckets.delete.bind(writer.buckets);
+  vi.spyOn(writer.buckets, "delete").mockImplementationOnce(async (...args) => {
+    await remove(...args);
+    throw new Error("Lost reply");
+  });
+  await writer.delete(post, author);
+  await waitForRetry(post.url);
+  await client().flush(post.url, author);
+  const rows = await Array.fromAsync(reader.continueDiscover(end.value.cursor));
+  expect(rows).toContainEqual({ object: post, tombstone: true });
+});
+
+test.each([false, true])(
+  "a failed flush stops delivery without erasing an unconfirmed post (shared inbox accepted: %s)",
+  async (accepted) => {
+    const { author, writer, store } = await setup();
+    const send = writer.inboxes.send.bind(writer.inboxes);
+    const attempts = vi
+      .spyOn(writer.inboxes, "send")
+      .mockImplementation(async (...args) => {
+        if (args[0] !== shared) return send(...args);
+        if (accepted) await send(...args);
+        throw new Error("Lost reply");
+      });
+    const post = await writer.post(draft(), author);
+    await expect(writer.flush(post.url, author)).rejects.toThrow("Lost reply");
+    expect(await store.get(post.url)).toBeUndefined();
+    await writer.flush(post.url, author);
+    expect(attempts).toHaveBeenCalledTimes(2);
+
+    // A different device can still find and explicitly delete the author's copy.
+    const other = otherDevice();
+    expect(await other.get(post, {}, author)).toEqual(post);
+    const publicRead = other.get(post, {}, { refresh: true });
+    if (accepted) await expect(publicRead).resolves.toMatchObject({ url: post.url });
+    else await expect(publicRead).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+    expect(await other.delete(post, author)).toEqual(post);
+    await other.flush(post.url, author);
+    await expect(
+      other.get(post, {}, { session: author, refresh: true }),
+    ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  },
+);
+
+test("a failed replay expires only a dependent cursor and never erases a successful post", async () => {
+  const { writer, client, author, waitForRetry } = await setup(0);
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const send = writer.inboxes.send.bind(writer.inboxes);
+  vi.spyOn(writer.inboxes, "send").mockImplementation(async (...args) => {
+    if (args[0] !== shared) return send(...args);
+    started.resolve();
+    await gate.promise;
+    await send(...args);
+    throw new Error("Lost reply");
+  });
+  const post = await writer.post(draft(), author);
+  await started.promise;
+  const unrelated = await writer.discover([crypto.randomUUID()], {}).next();
+  const feed = writer.discover(post.channels, {});
+  expect(await feed.next()).toMatchObject({ value: { object: post } });
+  const end = await feed.next();
+  gate.resolve();
+  if (!end.done || !unrelated.done) throw new Error("Expected cursors");
+  await waitForRetry(post.url);
+  const next = client();
+  vi.spyOn(next.inboxes, "send").mockRejectedValueOnce(new Error("Offline"));
+  await expect(next.flush(post.url, author)).rejects.toThrow("Offline");
+  await expect(writer.continueDiscover(end.value.cursor).next()).rejects.toBeInstanceOf(
+    GraffitiErrorCursorExpired,
+  );
+  expect((await writer.continueDiscover(unrelated.value.cursor).next()).done).toBe(
+    true,
+  );
+  expect(
+    await createGraffiti().get(post, {}, { refresh: true, session: author }),
+  ).toEqual(post);
+});
+
+test("a filtered discovery receives a post and its deletion after separate outages", async () => {
+  const { writer, author, client, waitForRetry } = await setup(0);
+  const recipient = sessions[1];
+  const reader = otherDevice();
+  const inbox = writer.sessions.resolveSession(recipient).personalInbox.serviceEndpoint;
+  const send = writer.inboxes.send.bind(writer.inboxes);
+  vi.spyOn(writer.inboxes, "send").mockImplementation(async (...args) => {
+    if (args[0] === inbox) throw new Error("Recipient offline");
+    return send(...args);
+  });
+
+  const object = { ...draft(), allowed: [recipient.actor] };
+  const schema = { properties: { value: { const: object.value } } } as const;
+  const first = await collectDiscovery(
+    reader.discover(object.channels, schema, recipient),
+  );
+  const post = await writer.post(object, author);
+
+  const recover = async (cursor: string) => {
+    await waitForRetry(post.url);
+    const missed = await collectDiscovery(reader.continueDiscover(cursor, recipient));
+    expect(missed.entries).toEqual([]);
+
+    // Reopen the outbox and retry only the missed message.
+    const resumed = client();
+    const attempts = vi.spyOn(resumed.inboxes, "send");
+    const put = vi.spyOn(resumed.buckets, "put");
+    const remove = vi.spyOn(resumed.buckets, "delete");
+    await resumed.flush(post.url, author);
+    expect(attempts.mock.calls.map(([endpoint]) => endpoint)).toEqual([inbox]);
+    expect(put).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    return collectDiscovery(reader.continueDiscover(missed.cursor, recipient));
+  };
+  const posted = await recover(first.cursor);
+  expect(posted.entries).toEqual([{ object: post }]);
+  await writer.delete(post, author);
+  const deleted = await recover(posted.cursor);
+  expect(deleted.entries).toEqual([{ object: post, tombstone: true }]);
+});
+
+test.each(["post", "delete"])(
+  "a %s needs every shared inbox to confirm, and a failed flush ends retries",
+  async (operation) => {
+    const { author, writer, store } = await setup();
+    const session = writer.sessions.resolveSession(author);
+    const offline = "https://offline.test/inbox";
+    const other = { ...session.sharedInboxes[0], serviceEndpoint: offline };
+    vi.spyOn(writer.sessions, "resolveSession").mockReturnValue({
+      ...session,
+      sharedInboxes: [...session.sharedInboxes, other],
+    });
+    // The second inbox is reachable for the original post in the delete case.
+    let available = operation === "delete";
+    const send = writer.inboxes.send.bind(writer.inboxes);
+    const sent = vi
+      .spyOn(writer.inboxes, "send")
+      .mockImplementation(async (...args) => {
+        if (args[0] !== offline) return send(...args);
+        if (!available) throw new Error("Second inbox offline");
+        return "accepted";
+      });
+    const query = writer.inboxes.query.bind(writer.inboxes);
+    vi.spyOn(writer.inboxes, "query").mockImplementation((endpoint, ...args) =>
+      endpoint === offline
+        ? (async function* () {
+            return { cursor: "empty" };
+          })()
+        : query(endpoint, ...args),
+    );
+
+    const post = await writer.post(draft(), author);
+    if (operation === "delete") {
+      await writer.flush(post.url, author);
+      sent.mockClear();
+      available = false;
+      await writer.delete(post, author);
+    }
+    await expect(writer.flush(post.url, author)).rejects.toThrow(
+      "Second inbox offline",
+    );
+    expect(sent.mock.calls.map(([endpoint]) => endpoint)).toContain(shared);
+    expect(await store.get(post.url)).toBeUndefined();
+    sent.mockClear();
+    await writer.flush(post.url, author);
+    expect(sent).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["recovered", "expired", "failed flush", "deleted elsewhere"])(
+  "a queued post after a failed recipient lookup (%s)",
+  async (outcome) => {
+    const { writer, author, store, client, waitForRetry } = await setup(0);
+    const recipient = sessions[1];
+    const resolve = writer.dids.resolve.bind(writer.dids);
+    vi.spyOn(writer.dids, "resolve").mockImplementation(async (actor) => {
+      if (actor === recipient.actor) throw new Error("DID unavailable");
+      return resolve(actor);
+    });
+    const post = await writer.post({ ...draft(), allowed: [recipient.actor] }, author);
+    await waitForRetry(post.url);
+    if (outcome === "failed flush") {
+      await expect(writer.flush(post.url, author)).rejects.toThrow("DID unavailable");
+      expect(await store.get(post.url)).toBeUndefined();
+      return;
+    }
+    const pending = await store.get(post.url);
+    if (!pending?.expiresAt) throw new Error("Missing delivery deadline");
+    if (outcome === "deleted elsewhere") await otherDevice().delete(post, author);
+    if (outcome === "expired") pending.expiresAt = 0;
+
+    // Wake the background worker in a new tab.
+    await store.update({ ...pending, retryAt: 0 });
+    const next = client();
+    const retry = vi.spyOn(next.inboxes, "send");
+    await vi.waitFor(async () => expect(await store.get(post.url)).toBeUndefined(), {
+      timeout: 4000,
+    });
+    if (outcome === "recovered") {
+      expect(retry).toHaveBeenCalledOnce();
+      expect(await otherDevice().get(post, {}, recipient)).toMatchObject({
+        url: post.url,
+        value: post.value,
+      });
+    } else {
+      expect(retry).not.toHaveBeenCalled();
+      if (outcome === "expired")
+        expect(await otherDevice().get(post, {}, author)).toEqual(post);
+    }
+  },
+);
+
+test("knowing the actor ID alone cannot read or cancel a private pending post", async () => {
+  const { writer, author, client } = await setup();
+  const post = await writer.post({ ...draft(), allowed: [] }, author);
+  const other = client();
+  vi.spyOn(other.sessions, "resolveSession").mockImplementation(() => {
+    throw new Error("Not logged in");
+  });
+  await expect(other.get(post, {}, author)).rejects.toThrow("Not logged in");
+  await expect(other.discover(post.channels, {}, author).next()).rejects.toThrow(
+    "Not logged in",
+  );
+  await expect(other.delete(post, author)).rejects.toThrow("Not logged in");
+  await expect(other.flush(post.url, author)).rejects.toThrow("Not logged in");
+  await expect(other.flush("graffiti:unrelated", author)).resolves.toBeUndefined();
+  expect(await writer.get(post, {}, author)).toEqual(post);
+});
+
+test("cancelling after a crash between upload and saving progress removes the upload", async () => {
+  const { writer, author, store } = await setup();
+  const object = await writer.post(draft(), author);
+  mockCacheStorage();
+  const recovered = await OutboxStore.open();
+  if (!recovered) throw new Error("expected store");
+  const save = writer.buckets.put.bind(writer.buckets);
+  const put = vi
+    .spyOn(writer.buckets, "put")
+    .mockImplementationOnce(async (...args) => {
+      await save(...args);
+      // Snapshot just the durable state after the server received the bytes.
+      // Use a second store to isolate it from the original tab's catch handlers.
+      const saved = await store.get(object.url);
+      if (!saved) throw new Error("expected pending write");
+      await recovered.update(saved);
+      throw new Error("Simulated interruption");
+    });
+  await expect(writer.flush(object.url, author)).rejects.toThrow(
+    "Simulated interruption",
+  );
+  const [bucket, key] = put.mock.calls[0];
+  const other = new Protocol({ defaultInboxEndpoints: [shared], gracePeriod: 60_000 });
+  expect(await other.buckets.has(bucket, key)).toBe(true);
+  expect(await other.delete(object, author)).toEqual(object);
+  await other.flush(object.url, author);
+  expect(await recovered.get(object.url)).toBeUndefined();
+  expect(await other.buckets.has(bucket, key)).toBe(false);
+});
+
+test("flush requires the author's deletion hint even when the author is on the allowed list", async () => {
+  const { author, writer } = await setup();
+  const recipient = sessions[1];
+  const post = await writer.post(
+    { ...draft(), allowed: [author.actor, recipient.actor] },
+    author,
+  );
+  await writer.flush(post.url, author);
+
+  const authorInbox = writer.sessions.resolveSession(author).personalInbox;
+  const recipientInbox = writer.sessions.resolveSession(recipient).personalInbox;
+  const send = writer.inboxes.send.bind(writer.inboxes);
+  const attempts = vi
+    .spyOn(writer.inboxes, "send")
+    .mockImplementation(async (endpoint, ...args) => {
+      if (endpoint === authorInbox.serviceEndpoint) throw new Error("Author offline");
+      return send(endpoint, ...args);
+    });
+
+  await writer.delete(post, author);
+  await expect(writer.flush(post.url, author)).rejects.toThrow("Author offline");
+  expect(attempts.mock.calls.map(([endpoint]) => endpoint)).toEqual([
+    authorInbox.serviceEndpoint,
+    recipientInbox.serviceEndpoint,
+  ]);
+});

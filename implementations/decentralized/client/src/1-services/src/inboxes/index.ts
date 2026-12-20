@@ -5,6 +5,10 @@ import type { Inboxes as InboxService } from "../../index.js";
 import { Inboxes as CloudflareInboxes } from "./custom-cloudflare/index.js";
 import { InboxHistory } from "./history/index.js";
 
+// A provider can supply direct lookups. Otherwise history alone serves them.
+type Provider = Omit<InboxService, "getMessage"> &
+  Partial<Pick<InboxService, "getMessage">>;
+
 /**
  * Providers share query history and background pin delivery. The transport
  * handles remote requests and reports their outcomes to this service.
@@ -24,7 +28,7 @@ export class Inboxes implements InboxService {
     return queue;
   }
 
-  constructor(private readonly provider: InboxService = new CloudflareInboxes()) {
+  constructor(private readonly provider: Provider = new CloudflareInboxes()) {
     this.history = new InboxHistory(provider);
   }
 
@@ -38,15 +42,32 @@ export class Inboxes implements InboxService {
     return this.provider.send(...args);
   }
 
+  // After a reload, the next authenticated read supplies the grant needed
+  // to finish any pin or unpin requests left in this inbox's queue.
+  private resumePins(endpoint: string, token?: string) {
+    if (token) this.pins(endpoint, token).resume(token);
+  }
+
   query(...args: Parameters<InboxService["query"]>) {
     const [endpoint, , options] = args;
-    if (options?.token) this.pins(endpoint, options.token).resume(options.token);
+    this.resumePins(endpoint, options?.token);
     return this.history.query(...args);
+  }
+
+  async getMessage(...args: Parameters<InboxService["getMessage"]>) {
+    const [endpoint, messageId, options] = args;
+    this.resumePins(endpoint, options?.token);
+    const saved = await this.history.getMessage(...args);
+    if (saved) return saved;
+    const message = await this.provider.getMessage?.(...args);
+    if (message && message.messageId !== messageId)
+      throw new Error("The inbox returned a different message ID");
+    return message;
   }
 
   export(...args: Parameters<InboxService["export"]>) {
     const [endpoint, token] = args;
-    this.pins(endpoint, token).resume(token);
+    this.resumePins(endpoint, token);
     return this.provider.export(...args);
   }
 

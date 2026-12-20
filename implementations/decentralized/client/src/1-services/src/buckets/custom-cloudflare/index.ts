@@ -2,6 +2,7 @@ import { BucketDownloads } from "../downloads.js";
 import type { StorageBuckets as StorageBucketsAPI, StorageReadOptions } from "../../../index.js";
 import {
   fetchWithErrorHandling,
+  writeWithRetry,
   getAuthorizationEndpoint,
   verifyHTTPSEndpoint,
 } from "../../common/custom-cloudflare/http.js";
@@ -40,6 +41,7 @@ function valueUrl(endpoint: string, key: string) {
 
 type PendingGet = {
   key: string;
+  maxBytes: number;
   resolve: (value: Uint8Array) => void;
   reject: (reason: unknown) => void;
 };
@@ -56,13 +58,13 @@ export class StorageBuckets implements StorageBucketsAPI {
   private readonly misses = new Map<string, number>();
   private readonly inFlight = new Map<string, Map<string, Promise<Uint8Array>>>();
 
-  private async write(url: string, request: RequestInit) {
+  private async write(url: string, request: Parameters<typeof writeWithRetry>[1]) {
     // A read started before or during a write may have seen the old value.
     // Detach it even if the server applied the write but the response was lost.
     this.inFlight.delete(url);
     this.misses.delete(url);
     try {
-      await fetchWithErrorHandling(url, request);
+      await writeWithRetry(url, request);
       if (request.method === "PUT") await this.downloads.forget(url);
     } finally {
       this.inFlight.delete(url);
@@ -181,15 +183,19 @@ export class StorageBuckets implements StorageBucketsAPI {
 
     // Cache misses can batch too. Keep refreshes separate and preserve
     // the caller's HTTP cache policy if we fall back to an individual GET.
-    const group = JSON.stringify([endpoint, maxBytes, refresh]);
+    // Group nearby byte limits so callers who know the exact size of each
+    // value can still batch reads. The largest limit is less than twice the
+    // smallest. Presence checks stay separate.
+    const sizeClass = maxBytes ? 2 ** Math.ceil(Math.log2(maxBytes)) : 0;
+    const group = JSON.stringify([endpoint, sizeClass, refresh]);
     const queue: BatchQueue = this.queues.get(group) ?? { requests: [] };
     const flush = () => {
       this.queues.delete(group);
-      void this.getBatch(endpoint, maxBytes, queue.requests, refresh);
+      void this.getBatch(endpoint, queue.requests, refresh);
     };
     return new Promise<Uint8Array>((resolve, reject) => {
-      queue.requests.push({ key, resolve, reject });
-      if (queue.requests.length === batchWidth(maxBytes)) {
+      queue.requests.push({ key, maxBytes, resolve, reject });
+      if (queue.requests.length === batchWidth(sizeClass)) {
         clearTimeout(queue.timer);
         flush();
       } else if (queue.timer === undefined) {
@@ -201,14 +207,14 @@ export class StorageBuckets implements StorageBucketsAPI {
 
   private async getBatch(
     endpoint: string,
-    maxBytes: number,
     requests: PendingGet[],
     refresh: boolean,
   ) {
     const getIndividually = () => {
-      for (const { key, resolve, reject } of requests)
+      for (const { key, maxBytes, resolve, reject } of requests)
         void this.getOne(endpoint, key, { maxBytes, refresh }).then(resolve, reject);
     };
+    const maxBytes = Math.max(...requests.map((request) => request.maxBytes));
     // has() requests a fresh read with a zero-byte limit. Even one such
     // check can avoid downloading the value. Ordinary single reads use GET.
     const checkingPresence = maxBytes === 0 && refresh;
@@ -253,7 +259,9 @@ export class StorageBuckets implements StorageBucketsAPI {
           result.value instanceof Uint8Array &&
           result.value.byteLength <= maxBytes
         ) {
-          resolve(result.value);
+          if (result.value.byteLength > requests[index].maxBytes)
+            reject(new GraffitiErrorTooLarge("Value exceeds maximum byte limit"));
+          else resolve(result.value);
         } else if (result.status === 404) {
           reject(new GraffitiErrorNotFound("Value not found"));
         } else if (result.status === 413) {
@@ -288,7 +296,10 @@ export class StorageBuckets implements StorageBucketsAPI {
     if (!response.ok) {
       // Public reads use neither a token nor a cursor. Only a missing value
       // means this key is absent. A missing route or bucket is a read failure.
-      const message = await response.text().catch(() => "");
+      // Bound error bodies just as we do for batch requests. An oversized
+      // error says nothing about the stored value or whether it exists.
+      const body = await this.readBytes(response, 32 * 1024).catch(() => undefined);
+      const message = new TextDecoder().decode(body);
       if (response.status === 404 && message === "Value not found")
         throw new GraffitiErrorNotFound(message);
       if (response.status === 413 && maxBytes !== 0)

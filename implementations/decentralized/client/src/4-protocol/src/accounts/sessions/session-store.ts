@@ -5,26 +5,21 @@ import {
   writeSavedLogin,
   writeCookie,
 } from "./browser-storage.js";
-import { type infer as infer_, extend, array, string, object, url } from "zod/mini";
+import { type infer as infer_, array } from "zod/mini";
 import { AuthorizationProgressSchema } from "./login-attempt.js";
 
-const ServiceSessionSchema = object({
-  token: string(),
-  serviceEndpoint: url(),
-  authorizationEndpoint: url(),
-});
-
-const StoredSessionSchema = extend(AuthorizationProgressSchema, {
-  storageBucket: ServiceSessionSchema,
-  personalInbox: ServiceSessionSchema,
-  sharedInboxes: array(ServiceSessionSchema),
-});
-
-export type StoredSession = infer_<typeof StoredSessionSchema>;
+// Store one token per issuer, even when it grants access to several services.
+type StoredSession = infer_<typeof AuthorizationProgressSchema>;
+const sessions = array(AuthorizationProgressSchema);
 
 function parseSessions(data?: string): StoredSession[] {
   try {
-    return array(StoredSessionSchema).parse(JSON.parse(data ?? "[]"));
+    return sessions
+      .parse(JSON.parse(data ?? "[]"))
+      .filter(
+        ({ tokens, servicesByAuthorization }) =>
+          tokens.length > 0 && tokens.length === servicesByAuthorization.length,
+      );
   } catch {
     return [];
   }
@@ -154,7 +149,7 @@ export class SessionStore {
     this.sessionEvents.dispatchEvent(logoutEvent);
   }
 
-  resolveSession(session: GraffitiSession): StoredSession {
+  requireSession(session: GraffitiSession): StoredSession {
     const wasKnown = this.browserSessions?.some((s) => s.actor === session.actor);
     const resolvedSession = this.loggedInSessions.find(
       (s) => s.actor === session.actor,

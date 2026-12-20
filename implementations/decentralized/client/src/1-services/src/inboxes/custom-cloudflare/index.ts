@@ -19,6 +19,7 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 import {
   getAuthorizationEndpoint,
   fetchWithErrorHandling,
+  writeWithRetry,
   verifyHTTPSEndpoint,
 } from "../../common/custom-cloudflare/http.js";
 import { array, boolean, number, strictObject, string } from "zod/mini";
@@ -63,7 +64,7 @@ const DelayedCursor = strictObject({ cursor: string(), waitTil: number() });
  * Cloudflare HTTP transport. Its pin calls report the remote outcome to
  * the inbox service, which owns local persistence and retries.
  */
-export class Inboxes implements InboxService {
+export class Inboxes implements Omit<InboxService, "getMessage"> {
   getAuthorizationEndpoint = getAuthorizationEndpoint;
 
   async send(inboxUrl: string, index: GraffitiObjectBase, payload: Uint8Array): Promise<string> {
@@ -77,7 +78,7 @@ export class Inboxes implements InboxService {
     // whichever channel names the sender wants the recipient to see.
     const object = { ...index, channels: [] };
 
-    const response = await fetchWithErrorHandling(url, {
+    const response = await writeWithRetry(url, {
       method: "PUT",
       headers: {
         "Content-Type": "application/cbor",
@@ -111,9 +112,12 @@ export class Inboxes implements InboxService {
     if (body.cursor?.startsWith("{")) {
       try {
         const { cursor, waitTil } = DelayedCursor.parse(JSON.parse(body.cursor));
-        const delay = waitTil - Date.now();
-        if (delay > INBOX_REQUEST_TIMEOUT_MS) throw new Error("Invalid retry deadline");
-        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        // A timer may wake just before the server will accept this cursor.
+        while (Date.now() < waitTil) {
+          const delay = waitTil - Date.now();
+          if (delay > INBOX_REQUEST_TIMEOUT_MS) throw new Error("Invalid retry deadline");
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
         body = { cursor };
       } catch {
         throw new GraffitiErrorCursorExpired("Invalid inbox cursor");

@@ -12,6 +12,7 @@ import {
   looseObject,
   nonnegative,
   nullable,
+  optional,
   record,
   strictObject,
   string,
@@ -33,6 +34,7 @@ const CursorSchema = strictObject({
   scope: nullable(string()),
   hints: array(PendingHintSchema),
   cursors: record(url(), string()),
+  outbox: optional(string()),
   pending: record(url(), array(PendingReadSchema)),
   channels: array(string()),
   schema: union([looseObject({}), boolean()]),
@@ -41,6 +43,7 @@ const CursorSchema = strictObject({
 /** Each inbox has its own position in the same channel query. */
 export class DiscoveryCursor<Schema extends JSONSchema> {
   readonly isContinuation: boolean;
+  readonly outbox?: string;
   readonly cursors: Record<string, string>;
   private readonly pending: Record<string, infer_<typeof PendingReadSchema>[]>;
   readonly deletionRetries;
@@ -51,6 +54,7 @@ export class DiscoveryCursor<Schema extends JSONSchema> {
     previous?: infer_<typeof CursorSchema>,
   ) {
     this.isContinuation = previous !== undefined;
+    this.outbox = previous?.outbox;
     this.cursors = previous?.cursors ?? {};
     this.pending = previous?.pending ?? {};
     // A deletion check covers a URL across all inboxes. Each missed object
@@ -112,13 +116,14 @@ export class DiscoveryCursor<Schema extends JSONSchema> {
     };
   }
 
-  encode(recipient: string | null) {
+  encode(recipient: string | null, outbox?: string) {
     return JSON.stringify({
       protocol: DISCOVERY_CACHE_VERSION,
       scope: recipient,
       hints: [...this.deletionRetries.pending.values()],
       channels: this.channels,
       cursors: this.cursors,
+      outbox,
       pending: this.pending,
       schema: this.schema,
     } satisfies infer_<typeof CursorSchema>);

@@ -1,10 +1,16 @@
 import type { GraffitiObjectBase, GraffitiObjectStream } from "@graffiti-garden/api";
 import { vi } from "vitest";
-import type { InboxMessage } from "../../../1-services/index.js";
+import { createCache } from "../../../0-shared/cache.js";
+import { discoveryCacheName } from "../../src/announcements/cache-version.js";
+import type { InboxMessage, Inboxes } from "../../../1-services/index.js";
 import { Protocol as GraffitiDecentralized } from "../../index.js";
 import { encodingMethods, primitiveMethods } from "../../src/methods.js";
 import { PersonalChannelMasks } from "../../../2-primitives/src/index.js";
-import type { InboxPayload, RecordKind } from "../../../3-encodings/index.js";
+import type {
+  InboxPayload,
+  RecordKind,
+  StorageReference,
+} from "../../../3-encodings/index.js";
 import { InboxPayloadEncoder, StringEncoder } from "../../../3-encodings/src/index.js";
 
 export async function personalChannel(recipient: string, name: string) {
@@ -24,18 +30,50 @@ export const inboxPayloads = new InboxPayloadEncoder();
 
 export function inboxPayload(
   object: GraffitiObjectBase,
-  record?: InboxPayload["record"],
+  storageReference?: StorageReference,
+  fields?: Pick<InboxPayload, "kind" | "allowed">,
 ) {
-  return inboxPayloads.encode(encodingMethods.inboxPayload, {
-    objectUrl: object.url,
-    record: record && { channels: object.channels, ...record },
-  });
+  const objectUrl = object.url;
+  return inboxPayloads.encode(
+    encodingMethods.inboxPayload,
+    storageReference
+      ? { objectUrl, storageReference, channels: object.channels, ...fields }
+      : { objectUrl },
+  );
 }
 
 /** Stub one inbox service per client. Each call identifies its destination by endpoint. */
 export function testInboxes(protocol: GraffitiDecentralized) {
   const { inboxes } = protocol;
-  vi.spyOn(inboxes, "query");
+  // Test queries supply scripted pages. Remember the messages they actually
+  // delivered so retries and tombstones can look them up by ID after a reload.
+  const bodies = createCache<InboxMessage>(discoveryCacheName("test-messages"));
+  const key = (endpoint: string, id: string, token?: string) =>
+    JSON.stringify([endpoint, token, id]);
+  vi.spyOn(inboxes, "getMessage").mockImplementation(async (endpoint, id, options) =>
+    (await bodies).get(key(endpoint, id, options?.token)),
+  );
+  const query = vi.fn<Inboxes["query"]>();
+  async function* remember(...args: Parameters<Inboxes["query"]>) {
+    const [endpoint, , options] = args;
+    const stream = query(...args);
+    const store = await bodies;
+    try {
+      while (true) {
+        const next = await stream.next();
+        if (next.done) return next.value;
+        const { messageId, payload } = next.value;
+        const name = key(endpoint, messageId, options?.token);
+        if (!(await store.has(name))) await store.set(name, { messageId, payload });
+        yield next.value;
+      }
+    } finally {
+      await stream.return({ cursor: "" });
+    }
+  }
+  inboxes.query = new Proxy(query, {
+    apply: (_, __, args: Parameters<Inboxes["query"]>) => remember(...args),
+  });
   vi.spyOn(inboxes, "pin").mockResolvedValue();
   vi.spyOn(inboxes, "unpin").mockResolvedValue();
   return vi.mocked(inboxes);
@@ -66,13 +104,13 @@ export class ValidationGraffiti extends GraffitiDecentralized {
     const message: InboxMessage = {
       messageId: id,
       pinnedByMe: false,
-      payload: inboxPayload(encoded.object, {
-        storageBucketKey: id,
-        kind,
-        size: encoded.objectBytes.byteLength,
-      }),
+      payload: inboxPayload(
+        encoded.object,
+        { key: id, size: encoded.recordBytes.byteLength },
+        { kind },
+      ),
     };
-    return { object: encoded.object, message, bytes: encoded.objectBytes };
+    return { object: encoded.object, message, bytes: encoded.recordBytes };
   }
 }
 
@@ -103,14 +141,9 @@ export function serveMessages(graffiti: ValidationGraffiti, messages: InboxMessa
 
 export function mockSession(graffiti: ValidationGraffiti) {
   vi.spyOn(graffiti.inboxService, "pin").mockResolvedValue();
-  const service = {
-    token: "session-token",
-    authorizationEndpoint: "https://example.test/auth",
-  };
+  const service = { token: "session-token" };
   vi.spyOn(graffiti.services.sessions, "resolveSession").mockReturnValue({
     actor,
-    tokens: [],
-    servicesByAuthorization: [],
     personalInbox: { ...service, serviceEndpoint: inboxEndpoint },
     storageBucket: { ...service, serviceEndpoint: bucketEndpoint },
     sharedInboxes: [],

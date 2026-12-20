@@ -1,5 +1,7 @@
 import {
   type Graffiti,
+  type GraffitiObjectBase,
+  type GraffitiSession,
   GraffitiErrorTooLarge,
   GraffitiErrorNotAcceptable,
 } from "@graffiti-garden/api";
@@ -11,6 +13,7 @@ import type { JSONSchema } from "json-schema-to-ts";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { encodingMethods } from "./methods.js";
 import type { Protocol } from "../index.js";
+import type { PostData } from "./storage-records.js";
 
 const MEDIA_OBJECT_SCHEMA = {
   properties: {
@@ -32,7 +35,8 @@ export class Media {
     private readonly protocol: Pick<
       Protocol,
       | "prepareForStorage"
-      | "storeAndAnnounce"
+      | "publish"
+      | "objectStorageKeys"
       | "getRecord"
       | "deleteRecord"
       | "sessions"
@@ -41,6 +45,33 @@ export class Media {
       | "stringEncoder"
     >,
   ) {}
+
+  /** Store the media descriptor in a bucket and then announce it. */
+  private async storeAndAnnounce(
+    {
+      object,
+      ...data
+    }: PostData & { object: GraffitiObjectBase; recordBytes: Uint8Array },
+    session: GraffitiSession,
+  ) {
+    const { serviceEndpoint, token } =
+      this.protocol.sessions.resolveSession(session).storageBucket;
+    const { key } = data.storageReference;
+    try {
+      await this.protocol.publish({ object, data }, session);
+    } catch (error) {
+      // Roll back on failure. Even a failed upload may have reached
+      // the bucket before the response was lost.
+      try {
+        await this.protocol.buckets.delete(serviceEndpoint, key, token);
+        await this.protocol.objectStorageKeys.retire(object.url, key);
+      } catch (cleanup) {
+        console.warn("Could not remove an incomplete upload", cleanup);
+      }
+      throw error;
+    }
+  }
+
   postMedia: Graffiti["postMedia"] = async (...args) => {
     const [media, session] = args;
 
@@ -81,7 +112,7 @@ export class Media {
         session.actor,
         "media",
       );
-      await this.protocol.storeAndAnnounce(descriptor, session, "media");
+      await this.storeAndAnnounce(descriptor, session);
       return descriptor.object.url;
     } catch (error) {
       await this.protocol.buckets

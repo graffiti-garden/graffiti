@@ -44,7 +44,7 @@ export function useProtocolTestEnvironment() {
       inboxes: new Inboxes(),
       storageBuckets: new StorageBuckets(),
     });
-    handleMethods = new Handles({ dids });
+    handleMethods = new Handles(dids);
 
     for (const handle of handles) {
       sessions.push(await login(handle));

@@ -4,7 +4,7 @@ import { inboxTests } from "./inbox-query.js";
 import { randomIndex } from "./utils.js";
 
 export const sharedInboxTests = (
-  useInboxes: () => Pick<Inboxes, "send" | "query" | "pin" | "unpin">,
+  useInboxes: () => Pick<Inboxes, "send" | "query" | "getMessage" | "pin" | "unpin">,
   endpoint: string,
   token: string,
   otherToken: string,

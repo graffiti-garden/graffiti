@@ -10,9 +10,7 @@ import { DecentralizedIdentifiers } from "../../../1-services/src/dids/did-web-p
 describe("Handles", async () => {
   useCloudflareTestEnvironment();
   const { handle } = decentralizedTestUsers[0];
-  const handles = new Handles({
-    dids: new DecentralizedIdentifiers(),
-  });
+  const handles = new Handles(new DecentralizedIdentifiers());
 
   test("handleToActor and actorToHandle", async () => {
     const actor = await handles.handleToActor(handle);
@@ -22,10 +20,8 @@ describe("Handles", async () => {
 
   test("an unresolved handle or actor is a failed Graffiti lookup", async () => {
     const unavailable = new Handles({
-      dids: {
-        async resolve() {
-          throw new Error("DID unavailable");
-        },
+      async resolve() {
+        throw new Error("DID unavailable");
       },
     });
     await expect(unavailable.handleToActor("missing.example")).rejects.toBeInstanceOf(
@@ -47,6 +43,6 @@ describe("Handles", async () => {
             }
           : { alsoKnownAs: [actor] },
     } as DecentralizedIdentifiers;
-    expect(await new Handles({ dids }).actorToHandle(actor)).toBe("alice.example");
+    expect(await new Handles(dids).actorToHandle(actor)).toBe("alice.example");
   });
 });
