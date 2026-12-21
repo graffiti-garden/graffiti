@@ -485,16 +485,27 @@ export class Protocol implements Graffiti {
 
   /** Revoke retention of a message from the reader's personal inbox */
   private async unpinPersonalMessages(
-    { personalActor, serviceEndpoint, token }: InboxAccess,
+    session: GraffitiSession,
+    endpoint: string,
     messages: Omit<Services.InboxMessage, "payload">[],
   ) {
-    if (!personalActor || !token) return;
+    let personalInbox: AuthorizedService;
+    try {
+      personalInbox = this.sessions.resolveSession(session).personalInbox;
+    } catch (error) {
+      // The reader may have logged out while we were checking the bucket.
+      console.warn("Could not unpin personal inbox messages:", error);
+      return;
+    }
+
+    // Message IDs are only unique within the inbox they came from.
+    if (endpoint !== personalInbox.serviceEndpoint) return;
 
     await Promise.all(
       // Don't use pinnedByMe like above:
       // A pin may still be pending even when pinnedByMe is false.
       messages.map(({ messageId }) =>
-        this.inboxes.unpin(serviceEndpoint, messageId, token),
+        this.inboxes.unpin(endpoint, messageId, personalInbox.token),
       ),
     );
   }
@@ -895,66 +906,73 @@ export class Protocol implements Graffiti {
   // ── BEGIN  Checking for deletions ──────────────────────────────────────────
 
   /**
-   * Determines whether an object has actually been deleted based on
-   * a hint we received from an announcement or direct evidence, like
-   * a missing storage value encountered while verifying inbox messages.
-   *
-   * @returns If we verify a deletion, return the object's URL and, if known,
-   *   the inbox and message ID needed to reconstruct the object for a tombstone.
-   *   Otherwise, for unconfirmed deletions, return undefined.
+   * Check whether an object's storage keys are still online.
+   * Return true if all verified keys are missing, false if one still
+   * exists, or undefined if we have no key history for this URL.
    */
-  private async checkDeletion(
-    url: string,
-    inboxes: InboxAccess[],
-    options: {
-      missingKeys?: Iterable<string>;
-      needsTombstone?: boolean;
-    } = {},
-  ) {
-    const [{ keys }, messages] = await Promise.all([
-      this.objectStorageKeys.lookup(url),
-      this.objectMessages.lookup(url),
-    ]);
-    const personalInbox = inboxes.find((inbox) => inbox.personalActor);
-    const recipient = personalInbox?.personalActor ?? null;
-    const message = messages?.find(({ reader }) => reader === recipient);
-    const missingKeys = new Set(options.missingKeys);
+  private async verifyDeletion(url: string): Promise<boolean | undefined> {
+    // Look up the keys we have associated with this URL
+    const { keys } = await this.objectStorageKeys.lookup(url);
+    if (!keys) return;
 
-    // If only other readers saw this URL, ignore hints for this reader.
-    // A bucket miss still matters to everyone who verified that key.
-    const otherReadersOnly = messages !== undefined && !message;
-    if (otherReadersOnly && !missingKeys.size) return;
-
-    // A missing list of keys proves nothing. An empty list means another
-    // read already confirmed deletion, and this cursor may need it too.
-    if (!keys) {
-      if (message && options.needsTombstone)
-        throw new GraffitiErrorCursorExpired("Missing storage keys");
-      return;
-    }
-    if (keys.length === 0) return otherReadersOnly ? undefined : { url, message };
-
-    // During rotation several keys can hold the object. We already verified
-    // the bytes at each key, and keys are never reused for different bytes.
-    // Check the most recently learned key first and stop at the first live one.
+    // Check whether each key still exists
+    const missingKeys = new Set<string>();
     const { actor } = this.objectUrlEncoder.decode(url);
     let bucket: string | undefined;
     for (const key of keys) {
-      if (missingKeys.has(key)) continue;
       bucket ??= await this.bucketFor(actor);
+      // We are assuming the bytes of the key have already been verified
+      // and that keys are not reused for different bytes. So all we need
+      // to do is check whether it exists, and we can stop at the first live one
       if (await this.buckets.has(bucket, key)) break;
+
       missingKeys.add(key);
     }
-    if (missingKeys.size === 0) return;
 
-    // Remove all missing keys together. Another discovery may have verified
-    // a replacement while we were waiting for the bucket.
-    const lastKeyRemoved = await this.objectStorageKeys.forget(url, missingKeys);
-    if (!lastKeyRemoved || otherReadersOnly) return;
-    // Message IDs are only unique within the inbox they came from.
-    if (personalInbox && message?.endpoint === personalInbox.serviceEndpoint)
-      await this.unpinPersonalMessages(personalInbox, [message]);
-    return { url, message };
+    // Forget the missing keys, returning true if no verified keys remain.
+    return this.objectStorageKeys.forget(url, missingKeys);
+  }
+
+  /**
+   * Determine whether to report an object's deletion to a reader by
+   * checking that the object has actually been deleted and checking
+   * that the reader saw the object before.
+   *
+   * @returns Return undefined if there is nothing to report. Otherwise,
+   *   a result indicates a possible deletion ocurred. If `confirmed` is
+   *   true, all known storage keys are missing. If `confirmed` is false
+   *   a partial cache eviction has left us without enough information to
+   *   know for sure (downstream, this may result in a cursor expiration).
+   *   If available, a possible deletion includes a reference to the message
+   *   needed to reconstruct the object for a tombstone.
+   */
+  private async resolveDeletion(url: string, session?: GraffitiSession | null) {
+    // Find a message that the reader originally saw.
+    const reader = session?.actor ?? null;
+    const messages = await this.objectMessages.lookup(url);
+    const messageReference = messages?.find((saved) => saved.reader === reader);
+
+    // If we have messages, but not for this reader, then its not important
+    // for the reader to learn about the deletion. If the whole messages
+    // list is missing, we may have lost it from the cache.
+    if (messages && !messageReference) return;
+
+    // Check whether any of the object's known keys are alive
+    const deleted = await this.verifyDeletion(url);
+    if (deleted === false) return;
+    if (deleted === undefined) {
+      // Ignore hints for objects we've never seen. If we remember the
+      // message but lost the keys, we can't tell whether to retract it.
+      if (!messageReference) return;
+      return { confirmed: false, messageReference };
+    }
+
+    // Unpin the message
+    if (session && messageReference)
+      await this.unpinPersonalMessages(session, messageReference.endpoint, [
+        messageReference,
+      ]);
+    return { confirmed: true, messageReference };
   }
 
   // ── END    Checking for deletions ──────────────────────────────────────────
@@ -1076,27 +1094,27 @@ export class Protocol implements Graffiti {
     const cached = tryCachedInbox ? await search(false) : undefined;
     let found = cached ?? (await search(true));
 
-    // A deletion can invalidate a cached result. Check even if we found
-    // nothing, so we can forget any missing keys.
-    if (hasInboxHint || missingKeys.size > 0) {
-      // Two reads of the same key can finish in either order.
-      // A 404 rules out that key even if the other read succeeded.
-      const confirmedInBucket = found?.sources.some(
-        ({ refreshed, storageKey }) => refreshed && !missingKeys.has(storageKey),
-      );
-      try {
-        // Only a reader needs to decide whether to show the object.
-        // A deletion hint can't change which keys the author wants to delete.
-        if (operation === "get" && !confirmedInBucket) {
-          if (await this.checkDeletion(url, inboxes, { missingKeys }))
-            found = undefined;
-        } else if (missingKeys.size > 0) {
-          await this.objectStorageKeys.forget(url, missingKeys);
+    try {
+      // We may have already gotten a 404 while reading an announcement.
+      // Forget all missing keys together once the other reads have finished.
+      if (missingKeys.size) await this.objectStorageKeys.forget(url, missingKeys);
+
+      // A deletion can invalidate a cached result. Only a reader needs
+      // to decide whether to show the object. A deletion hint can't
+      // change which keys the author wants to delete.
+      if (operation === "get" && (hasInboxHint || missingKeys.size > 0)) {
+        // Two reads of the same key can finish in either order.
+        // A 404 rules out that key even if the other read succeeded.
+        const confirmedInBucket = found?.sources.some(
+          ({ refreshed, storageKey }) => refreshed && !missingKeys.has(storageKey),
+        );
+        if (!confirmedInBucket) {
+          const deletion = await this.resolveDeletion(url, session);
+          if (deletion?.confirmed) found = undefined;
         }
-      } catch (cause) {
-        if (cause instanceof GraffitiErrorCursorExpired) throw cause;
-        error ??= cause instanceof Error ? cause : new Error(String(cause));
       }
+    } catch (cause) {
+      error ??= cause instanceof Error ? cause : new Error(String(cause));
     }
 
     // Get needs one valid copy. Delete must be sure we checked every key.
@@ -1265,7 +1283,8 @@ export class Protocol implements Graffiti {
       });
     }
 
-    if (lookup) await this.unpinPersonalMessages(lookup.inbox, sources);
+    if (lookup)
+      await this.unpinPersonalMessages(session, lookup.inbox.serviceEndpoint, sources);
     await this.announce({ object }, storedSession, deliveryProgress);
     return object;
   }
@@ -1316,19 +1335,20 @@ export class Protocol implements Graffiti {
    */
   private async reconstructDeletedObject(
     { recipient, channels, maxSize }: AnnouncementQuery,
-    { url, message }: { url: string; message?: ObjectMessage },
+    url: string,
+    messageReference: ObjectMessage | undefined,
     inboxes: InboxAccess[],
   ) {
     // We know the object was deleted. If the saved message is gone,
     // the caller must rebuild the results from a fresh discovery.
     const inbox = inboxes.find(
-      ({ serviceEndpoint }) => serviceEndpoint === message?.endpoint,
+      ({ serviceEndpoint }) => serviceEndpoint === messageReference?.endpoint,
     );
-    if (!message || !inbox)
+    if (!messageReference || !inbox)
       throw new GraffitiErrorCursorExpired("Missing original message");
     const decoded = await this.getSavedAnnouncement(
       inbox,
-      message.messageId,
+      messageReference.messageId,
       url,
     ).catch((error) => {
       if (!(error instanceof InvalidAnnouncement)) throw error;
@@ -1484,14 +1504,24 @@ export class Protocol implements Graffiti {
       )
         return;
       try {
+        // A bucket miss matters to everyone who verified that key,
+        // even if this reader has nothing to retract.
+        if (missingKey !== undefined)
+          await this.objectStorageKeys.forget(url, missingKey);
+
         // A fresh scan can retract only what it returned in this scan.
         const needsTombstone = cursor.isContinuation || previous === "live";
-        const deletion = await this.checkDeletion(url, inboxes, {
-          missingKeys: missingKey === undefined ? [] : [missingKey],
-          needsTombstone,
-        });
+        const deletion = await this.resolveDeletion(url, session);
         if (!deletion || !needsTombstone) return;
-        const original = await this.reconstructDeletedObject(query, deletion, inboxes);
+        if (!deletion.confirmed)
+          throw new GraffitiErrorCursorExpired("Missing storage keys");
+
+        const original = await this.reconstructDeletedObject(
+          query,
+          url,
+          deletion.messageReference,
+          inboxes,
+        );
         deletionRetries.pending.delete(url);
         const object = original && (await visibleToReader(original));
         if (!object || !matchesSchema(object)) return;

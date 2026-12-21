@@ -26,6 +26,13 @@ describe.each(["cache", "memory"])("Object storage keys (%s)", (storage) => {
     expect((await reader.lookup(url)).keys).toBeUndefined();
   });
 
+  test("forgetting no keys lets a concurrent verification finish", async () => {
+    await writer.remember(await writer.lookup(url), original);
+    const read = await reader.lookup(url);
+    expect(await writer.forget(url, new Set())).toBe(false);
+    expect(await reader.remember(read, replacement)).toBe(true);
+  });
+
   test("a late read cannot restore a key that we knew and then lost", async () => {
     const before = await writer.lookup(url);
     await writer.remember(before, original);

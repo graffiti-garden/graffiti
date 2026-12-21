@@ -50,9 +50,16 @@ export class ObjectStorageKeys {
     );
   }
 
-  /** Forget these keys. Return true if the object has lost all verified keys. */
+  /**
+   * Forget these keys. Return true if the object has lost all verified keys,
+   * even if another read already removed the last one.
+   */
   async forget(url: string, keys: string | ReadonlySet<string>): Promise<boolean> {
     const removed = typeof keys === "string" ? new Set([keys]) : keys;
+    // With nothing to forget, just look up the current keys. Changing the
+    // revision would make concurrent verifications start over.
+    if (removed.size === 0) return (await this.lookup(url)).keys?.length === 0;
+
     const objects = await this.objects;
     return objects.lock(
       async () => {
