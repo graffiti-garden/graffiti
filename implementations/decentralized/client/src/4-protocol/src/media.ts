@@ -64,7 +64,7 @@ export class Media {
       // the bucket before the response was lost.
       try {
         await this.protocol.buckets.delete(serviceEndpoint, key, token);
-        await this.protocol.objectStorageKeys.retire(object.url, key);
+        await this.protocol.objectStorageKeys.forget(object.url, key);
       } catch (cleanup) {
         console.warn("Could not remove an incomplete upload", cleanup);
       }
@@ -177,19 +177,16 @@ export class Media {
     const resolvedSession = this.protocol.sessions.resolveSession(session);
     const bucketEndpoint = resolvedSession.storageBucket.serviceEndpoint;
 
-    const result = await this.protocol.deleteRecord(
-      { url: mediaUrl, kind: "media" },
-      session,
+    const object = await this.protocol.getRecord(
+      "media",
+      mediaUrl,
+      MEDIA_OBJECT_SCHEMA,
+      { session },
     );
-
-    if (!("key" in result.value && typeof result.value.key === "string"))
-      throw new Error(
-        `Deleted object was not media: ${JSON.stringify(result, null, 2)}`,
-      );
-
+    await this.protocol.deleteRecord({ object, kind: "media" }, session);
     await this.protocol.buckets.delete(
       bucketEndpoint,
-      result.value.key,
+      object.value.key,
       resolvedSession.storageBucket.token,
     );
   };

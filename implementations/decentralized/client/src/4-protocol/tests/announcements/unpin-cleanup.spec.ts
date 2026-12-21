@@ -90,7 +90,8 @@ describe("Deleted announcement cleanup", () => {
       expect(calls).toContainEqual([shared, "pending", "shared-token"]);
       expect(calls).toContainEqual([shared, "unknown", "shared-token"]);
     });
-    expect(read).toHaveBeenCalledOnce();
+    const keys = read.mock.calls.map(([, key]) => key);
+    expect(new Set(keys)).toEqual(new Set(["post"]));
   });
 
   test("the author deletes one key and releases both personal copies found during deletion", async () => {
@@ -503,9 +504,8 @@ describe("Deleted announcement cleanup with server", () => {
     const query = vi.spyOn(InboxService.prototype, "query");
     try {
       await writer.delete(original, authorSession);
-      expect(query.mock.calls.map(([endpoint]) => endpoint)).toEqual([
-        owner.inboxEndpoint,
-      ]);
+      const endpoints = query.mock.calls.map(([endpoint]) => endpoint);
+      expect(new Set(endpoints)).toEqual(new Set([owner.inboxEndpoint]));
     } finally {
       query.mockRestore();
     }

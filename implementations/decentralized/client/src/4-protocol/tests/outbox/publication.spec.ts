@@ -395,8 +395,8 @@ test.each(["present", "missing"])(
     const remove = vi.spyOn(next.buckets, "delete");
     await next.delete(post, author);
     await next.flush(post.url, author);
-    expect(has).toHaveBeenCalledWith(serviceEndpoint, key);
-    expect(remove).toHaveBeenCalledTimes(state === "present" ? 1 : 0);
+    expect(has).not.toHaveBeenCalled();
+    expect(remove).toHaveBeenCalledWith(serviceEndpoint, key, token);
     expect(await writer.buckets.has(serviceEndpoint, key)).toBe(false);
   },
 );

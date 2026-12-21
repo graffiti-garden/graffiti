@@ -3,89 +3,77 @@ import { mockCacheStorage } from "./mock-cache-storage.js";
 import { ObjectStorageKeys } from "../../../src/announcements/object-storage-keys.js";
 
 const url = "graffiti:object";
-const original = { key: "original", size: 123 };
-const replacement = { key: "replacement", size: 123 };
+const original = "original";
+const replacement = "replacement";
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe.each(["cache", "memory"])("Object storage keys (%s)", (storage) => {
+  let writer: ObjectStorageKeys;
+  let reader: ObjectStorageKeys;
+
   beforeEach(() => {
     if (storage === "cache") mockCacheStorage();
     else vi.stubGlobal("caches", undefined);
+    writer = new ObjectStorageKeys();
+    reader = storage === "memory" ? writer : new ObjectStorageKeys();
   });
 
-  test("a rollback rejects a read that started before the first verification", async () => {
-    const writer = new ObjectStorageKeys();
-    const reader = storage === "memory" ? writer : new ObjectStorageKeys();
-    const pending = await reader.lookup(url);
-    await writer.retire(url, "original");
-    await writer.retire(url, "second-failed-upload");
-    expect(await reader.remember(pending, original)).toBe(false);
-    expect((await reader.lookup(url)).storageReferences).toBeUndefined();
-    expect(await reader.remember(await reader.lookup(url), replacement)).toBe(true);
-    expect((await writer.lookup(url)).storageReferences).toEqual([replacement]);
+  test("a rollback can race the first verification", async () => {
+    const read = await reader.lookup(url);
+    await writer.forget(url, original);
+    expect(await reader.remember(read, original)).toBe(false);
+    expect((await reader.lookup(url)).keys).toBeUndefined();
   });
 
-  test("a deletion rejects a stale result but accepts fresh proof at the same key", async () => {
-    const first = new ObjectStorageKeys();
-    const second = storage === "memory" ? first : new ObjectStorageKeys();
-    await first.remember(await first.lookup(url), original);
-    const pending = await second.lookup(url);
-    expect(await first.retire(url, "original")).toBe(true);
-    expect(await second.remember(pending, original)).toBe(false);
-    const fresh = await second.lookup(url);
-    expect(fresh.storageReferences).toEqual([]);
-    expect(await second.remember(fresh, original)).toBe(true);
-    expect((await first.lookup(url)).storageReferences).toEqual([original]);
-  });
-
-  test("a late miss leaves the new key and other URLs alone", async () => {
-    const cache = new ObjectStorageKeys();
-    const otherUrl = "graffiti:other";
-    await cache.remember(await cache.lookup(url), original);
-    await cache.remember(await cache.lookup(url), replacement);
-    await cache.remember(await cache.lookup(otherUrl), original);
-    expect(await cache.retire(url, "original")).toBe(false);
-    expect((await cache.lookup(url)).storageReferences).toEqual([replacement]);
-    expect((await cache.lookup(otherUrl)).storageReferences).toEqual([original]);
-  });
-
-  test("concurrent verification cannot undo a deletion", async () => {
-    const first = new ObjectStorageKeys();
-    const second = storage === "memory" ? first : new ObjectStorageKeys();
-    await first.remember(await first.lookup(url), original);
-    const pending = await second.lookup(url);
-    await Promise.all([
-      first.retire(url, "original"),
-      second.remember(pending, original),
-    ]);
-    expect((await first.lookup(url)).storageReferences).toEqual([]);
-    expect(await second.remember(pending, original)).toBe(false);
-  });
-
-  test("verifying the same key again does not reorder storage keys", async () => {
-    const cache = new ObjectStorageKeys();
-    await cache.remember(await cache.lookup(url), original);
-    await cache.remember(await cache.lookup(url), replacement);
-    await cache.remember(await cache.lookup(url), original);
-    expect((await cache.lookup(url)).storageReferences).toEqual([
-      replacement,
-      original,
-    ]);
+  test("a late read cannot restore a key that we knew and then lost", async () => {
+    const before = await writer.lookup(url);
+    await writer.remember(before, original);
+    const read = await reader.lookup(url);
+    await writer.forget(url, original);
+    expect(await reader.remember(read, original)).toBe(false);
+    expect((await reader.lookup(url)).keys).toEqual([]);
   });
 
   test("a late read cannot restore a key added and removed during verification", async () => {
-    const keys = new ObjectStorageKeys();
-    await keys.remember(await keys.lookup(url), original);
-    const pending = await keys.lookup(url);
+    const read = await reader.lookup(url);
+    const before = await writer.lookup(url);
+    await writer.remember(before, original);
+    await writer.forget(url, original);
+    expect(await reader.remember(read, original)).toBe(false);
+    expect((await reader.lookup(url)).keys).toEqual([]);
+  });
 
-    // Both snapshots contain only the original key. In between, another
-    // reader verified the replacement and then found it missing.
-    await keys.remember(await keys.lookup(url), replacement);
-    await keys.retire(url, replacement.key);
-    expect((await keys.lookup(url)).storageReferences).toEqual(
-      pending.storageReferences,
-    );
-    expect(await keys.remember(pending, replacement)).toBe(false);
+  test("a replacement can disappear during the recheck", async () => {
+    const before = await writer.lookup(url);
+    await writer.remember(before, original);
+    const read = await reader.lookup(url);
+    await writer.forget(url, original);
+    expect(await reader.remember(read, replacement)).toBe(false);
+
+    const recheck = await reader.lookup(url);
+    await writer.forget(url, replacement);
+    expect(await reader.remember(recheck, replacement)).toBe(false);
+    expect((await writer.lookup(url)).keys).toEqual([]);
+  });
+
+  test("a late miss leaves the new key and other URLs alone", async () => {
+    const otherUrl = "graffiti:other";
+    const first = await reader.lookup(url);
+    const other = await reader.lookup(otherUrl);
+    await reader.remember(first, original);
+    await reader.remember(first, replacement);
+    expect(await writer.forget(url, original)).toBe(false);
+    await reader.remember(other, original);
+    expect((await reader.lookup(url)).keys).toEqual([replacement]);
+    expect((await reader.lookup(otherUrl)).keys).toEqual([original]);
+  });
+
+  test("verifying the same key again does not reorder storage keys", async () => {
+    const read = await reader.lookup(url);
+    await reader.remember(read, original);
+    await reader.remember(read, replacement);
+    await reader.remember(read, original);
+    expect((await reader.lookup(url)).keys).toEqual([replacement, original]);
   });
 });

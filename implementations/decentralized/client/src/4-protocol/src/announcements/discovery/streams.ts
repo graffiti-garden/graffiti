@@ -6,7 +6,7 @@ import { ReadyQueue } from "../../../../0-shared/ready-queue.js";
 
 interface SourceStream<T extends object> {
   origin: string;
-  messages: AsyncGenerator<T | { error: Error }, void>;
+  messages: AsyncGenerator<T, void>;
 }
 
 /** Read all inboxes concurrently, identifying the source of each error. */
@@ -54,9 +54,7 @@ export async function* mergeInboxStreams<T extends object>(
         onInboxError(error);
         yield { error, origin };
       } else if (!ready.result.done) {
-        // Only errors need the origin. Each inbox tracks its own pending reads.
-        const item = ready.result.value;
-        yield "error" in item ? { error: item.error, origin } : item;
+        yield ready.result.value;
         // Don't start another page while the caller decides whether to stop.
         start(stream);
       }

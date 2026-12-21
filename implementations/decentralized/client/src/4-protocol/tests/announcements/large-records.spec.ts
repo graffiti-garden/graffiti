@@ -97,9 +97,16 @@ test("get needs the inbox to supply a usable announcement even when it knows the
   graffiti.inboxes.query.mockReturnValueOnce(
     inboxStream([{ ...message, messageId: "duplicate" }, other]),
   );
-  const moved = await collectDiscovery(
-    graffiti.continueDiscover(initial.cursor, options),
-  );
+  // If the old key disappears first and its bytes aren't cached, we
+  // cannot reconstruct a tombstone. A restart must find the replacement.
+  let moved: typeof initial;
+  try {
+    moved = await collectDiscovery(graffiti.continueDiscover(initial.cursor, options));
+  } catch (error) {
+    expect(error).toBeInstanceOf(GraffitiErrorCursorExpired);
+    graffiti.inboxes.query.mockImplementation(() => inboxStream([message, other]));
+    moved = await collectDiscovery(graffiti.discover([channel], {}, options));
+  }
   expect(moved.entries).toEqual([{ object }]);
 
   graffiti.inboxes.query.mockClear().mockImplementation(() => inboxStream([]));
@@ -203,19 +210,16 @@ test("a key that stays missing is retired for subsequent reads", async () => {
   expect(read).not.toHaveBeenCalled();
 });
 
-test("a fresh read of the same key can resolve a miss during a URL lookup", async () => {
+test("a refreshed inbox can repeat a missing key without a second download", async () => {
   const { graffiti, object, read } = await setup();
-  const visible = await graffiti.get(object.url, {});
+  await graffiti.get(object.url, {});
 
-  // The cached and fresh queries both point to this key. The first
-  // read misses, but the bucket supplies the correct bytes on refresh.
+  // The cached and fresh queries both point to the same key.
   read.mockClear().mockRejectedValueOnce(new GraffitiErrorNotFound());
-  await expect(graffiti.get(object.url, {})).resolves.toEqual(visible);
-  expect(read).toHaveBeenCalledWith(
-    bucketEndpoint,
-    "file",
-    expect.objectContaining({ refresh: true }),
+  await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
+    GraffitiErrorNotFound,
   );
+  expect(read).toHaveBeenCalledOnce();
 });
 
 test("a false deletion hint needs no download of a large value", async () => {

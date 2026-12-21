@@ -42,10 +42,15 @@ const CursorSchema = strictObject({
 
 /** Each inbox has its own position in the same channel query. */
 export class DiscoveryCursor<Schema extends JSONSchema> {
+  /** Only a continuation can owe a tombstone for a prior scan's result. */
   readonly isContinuation: boolean;
   readonly outbox?: string;
   readonly cursors: Record<string, string>;
   private readonly pending: Record<string, infer_<typeof PendingReadSchema>[]>;
+  private readonly progress = new Map<
+    string,
+    { position?: string; retries: RetryQueue<{ id: string; url: string }> }
+  >();
   readonly deletionRetries;
 
   constructor(
@@ -97,26 +102,44 @@ export class DiscoveryCursor<Schema extends JSONSchema> {
    * reads, alongside new arrivals. Commit both together when the stream
    * finishes so an interrupted read leaves its previous position intact.
    */
-  beginInbox(endpoint: string) {
+  async *messages<T>(
+    endpoint: string,
+    arrivals: AsyncGenerator<T, { cursor: string }>,
+  ) {
     const retries = new RetryQueue<{ id: string; url: string }>(
       this.pending[endpoint] ?? [],
       (read) => read.id,
     );
-    return {
-      due: retries.due.values(),
-      postpone(id: string, url: string) {
-        retries.postpone({ id, url });
-      },
-      advance: (cursor: string) => {
-        this.cursors[endpoint] = cursor;
-        if (retries.pending.size)
-          this.pending[endpoint] = [...retries.pending.values()];
-        else delete this.pending[endpoint];
-      },
-    };
+    const page: { retries: typeof retries; position?: string } = { retries };
+    this.progress.set(endpoint, page);
+    // If we have retries to do, start them before any new arrivals.
+    for (const { id, url } of retries.due.values())
+      yield { retry: { messageId: id, objectUrl: url } };
+    page.position = (yield* arrivals).cursor;
   }
 
+  postpone(endpoint: string, read: { id: string; url: string }) {
+    this.progress.get(endpoint)?.retries.postpone(read);
+  }
+
+  /** Read this inbox again from its previous position on the next poll. */
+  replay(endpoint: string) {
+    this.progress.delete(endpoint);
+  }
+
+  /**
+   * Save the new position and any failed reads together. If the stream
+   * was interrupted, the next poll can resume from the previous position.
+   */
   encode(recipient: string | null, outbox?: string) {
+    // All the verifications have finished, including any that failed
+    // after their inbox returned its cursor.
+    for (const [endpoint, { position, retries }] of this.progress) {
+      if (position === undefined) continue;
+      this.cursors[endpoint] = position;
+      if (retries.pending.size) this.pending[endpoint] = [...retries.pending.values()];
+      else delete this.pending[endpoint];
+    }
     return JSON.stringify({
       protocol: DISCOVERY_CACHE_VERSION,
       scope: recipient,

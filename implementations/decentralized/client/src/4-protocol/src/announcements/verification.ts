@@ -1,4 +1,5 @@
 import type { GraffitiObjectBase } from "@graffiti-garden/api";
+import type { InboxMessage } from "../../../1-services/index.js";
 import type {
   InboxPayload,
   ObjectUrlEncoder,
@@ -16,7 +17,25 @@ export type DecodedAnnouncement = Extract<
   InboxPayload,
   { storageReference: StorageReference }
 > &
-  ReturnType<ObjectUrlEncoder["decode"]>;
+  ReturnType<ObjectUrlEncoder["decode"]> &
+  Omit<InboxMessage, "payload">;
+
+/**
+ * If the object contains a single allowed ticket, it should only be for the
+ * named recipient. This prevents people from forwarding private messages
+ * and making them seem as if they were intended for the new recipient.
+ */
+export function checkTicketRecipient(
+  { actor: author, allowed }: DecodedAnnouncement,
+  recipient: string | null,
+) {
+  if (
+    allowed != null &&
+    !Array.isArray(allowed) &&
+    (allowed.actor !== recipient || recipient === author)
+  )
+    throw new InvalidAnnouncement("Ticket is not for this reader");
+}
 
 /**
  * Combine the verified bucket value with the fields disclosed by this inbox copy.

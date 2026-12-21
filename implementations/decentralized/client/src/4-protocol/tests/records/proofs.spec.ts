@@ -78,17 +78,26 @@ describe("record preparation and announcement verification", async () => {
   }
   const payload = payloadFor(prepared);
   const { storageReference } = payload;
-  function verify(
+  async function verify(
     announcement: InboxPayload,
     bytes = recordBytes,
     recipient: string | null = null,
   ) {
     assert(announcement.storageReference);
     vi.mocked(protocol.buckets.get).mockResolvedValue(bytes);
-    return protocol.verifyAnnouncement(
-      { ...announcement, ...objectUrls.decode(announcement.objectUrl) },
-      recipient,
+    const result = await protocol.resolveAnnouncement(
+      {
+        ...announcement,
+        ...objectUrls.decode(announcement.objectUrl),
+        messageId: "post",
+      },
+      "https://example.test/inbox",
+      { recipient, kind: announcement.kind },
     );
+    assert(result);
+    if ("error" in result) throw result.error;
+    assert("object" in result);
+    return result.object;
   }
 
   test("the author needs all channel names while a recipient can use one ticket", async () => {

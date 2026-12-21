@@ -114,6 +114,10 @@ describe("Object publication", () => {
         );
         await client.inboxes.send(personalInbox.serviceEndpoint, object, payload);
         await client.inboxes.send(decentralizedSharedInbox, object, payload);
+
+        // Cache the first announcement before the second key is added.
+        // Deleting from this device still needs to remove both keys.
+        if (key === keys[0]) await client.get(object, {}, author);
       }
 
       const deleteKey = StorageBuckets.prototype.delete;

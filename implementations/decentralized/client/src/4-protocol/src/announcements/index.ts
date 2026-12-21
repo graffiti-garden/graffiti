@@ -1,15 +1,11 @@
 export {
   type DecodedAnnouncement,
   InvalidAnnouncement,
+  checkTicketRecipient,
   objectFromDecodedAnnouncement,
   pairTicketsWithAttestations,
 } from "./verification.js";
-export type { InboxAccess, AnnouncementQuery } from "./query.js";
-export {
-  DeletionChecks,
-  DeletionEvidence,
-  type DeletionHint,
-} from "./deletion-checks.js";
+export type { InboxAccess, AnnouncementQuery, AnnouncementResult } from "./query.js";
 export { ObjectStorageKeys } from "./object-storage-keys.js";
 export {
   ObjectMessages,

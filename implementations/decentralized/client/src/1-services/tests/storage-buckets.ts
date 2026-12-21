@@ -30,6 +30,14 @@ export const storageBucketsTests = (
       await expect(buckets.get(endpoint, key)).rejects.toThrow(GraffitiErrorNotFound);
     });
 
+    it("can delete the same key twice", async () => {
+      const key = crypto.randomUUID();
+      await buckets.put(endpoint, key, Uint8Array.of(1), token);
+      await buckets.delete(endpoint, key, token);
+      await buckets.delete(endpoint, key, token);
+      expect(await buckets.has(endpoint, key)).toBe(false);
+    });
+
     it("a fresh read sees a write after a cacheable miss", async () => {
       const key = crypto.randomUUID();
       await expect(buckets.get(endpoint, key, { refresh: false })).rejects.toThrow(

@@ -451,6 +451,28 @@ describe("Discovery object errors", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
+  test.each(["reader-announcements", "object-storage-keys"])(
+    "a failed write to %s leaves the inbox position unchanged",
+    async (store) => {
+      const caches = mockCacheStorage();
+      const graffiti = new ValidationGraffiti();
+      const post = await graffiti.announcement("failed-write");
+      serveMessages(graffiti, [post.message]);
+      mockBucketDownloads(graffiti.buckets).mockResolvedValue(post.bytes);
+      const error = new DOMException("Write failed", "QuotaExceededError");
+      caches(store).put.mockRejectedValueOnce(error);
+
+      const failed = await collectDiscovery(graffiti.discover([channel], {}));
+      expect(failed.entries).toEqual([{ error, origin: inboxEndpoint }]);
+
+      // We can only recover the post by querying the inbox again.
+      graffiti.inboxes.getMessage.mockResolvedValue(undefined);
+      now += 60_000;
+      const next = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
+      expect(next.entries).toEqual([{ object: post.object }]);
+    },
+  );
+
   test("does not let another reader resume private pending announcements", async () => {
     const graffiti = new ValidationGraffiti();
     const { message } = await graffiti.announcement("private-pending");
@@ -496,7 +518,7 @@ describe("Discovery object errors", () => {
     try {
       await vi.waitFor(() => expect(cached).toHaveBeenCalled());
       // An in-flight scan may have already verified the second result.
-      await graffiti.objectStorageKeys.retire(
+      await graffiti.objectStorageKeys.forget(
         second.object.url,
         second.message.messageId,
       );

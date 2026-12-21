@@ -154,8 +154,16 @@ export class PendingChanges<T> {
       if (entry.error) {
         failed = true;
         yield entry;
-      } else if (accept(entry.object.url, entry.tombstone ? "deleted" : "published"))
-        yield entry;
+      } else if (entry.tombstone) {
+        const { url } = entry.object;
+        // A tombstone can confirm our own deletion. Otherwise leave room
+        // for a replacement key to restore the object during the same poll.
+        if (isDeleted(states.get(url))) states.set(url, "deleted");
+        else {
+          states.delete(url);
+          yield entry;
+        }
+      } else if (accept(entry.object.url, "published")) yield entry;
     }
     // Include changes accepted while the inboxes were being read.
     yield* localChanges(store, sequence);

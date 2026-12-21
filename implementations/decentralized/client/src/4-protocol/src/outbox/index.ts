@@ -43,7 +43,7 @@ export class Outbox<T> {
         deliveryProgress?: DeliveryProgress<T>,
       ): Promise<void>;
       delete(
-        deletion: { object: GraffitiObjectBase; data?: T } | { url: string },
+        deletion: { object: GraffitiObjectBase; data?: T },
         session: GraffitiSession,
         deliveryProgress?: DeliveryProgress<T>,
       ): Promise<GraffitiObjectBase>;
@@ -206,7 +206,7 @@ export class Outbox<T> {
     getObject: () => Promise<GraffitiObjectBase>,
   ) {
     const store = await this.store;
-    if (!store) return this.deliver.delete({ url }, session);
+    if (!store) return this.deliver.delete({ object: await getObject() }, session);
     return store.lock(url, async () => {
       const pending = await store.get(url);
       const object = pending?.object ?? (await getObject());
@@ -218,6 +218,8 @@ export class Outbox<T> {
         this.writes.remove(url);
         this.unloadWarning.remove(url);
       } else {
+        // Keep the original object so we can still announce its deletion
+        // once the bucket copy is gone.
         await this.enqueue(
           store,
           {

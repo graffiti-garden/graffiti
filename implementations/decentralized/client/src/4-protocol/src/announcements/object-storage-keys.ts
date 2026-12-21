@@ -1,46 +1,48 @@
 import { createCache } from "../../../0-shared/cache.js";
-import type { StorageReference } from "../../../3-encodings/index.js";
 import { discoveryCacheName } from "./cache-version.js";
 
-/** The locations where we verified each object in its author's bucket. */
+// Only this module needs to compare revisions.
+const revisionAtLookup = Symbol("revision");
+
+interface Lookup {
+  readonly url: string;
+  readonly keys?: readonly string[];
+  readonly [revisionAtLookup]: number;
+}
+
+/** The keys under which we found each object in its author's bucket. */
 export class ObjectStorageKeys {
   private readonly objects = createCache<{
+    keys?: string[];
     revision: number;
-    storageReferences?: StorageReference[];
   }>(discoveryCacheName("object-storage-keys"));
 
   /**
-   * Look up a URL's verified storage keys, most recently added first.
+   * Look up the verified keys for this URL, most recently added first.
    * An empty list means we removed the last verified key. An absent
-   * list means we have no history for this URL.
+   * list means we never verified one.
    */
-  async lookup(url: string) {
+  async lookup(url: string): Promise<Lookup> {
     const objects = await this.objects;
     const entry = await objects.get(url);
-    return {
-      url,
-      revision: entry?.revision ?? 0,
-      storageReferences: entry?.storageReferences,
-    };
+    return { url, keys: entry?.keys, [revisionAtLookup]: entry?.revision ?? 0 };
   }
 
   /**
-   * Add a verified key. Return false if a deletion during the bucket
-   * read means we need to verify the key again.
+   * Remember a key verified since the supplied lookup. Return false if
+   * a concurrent deletion may have removed the key during verification.
    */
-  async remember(
-    { url, revision }: { url: string; revision: number },
-    reference: StorageReference,
-  ): Promise<boolean> {
+  async remember(before: Lookup, key: string): Promise<boolean> {
     const objects = await this.objects;
+    const { url } = before;
     return objects.lock(
       async () => {
-        const current = await this.lookup(url);
-        const keys = current.storageReferences ?? [];
+        const { keys = [], revision = 0 } = (await objects.get(url)) ?? {};
         // A resend of an older announcement must not displace a newer key.
-        if (keys.some(({ key }) => key === reference.key)) return true;
-        if (current.revision !== revision) return false;
-        await objects.set(url, { revision, storageReferences: [reference, ...keys] });
+        if (keys.includes(key)) return true;
+        if (before[revisionAtLookup] !== revision) return false;
+
+        await objects.set(url, { keys: [key, ...keys], revision });
         return true;
       },
       "exclusive",
@@ -49,20 +51,18 @@ export class ObjectStorageKeys {
   }
 
   /** Forget these keys. Return true if the object has lost all verified keys. */
-  async retire(url: string, keys: string | ReadonlySet<string>): Promise<boolean> {
+  async forget(url: string, keys: string | ReadonlySet<string>): Promise<boolean> {
     const removed = typeof keys === "string" ? new Set([keys]) : keys;
     const objects = await this.objects;
     return objects.lock(
       async () => {
-        const current = await this.lookup(url);
+        const current = await objects.get(url);
+        const remaining = current?.keys?.filter((key) => !removed.has(key));
         // Even a rollback before the first verification invalidates in-flight reads.
-        const revision = current.revision + 1;
-        const remaining = current.storageReferences?.filter(
-          ({ key }) => !removed.has(key),
-        );
+        const revision = (current?.revision ?? 0) + 1;
         await objects.set(
           url,
-          remaining ? { revision, storageReferences: remaining } : { revision },
+          remaining ? { keys: remaining, revision } : { revision },
         );
         return remaining?.length === 0;
       },

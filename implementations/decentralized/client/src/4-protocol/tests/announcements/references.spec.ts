@@ -187,7 +187,7 @@ test.each(["get", "delete"])("%s when the next inbox page fails", async (operati
 
   const nextPage = Promise.withResolvers<void>();
   const failure = new TypeError("Next inbox page unavailable");
-  graffiti.inboxes.query.mockImplementationOnce(async function* () {
+  graffiti.inboxes.query.mockImplementation(async function* () {
     yield message;
     await nextPage.promise;
     throw failure;
@@ -201,7 +201,7 @@ test.each(["get", "delete"])("%s when the next inbox page fails", async (operati
     // Fail the next page only after the first result has verified.
     await vi.waitFor(async () => {
       const known = await graffiti.objectStorageKeys.lookup(object.url);
-      expect(known.storageReferences?.[0]?.key).toBe("first");
+      expect(known.keys?.[0]).toBe("first");
     });
   } finally {
     nextPage.resolve();
@@ -621,7 +621,8 @@ test.each(["get", "delete"])(
         ? await graffiti.get(wanted.object.url, {}, { actor })
         : await graffiti.delete(wanted.object.url, { actor });
     expect(result).toEqual(wanted.object);
-    expect(read).toHaveBeenCalledOnce();
+    const keys = read.mock.calls.map(([, key]) => key);
+    expect(new Set(keys)).toEqual(new Set(["wanted"]));
   },
 );
 

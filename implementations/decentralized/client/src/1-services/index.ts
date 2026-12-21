@@ -252,7 +252,8 @@ export interface StorageBuckets {
   ): Promise<Uint8Array>;
 
   /**
-   * Delete the value stored under a key.
+   * Delete the value stored under a key. Deletion is idempotent.
+   * If the key is already absent, an authorized deletion still succeeds.
    *
    * @throws {@link GraffitiErrorUnauthorized} if the access token is invalid.
    * @throws `GraffitiErrorForbidden` if the token does not allow deletions from this bucket.
