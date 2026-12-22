@@ -37,6 +37,6 @@ export type AnnouncementResult =
         refreshed: boolean;
       };
     }
-  | { missingKey: string; wasVerified: boolean }
+  | { keyMissing: true }
   | { error: Error }
   | undefined;

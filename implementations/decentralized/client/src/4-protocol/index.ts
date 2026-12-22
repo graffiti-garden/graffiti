@@ -810,7 +810,7 @@ export class Protocol implements Graffiti {
    * then verifying that the record matches the announcement using
    * {@link verifyAnnouncement}
    *
-   * Returns the object and resolution metadata on success, a missing key
+   * Returns the object and resolution metadata on success, `{ keyMissing: true }`
    * in the case of a possible deletion, errors for invalid or unavailable
    * announcements, and undefined for announcements that can be ignored.
    */
@@ -875,7 +875,8 @@ export class Protocol implements Graffiti {
         // If we've already seen the object under this key, the 404
         // is evidence of deletion. Otherwise, another discovery may
         // have already confirmed the deletion and forgotten the key.
-        return { missingKey: storageKey, wasVerified: known };
+        if (known) await this.objectStorageKeys.forget(cached, storageKey);
+        return { keyMissing: true };
       }
       if (cause instanceof GraffitiErrorTooLarge)
         return { error: new InvalidAnnouncement("Invalid inbox object", { cause }) };
@@ -912,25 +913,24 @@ export class Protocol implements Graffiti {
    */
   private async verifyDeletion(url: string): Promise<boolean | undefined> {
     // Look up the keys we have associated with this URL
-    const { keys } = await this.objectStorageKeys.lookup(url);
-    if (!keys) return;
+    const cached = await this.objectStorageKeys.lookup(url);
+    if (!cached.keys) return;
+    if (cached.keys.length === 0) return true;
 
     // Check whether each key still exists
-    const missingKeys = new Set<string>();
     const { actor } = this.objectUrlEncoder.decode(url);
-    let bucket: string | undefined;
-    for (const key of keys) {
-      bucket ??= await this.bucketFor(actor);
+    const bucket = await this.bucketFor(actor);
+    for (const key of cached.keys) {
       // We are assuming the bytes of the key have already been verified
       // and that keys are not reused for different bytes. So all we need
       // to do is check whether it exists, and we can stop at the first live one
-      if (await this.buckets.has(bucket, key)) break;
-
-      missingKeys.add(key);
+      if (await this.buckets.has(bucket, key)) return false;
+      await this.objectStorageKeys.forget(cached, key);
     }
 
-    // Forget the missing keys, returning true if no verified keys remain.
-    return this.objectStorageKeys.forget(url, missingKeys);
+    // We may have learned of another key while checking the ones above.
+    const current = await this.objectStorageKeys.lookup(url);
+    return current.keys?.length === 0;
   }
 
   /**
@@ -979,7 +979,7 @@ export class Protocol implements Graffiti {
 
   // ── BEGIN  URL lookup and deletion ─────────────────────────────────────────
 
-  /** An invalid URL cannot identify an object for lookup or deletion. */
+  /** Decode an object URL - any invalid URLs are implicit 404s */
   private decodeObjectUrl(url: string) {
     try {
       return this.objectUrlEncoder.decode(url);
@@ -988,10 +988,7 @@ export class Protocol implements Graffiti {
     }
   }
 
-  /**
-   * Look up the announcements for one object, including any deletion hints.
-   * A bad announcement says nothing about the other copies.
-   */
+  /** Look up all the announcements about one object */
   private async *announcementsForUrl(
     { serviceEndpoint, token }: InboxAccess,
     url: string,
@@ -1008,120 +1005,128 @@ export class Protocol implements Graffiti {
         // Make sure the payload points to the right object URL
         if (decoded.objectUrl === url) yield decoded;
       } catch (cause) {
+        // An invalid announcement shouldn't affect
+        // other announcements, just skip it
         if (!(cause instanceof InvalidAnnouncement)) throw cause;
       }
     }
   }
 
   /**
-   * Find the first inbox with a verified announcement for this URL. A post can
-   * have several announcements in one inbox, for example if the author
-   * has rotated its storage key.
-   *
-   * Return the object, the inbox and the sources we verified in that inbox,
-   * or undefined if none were found.
+   * Find verified announcements for a given URL from among the
+   * reader's available inboxes. Returns the announced object,
+   * the first inbox where it was found, and metadata about each
+   * verified announcement in that inbox.
+   * Returns undefined if no verified announcements are found.
    */
   private async lookupRecord(
+    /**
+     * Depending on whether we're getting or deleting an object,
+     * we make different decisions about caching and error handling.
+     * When getting an object, a single verified announcement is sufficient,
+     * even if it came from the cache or part of the search failed.
+     * To delete an object, we need to find every storage key, so we
+     * refresh the inbox and fail if the search is incomplete.
+     */
     operation: "get" | "delete",
     url: string,
     kind: Encodings.RecordKind,
-    inboxes: InboxAccess[],
     { session, refresh = false, maxSize }: GraffitiReadOptions,
   ) {
-    // A cached inbox can tell us where to find the object. To delete it
-    // we need to check for any new keys announced by another device.
-    const tryCachedInbox = operation === "get" && !refresh;
-    if (tryCachedInbox) {
-      // An empty list means we saw the last verified key disappear.
-      // A refresh can still find a replacement.
-      const { keys } = await this.objectStorageKeys.lookup(url);
-      if (keys?.length === 0) return;
+    const inboxes = this.inboxesFor(session, this.decodeObjectUrl(url).actor);
+
+    // Establish a search plan for the inboxes
+    // First, we will look through cached results, unless we are
+    // specifically asked to refresh or need every key for deletion.
+    const searches = [];
+    const deleting = operation === "delete";
+    if (!deleting && !refresh) {
+      for (const inbox of inboxes) searches.push({ inbox, refreshInbox: false });
     }
+    // Then, if we can't find anything in the cache, we search the inboxes normally
+    for (const inbox of inboxes) searches.push({ inbox, refreshInbox: true });
 
-    const missingKeys = new Set<string>();
-    let hasInboxHint = false;
-    let error: Error | undefined;
+    // On a get, if we retrieve empty results from some inboxes
+    // and an error from others, the ones that error could be
+    // holding results. Keep track of one of those errors to
+    // throw in case there is no other result.
+    let firstError: Error | undefined;
 
-    const search = async (refreshInbox: boolean) => {
-      for (const inbox of inboxes) {
-        const sources = [];
-        let object: GraffitiObjectBase | undefined;
-        const query = {
-          kind,
-          recipient: session?.actor ?? null,
-          maxSize,
-          // After a 404, an older key may still have cached bytes. Check the
-          // bucket before accepting those bytes as proof the object still exists.
-          // Delete only needs to verify which keys held it.
-          refreshBucket: operation === "get" && (refreshInbox || missingKeys.size > 0),
-        };
-        try {
-          const announcements = this.announcementsForUrl(inbox, url, refreshInbox);
-          const results = mapConcurrent(announcements, 128, async (decoded) => {
-            if (!decoded.storageReference) {
-              hasInboxHint = true;
-              return;
-            }
-            // A fresh inbox query may reveal a new key for the same URL.
-            // We don't need to check a missing key twice.
-            if (missingKeys.has(decoded.storageReference.key)) return;
-            return this.resolveAnnouncement(decoded, inbox.serviceEndpoint, query);
-          });
-          for await (const result of results) {
-            if (!result) continue;
-            if ("object" in result) {
-              if (!isActorAllowedGraffitiObject(result.object, session)) continue;
-              object = result.object;
-              sources.push(result.source);
-            } else if ("missingKey" in result) {
-              if (result.wasVerified) missingKeys.add(result.missingKey);
-            } else if (!(result.error instanceof InvalidAnnouncement)) {
-              // Ignore invalid announcements. Keep the first service failure.
-              error ??= result.error;
-            }
+    // Have we seen a deletion hint or a missing storage key
+    // in any of the inboxes so far?
+    let shouldCheckDeletion = false;
+
+    for (const { inbox, refreshInbox } of searches) {
+      let object: GraffitiObjectBase | undefined;
+      const sources = [];
+
+      // Look up announcements for this URL in the inbox
+      const announcements = this.announcementsForUrl(inbox, url, refreshInbox);
+
+      // On a get, refresh the bucket if the inbox is being refreshed
+      const refreshBucket = operation === "get" && refreshInbox;
+
+      // Resolve the announcements concurrently, up to 128 at a time
+      const query = { kind, recipient: session?.actor ?? null, maxSize, refreshBucket };
+      const results = mapConcurrent(announcements, 128, async (decoded) => {
+        if (!decoded.storageReference) {
+          // Mark a deletion hint
+          shouldCheckDeletion = true;
+          return;
+        }
+        return this.resolveAnnouncement(decoded, inbox.serviceEndpoint, query);
+      });
+
+      try {
+        for await (const result of results) {
+          if (!result) continue;
+
+          if ("object" in result) {
+            // If the reader is not allowed it, just end now
+            if (!isActorAllowedGraffitiObject(result.object, session)) return;
+
+            object = result.object;
+            sources.push(result.source);
+          } else if ("keyMissing" in result) {
+            shouldCheckDeletion = true;
+          } else if (!(result.error instanceof InvalidAnnouncement)) {
+            // Ignore invalid announcements. Keep the first service failure.
+            firstError ??= result.error;
           }
-        } catch (cause) {
-          // A later page can fail after we already verified a copy.
-          if (cause instanceof Services.GraffitiErrorUnauthorized) throw cause;
-          error ??= cause instanceof Error ? cause : new Error(String(cause));
         }
-        if (object) return { object, inbox, sources };
+      } catch (cause) {
+        if (cause instanceof Services.GraffitiErrorUnauthorized) throw cause;
+        firstError ??= cause instanceof Error ? cause : new Error(String(cause));
       }
-    };
 
-    // Try cached results first unless asked to refresh. If none of
-    // them work, ask the inboxes again.
-    const cached = tryCachedInbox ? await search(false) : undefined;
-    let found = cached ?? (await search(true));
+      // If we are deleting, throw any error we have - we need
+      // to learn all the sources to remove them. But if we are
+      // deleting, we can still get an announcement from one inbox
+      // even if another errors
+      if (deleting && firstError) throw firstError;
 
-    try {
-      // We may have already gotten a 404 while reading an announcement.
-      // Forget all missing keys together once the other reads have finished.
-      if (missingKeys.size) await this.objectStorageKeys.forget(url, missingKeys);
+      if (!object) continue;
 
-      // A deletion can invalidate a cached result. Only a reader needs
-      // to decide whether to show the object. A deletion hint can't
-      // change which keys the author wants to delete.
-      if (operation === "get" && (hasInboxHint || missingKeys.size > 0)) {
-        // Two reads of the same key can finish in either order.
-        // A 404 rules out that key even if the other read succeeded.
-        const confirmedInBucket = found?.sources.some(
-          ({ refreshed, storageKey }) => refreshed && !missingKeys.has(storageKey),
-        );
-        if (!confirmedInBucket) {
-          const deletion = await this.resolveDeletion(url, session);
-          if (deletion?.confirmed) found = undefined;
+      // If we suspect deletion, check that the object is still there
+      // before returning a cached copy.
+      const hasFreshCopy = sources.some(({ refreshed }) => refreshed);
+      if (!deleting && shouldCheckDeletion && !hasFreshCopy) {
+        try {
+          if (await this.verifyDeletion(url)) continue;
+        } catch {
+          // If the bucket is unavailable, get can still use the cached copy.
         }
       }
-    } catch (cause) {
-      error ??= cause instanceof Error ? cause : new Error(String(cause));
+
+      return { object, inbox, sources };
     }
 
-    // Get needs one valid copy. Delete must be sure we checked every key.
-    // An unavailable bucket could hide a valid copy. Stop before
-    // deleting anything so we can try the whole operation again.
-    if (error && (!found || operation === "delete")) throw error;
-    return found;
+    // If we've gotten this far with no object, throw the error
+    if (firstError) throw firstError;
+
+    // Wait to unpin the original message until we've searched all the
+    // inboxes. Another inbox may have announced a replacement key.
+    if (!deleting && shouldCheckDeletion) await this.resolveDeletion(url, session);
   }
 
   /**
@@ -1140,7 +1145,7 @@ export class Protocol implements Graffiti {
     const url = unpackObjectUrl(urlOrObject);
 
     // Check the session before serving even a local result.
-    const inboxes = this.inboxesFor(session, this.decodeObjectUrl(url).actor);
+    if (session) this.sessions.resolveSession(session);
 
     // See if the post is in our outbox. If it is, we can use it directly,
     // otherwise we need to look it up in the inboxes with lookupRecord
@@ -1148,7 +1153,7 @@ export class Protocol implements Graffiti {
       requestedKind === "object" && (await this.outbox.changes.get(url, session));
     const found = pending
       ? { object: pending }
-      : await this.lookupRecord("get", url, requestedKind, inboxes, options);
+      : await this.lookupRecord("get", url, requestedKind, options);
     if (!found) throw new GraffitiErrorNotFound("Object not found");
 
     // Mask the Graffiti channels and allowed lists per the spec
@@ -1179,6 +1184,8 @@ export class Protocol implements Graffiti {
     );
   };
 
+  // TODO: good til here
+
   /**
    * Delete an object, saving progress along the way to restore with
    * the outbox if things fail and need a retry.
@@ -1205,25 +1212,22 @@ export class Protocol implements Graffiti {
       throw new GraffitiErrorForbidden("Cannot delete another actor's object");
     }
 
-    // Storage was already deleted. Only the failed hints need another attempt.
+    // Check if storage was already deleted.
+    // If thats the case, only the failed announcements need to be retried
     if (deliveryProgress?.retryingSends) {
       await this.announce({ object }, storedSession, deliveryProgress);
       return object;
     }
 
     // 1. Find the storage keys in our own inbox. During a rotation,
-    // several keys can hold the same object. Verify each announcement
-    // before deleting anything since anyone can send us a key.
-    const lookup = await this.lookupRecord(
-      "delete",
-      objectUrl,
-      kind,
-      this.inboxesFor(session, author),
-      { session },
-    );
+    // several keys can hold the same object. Each announcement is
+    // verified - anyone can send us an announcement and we don't want
+    // to delete an unrelated key just because someone claimed it was for this object.
+    const lookup = await this.lookupRecord("delete", objectUrl, kind, { session });
 
     // We can finish a queued deletion after losing the bucket's reply.
     // We still have the object needed to send its deletion hint.
+    // TODO: if we don't have a lookup, how can we proceed here?
     if (!lookup && !deliveryProgress)
       throw new GraffitiErrorNotFound("Object not found");
 
@@ -1243,21 +1247,18 @@ export class Protocol implements Graffiti {
     if (data) storageKeys.add(data.storageReference.key);
 
     const cached = await this.objectStorageKeys.lookup(objectUrl);
-    const keysToForget = new Set<string>();
-    try {
-      for (const key of storageKeys) {
-        await this.buckets.delete(serviceEndpoint, key, token);
-        keysToForget.add(key);
-      }
-      // Once all deletes succeed, also forget any old keys the inbox no
-      // longer advertises.
-      if (storageKeys.size) {
-        for (const key of cached.keys ?? []) keysToForget.add(key);
-      }
-    } finally {
+    for (const key of storageKeys) {
+      await this.buckets.delete(serviceEndpoint, key, token);
       // If interrupted, forget only the keys we managed to delete.
-      if (keysToForget.size)
-        await this.objectStorageKeys.forget(objectUrl, keysToForget);
+      await this.objectStorageKeys.forget(objectUrl, key);
+    }
+
+    // Once all deletes succeed, also forget any old keys the inbox no
+    // longer advertises.
+    if (storageKeys.size) {
+      for (const key of cached.keys ?? []) {
+        if (!storageKeys.has(key)) await this.objectStorageKeys.forget(objectUrl, key);
+      }
     }
 
     // 3. Only public posts went to shared inboxes. Find the announcements
@@ -1494,21 +1495,11 @@ export class Protocol implements Graffiti {
      * return a tombstone for the original object if it matches this query.
      * If we can't reconstruct a required tombstone, expire the cursor.
      */
-    const tombstoneFor = async (url: string, origin: string, missingKey?: string) => {
+    const tombstoneFor = async (url: string, origin: string) => {
       const previous = reported.get(url);
-      // A repeated hint can wait for an existing retry. A 404 gives us
-      // new evidence about a particular key, so act on it right away.
-      if (
-        missingKey === undefined &&
-        (previous === "deleted" || deletionRetries.pending.has(url))
-      )
-        return;
+      // A repeated hint or 404 can wait for an existing retry.
+      if (previous === "deleted" || deletionRetries.pending.has(url)) return;
       try {
-        // A bucket miss matters to everyone who verified that key,
-        // even if this reader has nothing to retract.
-        if (missingKey !== undefined)
-          await this.objectStorageKeys.forget(url, missingKey);
-
         // A fresh scan can retract only what it returned in this scan.
         const needsTombstone = cursor.isContinuation || previous === "live";
         const deletion = await this.resolveDeletion(url, session);
@@ -1522,7 +1513,6 @@ export class Protocol implements Graffiti {
           deletion.messageReference,
           inboxes,
         );
-        deletionRetries.pending.delete(url);
         const object = original && (await visibleToReader(original));
         if (!object || !matchesSchema(object)) return;
         reported.set(url, "deleted");
@@ -1583,21 +1573,16 @@ export class Protocol implements Graffiti {
       }
       if (!read) return;
       if ("error" in read) return failedRead(read.error);
-      if ("object" in read) {
-        const object = await visibleToReader(read.object);
-        if (!object) return;
-        // Retain each verified personal copy, even if another inbox
-        // returned it first or the app's schema filters it out.
-        await this.pinPersonalMessages(inbox, [read.source]);
-        if (reported.get(url) === "live" || !matchesSchema(object)) return;
-        reported.set(url, "live");
-        return { object };
-      }
+      if ("keyMissing" in read) return tombstoneFor(url, origin);
 
-      if (read.wasVerified) return tombstoneFor(url, origin, read.missingKey);
-      // Another discovery may have already removed the key. We still
-      // owe this reader a tombstone, or a signal to restart the search.
-      if (cursor.isContinuation) return tombstoneFor(url, origin);
+      const object = await visibleToReader(read.object);
+      if (!object) return;
+      // Retain each verified personal copy, even if another inbox
+      // returned it first or the app's schema filters it out.
+      await this.pinPersonalMessages(inbox, [read.source]);
+      if (reported.get(url) === "live" || !matchesSchema(object)) return;
+      reported.set(url, "live");
+      return { object };
     };
 
     // Finish each announcement before processing another for the same URL,

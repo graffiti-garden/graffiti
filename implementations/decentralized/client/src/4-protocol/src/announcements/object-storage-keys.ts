@@ -40,7 +40,14 @@ export class ObjectStorageKeys {
         const { keys = [], revision = 0 } = (await objects.get(url)) ?? {};
         // A resend of an older announcement must not displace a newer key.
         if (keys.includes(key)) return true;
-        if (before[revisionAtLookup] !== revision) return false;
+
+        const missing = before.keys?.filter((other) => !keys.includes(other)) ?? [];
+        if (missing.includes(key)) return false;
+
+        // Each removal advances the revision once. If the missing
+        // keys don't account for every change, this key may have come and
+        // gone while we were reading it. Check the bucket again.
+        if (revision - before[revisionAtLookup] !== missing.length) return false;
 
         await objects.set(url, { keys: [key, ...keys], revision });
         return true;
@@ -51,27 +58,24 @@ export class ObjectStorageKeys {
   }
 
   /**
-   * Forget these keys. Return true if the object has lost all verified keys,
-   * even if another read already removed the last one.
+   * Forget one key. When we see a 404, pass the original lookup so
+   * multiple readers can report the same removal without counting it twice.
+   * When we delete the key ourselves, pass the URL. We may be rolling
+   * back an upload that no reader has verified yet.
    */
-  async forget(url: string, keys: string | ReadonlySet<string>): Promise<boolean> {
-    const removed = typeof keys === "string" ? new Set([keys]) : keys;
-    // With nothing to forget, just look up the current keys. Changing the
-    // revision would make concurrent verifications start over.
-    if (removed.size === 0) return (await this.lookup(url)).keys?.length === 0;
-
+  async forget(before: Lookup | string, key: string): Promise<void> {
     const objects = await this.objects;
-    return objects.lock(
+    const url = typeof before === "string" ? before : before.url;
+    await objects.lock(
       async () => {
         const current = await objects.get(url);
-        const remaining = current?.keys?.filter((key) => !removed.has(key));
-        // Even a rollback before the first verification invalidates in-flight reads.
+        if (typeof before !== "string" && !current?.keys?.includes(key)) return;
+        const remaining = current?.keys?.filter((other) => other !== key);
         const revision = (current?.revision ?? 0) + 1;
         await objects.set(
           url,
           remaining ? { keys: remaining, revision } : { revision },
         );
-        return remaining?.length === 0;
       },
       "exclusive",
       url,

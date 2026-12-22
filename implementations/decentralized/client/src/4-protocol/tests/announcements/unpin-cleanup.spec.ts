@@ -151,7 +151,7 @@ describe("Deleted announcement cleanup", () => {
     await vi.waitFor(() => expect(warn).toHaveBeenCalled());
   });
 
-  test("an unverified 404 leaves an orphaned pin alone", async () => {
+  test("a 404 for an object we never verified leaves its pin alone", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
     const graffiti = new ValidationGraffiti();
     const original = await graffiti.announcement("missing");
@@ -236,31 +236,64 @@ describe("Deleted announcement cleanup", () => {
     );
     expect(deleted.entries).toEqual([{ tombstone: true, object: original.object }]);
     expect(JSON.parse(deleted.cursor).hints).toEqual([]);
-    expect(unpin).toHaveBeenCalledExactlyOnceWith(
+    expect(unpin).toHaveBeenCalledWith(
       inboxEndpoint,
       original.message.messageId,
       "session-token",
     );
     clock.mockReturnValue(Date.now() + 1000);
     read.mockClear();
-    unpin.mockResolvedValue();
+    unpin.mockClear().mockResolvedValue();
     const continued = await collectDiscovery(
       graffiti.continueDiscover(deleted.cursor, { actor }),
     );
     expect(continued.entries).toEqual([]);
     expect(read).not.toHaveBeenCalled();
-    // Replaying old announcements may recheck storage but never retries cleanup.
+    expect(unpin).not.toHaveBeenCalled();
+
+    // Seeing the old announcement again may repeat the unpin.
     for (const refresh of [false, true]) {
       const replay = await collectDiscovery(
         graffiti.discover([channel], {}, { session: { actor }, refresh }),
       );
       expect(replay.entries).toEqual([]);
     }
-    expect(unpin).toHaveBeenCalledOnce();
+    for (const args of unpin.mock.calls)
+      expect(args).toEqual([
+        inboxEndpoint,
+        original.message.messageId,
+        "session-token",
+      ]);
+  });
+
+  test("get keeps the personal message pinned if the inbox refresh finds a replacement key", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("original");
+    mockSession(graffiti);
+    serveMessages(graffiti, [message]);
+    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+    const session = { actor };
+    await graffiti.get(object.url, {}, session);
+
+    // The old key is gone. Only the refreshed inbox has the new one.
+    const hint = { messageId: "hint", payload: inboxPayload(object) };
+    const replacement = {
+      messageId: "replacement",
+      payload: inboxPayload(object, { key: "new", size: bytes.length }),
+    };
+    vi.spyOn(graffiti.buckets, "has").mockImplementation(
+      async (_, key) => key === "new",
+    );
+    graffiti.inboxes.query.mockImplementation((_, __, options) =>
+      inboxStream(options?.refresh ? [hint, replacement] : [hint]),
+    );
+
+    await expect(graffiti.get(object.url, {}, session)).resolves.toEqual(object);
+    expect(graffiti.inboxes.unpin).not.toHaveBeenCalled();
   });
 
   test.each(["originals", "hint only"])(
-    "a refreshed get releases the saved personal message once despite key rotation (%s)",
+    "a refreshed get releases only the saved personal message after key rotation (%s)",
     async (mode) => {
       const graffiti = new ValidationGraffiti();
       const { object, message, bytes } = await graffiti.announcement("original");
@@ -291,12 +324,10 @@ describe("Deleted announcement cleanup", () => {
         graffiti.get(object.url, {}, { session: { actor }, refresh: true });
       await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
       const unpin = graffiti.inboxes.unpin;
+      expect(unpin).toHaveBeenCalled();
       await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);
-      expect(unpin).toHaveBeenCalledExactlyOnceWith(
-        inboxEndpoint,
-        message.messageId,
-        "session-token",
-      );
+      for (const args of unpin.mock.calls)
+        expect(args).toEqual([inboxEndpoint, message.messageId, "session-token"]);
     },
   );
 
@@ -314,8 +345,7 @@ describe("Deleted announcement cleanup", () => {
     await expect(
       graffiti.get(original.object.url, {}, { session: { actor }, refresh: true }),
     ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
-    await collectDiscovery(graffiti.discover([channel], {}, { actor }));
-    expect(unpin).toHaveBeenCalledExactlyOnceWith(
+    expect(unpin).toHaveBeenCalledWith(
       inboxEndpoint,
       original.message.messageId,
       "session-token",
@@ -346,7 +376,7 @@ describe("Deleted announcement cleanup with server", () => {
     await expect.poll(sponsored).toHaveLength(0);
   });
 
-  test("omits old deletions without repeating unpin requests", async () => {
+  test("omits old deletions when searching again", async () => {
     const [session] = sessions;
     const graffiti = createGraffiti();
     const object = await graffiti.post(
@@ -355,18 +385,20 @@ describe("Deleted announcement cleanup with server", () => {
     );
     await collectDiscovery(graffiti.discover(object.channels, {}, { session }));
     await graffiti.delete(object, session);
-    const unpin = vi.spyOn(InboxService.prototype, "unpin");
-    try {
-      for (const refresh of [false, true]) {
-        const replay = await collectDiscovery(
-          graffiti.discover(object.channels, {}, { session, refresh }),
-        );
-        expect(replay.entries).toEqual([]);
-      }
-      expect(unpin).not.toHaveBeenCalled();
-    } finally {
-      unpin.mockRestore();
+    for (const refresh of [false, true]) {
+      const replay = await collectDiscovery(
+        graffiti.discover(object.channels, {}, { session, refresh }),
+      );
+      expect(replay.entries).toEqual([]);
     }
+    // Replaying the deletion may repeat an unpin. The message stays unpinned.
+    await expect
+      .poll(async () =>
+        (await environment.inboxMessagesFor(object.url)).filter(
+          (row) => row.sponsor === owner.accountId,
+        ),
+      )
+      .toHaveLength(0);
   });
 
   test("a fresh reader ignores orphaned announcements after a failed unpin", async () => {

@@ -12,7 +12,9 @@ To move a bucket, copy the records under their existing keys before updating the
 
 An author must never use the same storage key for different bytes, even after deletion or a move between buckets. An upload retry can use the same key for the same bytes.
 
-To rotate a key, copy the bytes first, announce the new key under the same URL and keep the old one live during the handover. A reader who verifies the replacement keeps it even if a download started on the old current key finishes later. Overlap alone cannot guarantee a safe switch. Readers can be offline, and a reader seeing two live keys for the first time has no ordering information to tell which one is newer.
+To rotate a key, copy the bytes first, announce the new key under the same URL and keep the old one live during the handover. A reader who verifies the replacement keeps it even if a download started on the old key finishes later. Overlap alone cannot guarantee a safe switch. Readers can be offline, and a reader seeing two live keys for the first time has no ordering information to tell which one is newer.
+
+Avoid rotating a key and deleting the same object at the same time. A deletion can miss a key announced after it checks the author's personal inbox. The protocol doesn't coordinate these operations across devices.
 
 ## The three designs we tried
 
@@ -28,10 +30,10 @@ Follow the service, primitive and encoder calls in [index.ts](index.ts). The [st
 
 1. **Find services.** `inboxesFor` selects the session's inboxes or the defaults for guests. `bucketFor` and `personalInboxFor` resolve an actor's DID and read the corresponding endpoint. [Accounts](src/accounts/) manages sessions, handles and login.
 2. **Post.** `prepareForStorage` creates the attestations, encodes the record, derives its URL and chooses a random storage key. The outbox calls `publishRecord` to write the bytes under that key. `announce` sends to the author first, then to every shared inbox for a public post or each allowed recipient for a private post.
-3. **Read.** Get, delete and discovery pass inbox messages to `readAnnouncements`. Copies pointing to the same URL and storage key can share a download. For each message, `verifyAnnouncement` checks the bytes against the URL and verifies that message's channel claims and tickets. Get and discovery then apply the reader's visibility rules.
+3. **Read.** Get, delete and discovery use `resolveAnnouncement` to read the record from the author's bucket. It passes the bytes to `verifyAnnouncement`, which checks them against the URL and checks the message's channel claims and tickets against the record. If verification succeeds, `resolveAnnouncement` remembers where we found the object. To reconstruct a tombstone, we can pass previously downloaded bytes to `verifyAnnouncement` without remembering the key again.
 4. **Get.** `getRecord` looks for a pending change in the outbox first, then uses `lookupRecord` to search the reader’s inboxes by URL. Authors look in their personal inbox. If no announcement verifies with cached results allowed, try the inboxes again with a refresh. An explicit refresh goes straight to that step. The protocol checks the size of the reader's view, requests pins for personal copies and then checks the schema.
-5. **Delete.** The outbox cancels an unsent post or schedules a deletion. `deleteRecord` uses the same lookup to check each complete announcement in the author's personal inbox against fresh bucket bytes. It can find the keys on a new device without any local history. It deletes the keys it just verified and forgets older cached locations, even if their announcements are no longer in the inbox. It calls the same `announce` with the original object as the index and just its URL in the hint payload. Two keys can overlap during rotation. Retries of one queued post use the same key.
-6. **Discover.** `discoverObjects` combines pending changes with matches from `discoverFromInboxes`. A single cursor tracks progress in the outbox and in each inbox. [DeletionChecks](src/announcements/deletion-checks.ts) collects deletion hints and reports of missing keys. Once the inboxes finish, the protocol checks each affected URL once, with up to 32 checks in flight. This gives every inbox a chance to announce a replacement key. A confirmed deletion returns a tombstone with the original object as seen by the reader.
+5. **Delete.** The outbox cancels an unsent post or schedules a deletion. `deleteRecord` refreshes the author's personal inbox to find any new storage keys. It can find the keys on a new device without any local history. It verifies each announcement and can reuse cached bytes for keys it already verified. It ignores deletion hints because it will delete every verified copy anyway. It calls the same `announce` with the original object as the index and just its URL in the hint payload.
+6. **Discover.** `discoverObjects` combines pending changes with matches from `discoverFromInboxes`. A single cursor tracks progress in the outbox and in each inbox. `announcementsForChannels` merges new messages with retries from earlier polls. `readPost` verifies each post and checks whether it matches. For a deletion hint or missing key, `tombstoneFor` checks whether we need to return a tombstone with the original object as seen by the reader.
 
 [Media](src/media.ts) uses the same record operations for the descriptor and the bucket service for the raw file.
 
@@ -39,22 +41,29 @@ Follow the service, primitive and encoder calls in [index.ts](index.ts). The [st
 
 [`announce`](index.ts) chooses each inbox’s index and payload. [DeliveryProgress](src/outbox/delivery-progress.ts) remembers which destinations need another attempt. The author keeps all tickets and channel names. Each other recipient gets one ticket. The protocol encodes the payload, sends it with the index and requests pins for the author's successful copies. The inbox service records these requests locally. Publication can finish before the provider applies them.
 
-On the way back, [AnnouncementQuery](src/announcements/query.ts) describes what the reader is looking for. Get and delete check the URL in the payload against the requested URL. Discovery asks each inbox for matching channels and verifies membership against the stored attestation. Get and discovery mask the verified object for the reader before checking the schema. All inboxes in a search share the same recipient, limits, selection rules and [deletion checks](src/announcements/deletion-checks.ts). A later message can establish a replacement key before the client checks for deletion.
+On the way back, [AnnouncementQuery](src/announcements/query.ts) describes what the reader is looking for. Get and delete check the URL in the payload against the requested URL. Discovery asks each inbox for matching channels and verifies membership against the stored attestation. Get and discovery mask the verified object for the reader before checking the schema.
 
-[mapConcurrent](../0-shared/map-concurrent.ts) runs up to 128 checks per inbox. Each result can reach the app as soon as its check finishes, even if an earlier message is still waiting on storage. [DiscoveryCursor](src/announcements/discovery/cursor.ts) saves each inbox’s position together with any failed reads once the stream finishes. Later polls retry those reads when due, alongside new arrivals. Discovery requests retention as each eligible personal message reaches the local schema check. Closing a stream early leaves those requests in the inbox service.
+[mapConcurrent](../0-shared/map-concurrent.ts) handles up to 128 messages at a time across the inboxes in one discovery. A [KeyedQueue](../0-shared/keyed-queue.ts) processes messages for the same URL in the order the client receives them. Other URLs can make progress while one waits on storage.
+
+[DiscoveryCursor](src/announcements/discovery/cursor.ts) saves each inbox’s position together with any failed reads once the stream finishes. Later polls retry those reads when due, alongside new arrivals. If we couldn’t save the verification history, we keep that inbox’s previous position so we can read it again even if the message is unavailable by ID. Discovery requests retention as each eligible personal message reaches the local schema check. Closing a stream early leaves those requests in the inbox service.
 
 | Question | Entry point | Responsibility |
 | --- | --- | --- |
 | Which messages match? | [Inboxes](../1-services/index.ts) | Return matching messages and a cursor. Retrieve an individual message by ID when available. |
-| Where did we verify this object? | [ObjectStorageKeys](src/announcements/object-storage-keys.ts) | Remember the verified keys and record sizes for a URL across readers. |
+| Where did we verify this object? | [ObjectStorageKeys](src/announcements/object-storage-keys.ts) | Remember the verified storage keys for a URL across readers. |
 | Which message can reconstruct a reader's object? | [ObjectMessages](src/announcements/object-messages.ts) | Remember the first verified inbox and message ID for each reader and URL. |
-| Does the author's bucket support this announcement? | [`verifyAnnouncement`](index.ts) | Resolve the bucket with `bucketFor`, read the announced key within its size bound and check the content address, channel claims and recipient proofs. |
-| What if the read fails? | [`readAnnouncement`](index.ts) | A 404 reports a missing key to `checkDeletion`. A bad proof disqualifies one message. A temporary outage leaves discovery a retry. |
+| Where do we get the object? | [`resolveAnnouncement`](index.ts) | Read the announced key from the author's bucket and remember where we found the object once the bytes verify. |
+| Does the record support this announcement? | [`verifyAnnouncement`](index.ts) | Check the size, content address, kind, channel claims and recipient proofs and return the object for this reader. |
+| What if the read fails? | [`resolveAnnouncement`](index.ts) | A 404 on a previously verified key tells us that key is missing. A bad proof disqualifies one message. A temporary outage leaves discovery a retry. |
 | Which messages should we retain? | [Publication, reading and deletion](index.ts) | Pin the author’s copies and eligible personal messages before local schema filtering. Release known copies after confirmed deletion. |
 | What happens if a bucket is offline? | [Discovery cursor](src/announcements/discovery/cursor.ts) | Remember failed reads per inbox. Let other results through and retry when due. |
-| Which objects answer this channel query? | [`discoverFromInboxes`](index.ts) | Filter the visible objects. [Discovery helpers](src/announcements/discovery/) merge results across inboxes and keep a position for each source. |
+| Which objects answer this channel query? | [`discoverFromInboxes`](index.ts) | Filter the visible objects. [Discovery helpers](src/announcements/discovery/) merge messages across inboxes and keep a position for each source. |
 
-Anyone can announce a nonexistent key or send a deletion hint. Neither proves that a post is gone. The protocol groups hints and bucket misses by URL. A 404 counts against a previously verified key unless a later read verifies it again. During rotation, a missing key rules out only that location. Any other verified key that still exists keeps the object live. Discovery waits for all inboxes so a replacement can arrive during the same poll. It reads the saved message IDs once per affected URL, even if many messages report the same missing key.
+Anyone can announce a nonexistent key or send a deletion hint. Neither proves that a post is gone. We forget a previously verified key when the bucket returns a 404 for it. During rotation, a missing key rules out only that location.
+
+If a URL lookup just read the object from the bucket, we know it still exists. We can ignore the hint and forget any missing keys. Cached bytes alone cannot settle a deletion. In that case, a hint or a 404 on any verified key prompts us to check the remaining keys until we find a live copy or confirm they're all gone.
+
+If a deletion hint arrives while discovery is verifying a post, it waits for that verification so it can check the key we just learned. If the hint comes first, a later announcement must prove the object still exists before restoring it. During key rotation a reader can see a tombstone followed by the same object under its new key, even within one poll. Rotating a key doesn't require sending a deletion hint.
 
 ## Local writes and recovery
 
@@ -64,7 +73,7 @@ Delivery starts in the background by default. Set `gracePeriod` in milliseconds 
 
 The outbox saves the object and whatever data the protocol needs to deliver it. It marks a post as started before the first attempt. If the page closes during an upload, deleting the post later can still remove the uploaded bytes even if no inbox received the announcement.
 
-The protocol chooses one key per post. After uploading, it asks the outbox to save only the data needed to announce the post, then sends the announcements. If saving that progress fails, the protocol tries to remove the unreachable upload. Once progress is saved, a retry checks that the key still exists. It never uploads the bytes again, since another device may have deleted them. If the author cancels an upload before it reaches their inbox, the outbox still has the key it chose. The client checks whether that key exists before deleting it.
+The protocol chooses one key per post. After uploading, it asks the outbox to save only the data needed to announce the post, then sends the announcements. If saving that progress fails, the protocol tries to remove the unreachable upload. Once progress is saved, a retry checks that the key still exists. It never uploads the bytes again, since another device may have deleted them. If the author cancels an upload before it reaches their inbox, the outbox still has the key it chose. The client can delete it without checking whether the upload arrived because bucket deletion is idempotent.
 
 The outbox remembers failed sends by recipient actor or shared inbox endpoint. A recipient's DID lookup can fail before we know the inbox address, so we retry the lookup too. Once the bucket confirms deletion, retrying a hint skips storage entirely. The original object remains the index so a query that matched the post can also find its deletion.
 
@@ -82,7 +91,7 @@ Media bypasses the outbox. If publication fails, the protocol attempts to remove
 
 A DID lookup failure or an unavailable bucket leaves the object's status unknown. The discovery cursor remembers failed reads by message ID within each inbox and failed deletion checks by URL across all inboxes. Both use the same [retry queue](src/announcements/discovery/retry-queue.ts). Each poll takes up to 32 eligible items from each queue. Failed attempts return to the back of the queue with a delay that doubles from one second up to one minute.
 
-The stream reports each failed attempt once. While a retry is waiting, new arrivals still come through. A repeated hint leaves the deadline unchanged. A 404 on the last verified key can settle a pending deletion immediately.
+The stream reports each failed attempt once. While a retry is waiting, new arrivals still come through. A repeated hint or a 404 for the same URL leaves the retry deadline unchanged.
 
 ## Where performance optimizations belong
 
@@ -94,13 +103,13 @@ Keep decisions that depend on the reader, the query or evidence from several ser
 
 The [inbox service](../1-services/src/inboxes/index.ts) owns query history. A refresh checks for new arrivals. With `refresh: false` the service can replay a completed query without contacting the provider. History stores immutable messages by inbox, access grant and ID. A pin belongs to one reader and can change. A replay can therefore omit `pinnedByMe`. A fresh result can also predate a queued change. A repeated pin is safe.
 
-[ObjectStorageKeys](src/announcements/object-storage-keys.ts) remembers where we verified each URL in the author's bucket. `lookup` returns the known storage references. `remember` adds a verified location and `retire` removes one or more locations together. A missing history tells us nothing about deletion. An empty list means we removed the last verified key.
+[ObjectStorageKeys](src/announcements/object-storage-keys.ts) remembers where we verified each URL in the author's bucket. `lookup` returns the known keys. After verifying a key, pass the lookup result and the key to `remember` so it can detect a concurrent deletion. `forget` removes one key at a time, as soon as we learn it's gone. A missing list tells us nothing about deletion. An empty list means we removed the last verified key.
 
-[ObjectMessages](src/announcements/object-messages.ts) remembers the first verified message ID and inbox for each reader of an object. Anyone can resend a genuine announcement, so a duplicate cannot replace the original. The inbox holds the message itself. Get uses the inbox's URL query. Discovery retrieves the saved message by ID to reconstruct a tombstone. If the message or original bytes are missing, the cursor expires and the app can rebuild its results.
+[ObjectMessages](src/announcements/object-messages.ts) remembers the first verified message ID and inbox for each reader of an object. Anyone can resend a genuine announcement, so a duplicate cannot replace the original. The inbox holds the message itself. Get uses the inbox's URL query. Discovery uses `reconstructDeletedObject` to retrieve the saved message by ID and verify it against the original bytes for a tombstone. If the message or original bytes are missing, the cursor expires and the app can rebuild its results.
 
 All readers of a URL share one entry. An entry for other readers lets us ignore a hint for a post this reader never saw. If the entry itself is missing but verified storage keys remain, check the bucket before expiring a cursor. If both histories disappear, the protocol has no evidence that it ever saw this URL.
 
-A 404 rules out only a previously verified location. Once the last verified location is gone, more than one cursor or announcement can report the same deletion. A reader who encounters a retired key checks the bucket again before accepting the object, since the bucket cache can still hold the original bytes for a tombstone.
+A 404 rules out only a previously verified location. Once the last verified location is gone, more than one cursor or announcement can report the same deletion. If an inbox repeats an announcement for a forgotten key, we check the bucket again. Cached bytes can still help reconstruct a tombstone, but cannot establish that the object still exists.
 
 An author can delete from a different device. The personal inbox supplies the storage keys. After deleting a public post, the client queries each shared inbox in the session by URL in the background. It withdraws the author's pins on messages that reference the deleted keys. Other accounts keep their pins. Private posts never trigger shared lookups. Closing the app or losing connectivity during cleanup can leave pins behind.
 
@@ -108,11 +117,11 @@ Both `get` and `discover` request a pin for a verified personal message if the r
 
 If another read succeeds while this one fails, the cache keeps the successful verification. Discovery reports the failure and can use that verification on the next poll. URL lookups and deletions have no retry cursor.
 
-Concurrent discoveries share verification history while advancing independently. Each URL has a revision number that changes when a key is removed, including during rollback. If verification spans a revision change and the key is no longer known, the client checks it again. This lets a replacement finish verifying while the old key disappears, without holding a lock during a download.
+Concurrent discoveries share verification history while advancing independently. If a key is removed during verification, a late read cannot restore it. If the reader was verifying a new key, we ask the bucket whether that key is still there. It could be a replacement for the key that disappeared. Each discovery has its own queue, so another tab or search can verify a replacement while the old key disappears.
 
 The protocol passes the inbox cursor back unchanged. It uses `getMessage` to retry an interrupted read or reconstruct a tombstone. A missing pending message can be skipped because it never supplied a result to that cursor. For a deletion, a temporary inbox failure leaves the URL for a later attempt. If the original message or bytes are gone, the cursor expires so the app can rebuild its results.
 
-The protocol can issue independent reads of the same key. Sharing those requests is optional. A bucket must honor each read's byte limit and freshness policy. The client requests fresh bytes on an explicit URL refresh, when verifying inbox announcements for deletion and the first time it verifies a key. Otherwise the bucket can reuse cached bytes or a cached miss. If it has neither, it fetches the record. Presence checks leave cached bytes available for a tombstone.
+The protocol can issue independent reads of the same key. Sharing those requests is optional. A bucket must honor each read's byte limit and freshness policy. The client requests fresh bytes when refreshing an object and the first time it verifies a key. Deletion can reuse a verified key's cached bytes because the author never stores different bytes under that key. If the key is already gone, deleting it again succeeds. Presence checks leave cached bytes available for a tombstone.
 
 Test HTTP request counts and wire formats with the service implementation. Protocol tests can check when a service call is necessary, which objects a reader sees and how a query recovers from failure.
 

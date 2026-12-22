@@ -146,13 +146,15 @@ test("a delayed download cannot restore a deleted post to the cache", async () =
   );
   download.resolve(recordBytes);
   // The overlapping read may already have its result. Subsequent reads
-  // must respect the deletion without downloading the stale bytes again.
+  // must respect the deletion even if the browser cached those bytes.
   await cached.catch((error) => expect(error).toBeInstanceOf(GraffitiErrorNotFound));
-  read.mockClear();
+  read.mockImplementation(async (_, __, options) => {
+    if (options?.refresh === false) return recordBytes;
+    throw new GraffitiErrorNotFound();
+  });
   await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
   );
-  expect(read).not.toHaveBeenCalled();
 });
 
 test.each([false, true])(
@@ -195,31 +197,44 @@ test.each([false, true])(
   },
 );
 
-test("a key that stays missing is retired for subsequent reads", async () => {
-  const { graffiti, object, read } = await setup();
-  await graffiti.get(object.url, {});
-  read.mockClear().mockRejectedValue(new GraffitiErrorNotFound());
+test("get can find a replacement after the last known key disappeared", async () => {
+  const { graffiti, object, message, recordBytes, read } = await setup();
+  const visible = await graffiti.get(object.url, {});
+  read.mockRejectedValue(new GraffitiErrorNotFound());
   await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
   );
 
-  read.mockClear();
-  await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
-    GraffitiErrorNotFound,
+  // The cached inbox only knows the old key. The refreshed inbox repeats
+  // that announcement alongside the replacement.
+  const replacement = {
+    messageId: "replacement",
+    payload: inboxPayload(object, { key: "new", size: recordBytes.length }),
+  };
+  graffiti.inboxes.query.mockImplementation((_, __, options) =>
+    inboxStream(options?.refresh ? [message, replacement] : [message]),
   );
-  expect(read).not.toHaveBeenCalled();
+  read.mockImplementation(async (_, key) => {
+    if (key === "new") return recordBytes;
+    throw new GraffitiErrorNotFound();
+  });
+  expect(await graffiti.get(object.url, {})).toEqual(visible);
 });
 
-test("a refreshed inbox can repeat a missing key without a second download", async () => {
-  const { graffiti, object, read } = await setup();
+test("a repeated announcement cannot restore a missing record from cached bytes", async () => {
+  const { graffiti, object, read, recordBytes } = await setup();
   await graffiti.get(object.url, {});
 
-  // The cached and fresh queries both point to the same key.
-  read.mockClear().mockRejectedValueOnce(new GraffitiErrorNotFound());
+  // The cached and fresh inbox queries both point to the same missing key.
+  // After the 404, the bucket can still have the old bytes in its cache.
+  read.mockRejectedValueOnce(new GraffitiErrorNotFound());
+  read.mockImplementation(async (_, __, options) => {
+    if (options?.refresh === false) return recordBytes;
+    throw new GraffitiErrorNotFound();
+  });
   await expect(graffiti.get(object.url, {})).rejects.toBeInstanceOf(
     GraffitiErrorNotFound,
   );
-  expect(read).toHaveBeenCalledOnce();
 });
 
 test("a false deletion hint needs no download of a large value", async () => {

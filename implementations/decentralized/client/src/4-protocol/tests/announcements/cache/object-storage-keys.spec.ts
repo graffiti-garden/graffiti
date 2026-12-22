@@ -26,11 +26,10 @@ describe.each(["cache", "memory"])("Object storage keys (%s)", (storage) => {
     expect((await reader.lookup(url)).keys).toBeUndefined();
   });
 
-  test("forgetting no keys lets a concurrent verification finish", async () => {
+  test("forgetting the last verified key leaves an empty list", async () => {
     await writer.remember(await writer.lookup(url), original);
-    const read = await reader.lookup(url);
-    expect(await writer.forget(url, new Set())).toBe(false);
-    expect(await reader.remember(read, replacement)).toBe(true);
+    await writer.forget(url, original);
+    expect((await reader.lookup(url)).keys).toEqual([]);
   });
 
   test("a late read cannot restore a key that we knew and then lost", async () => {
@@ -51,17 +50,41 @@ describe.each(["cache", "memory"])("Object storage keys (%s)", (storage) => {
     expect((await reader.lookup(url)).keys).toEqual([]);
   });
 
-  test("a replacement can disappear during the recheck", async () => {
-    const before = await writer.lookup(url);
-    await writer.remember(before, original);
+  test("forgetting one key lets a read of a different key finish", async () => {
+    await writer.remember(await writer.lookup(url), original);
     const read = await reader.lookup(url);
     await writer.forget(url, original);
-    expect(await reader.remember(read, replacement)).toBe(false);
+    expect(await reader.remember(read, replacement)).toBe(true);
+    expect((await reader.lookup(url)).keys).toEqual([replacement]);
+  });
 
-    const recheck = await reader.lookup(url);
+  test("two readers reporting the same missing key count as one removal", async () => {
+    await writer.remember(await writer.lookup(url), original);
+    const first = await writer.lookup(url);
+    const second = await reader.lookup(url);
+    await writer.forget(first, original);
+    await reader.forget(second, original);
+    expect(await reader.remember(second, replacement)).toBe(true);
+  });
+
+  test("we can account for more than one removal", async () => {
+    await writer.remember(await writer.lookup(url), original);
+    await writer.remember(await writer.lookup(url), "other");
+    const read = await reader.lookup(url);
+    await writer.forget(url, original);
+    await writer.forget(url, "other");
+    expect(await reader.remember(read, replacement)).toBe(true);
+  });
+
+  test("the replacement itself can disappear during a recheck", async () => {
+    const first = await reader.lookup(url);
     await writer.forget(url, replacement);
-    expect(await reader.remember(recheck, replacement)).toBe(false);
-    expect((await writer.lookup(url)).keys).toEqual([]);
+    expect(await reader.remember(first, replacement)).toBe(false);
+
+    const retry = await reader.lookup(url);
+    await writer.remember(await writer.lookup(url), replacement);
+    await writer.forget(url, replacement);
+    expect(await reader.remember(retry, replacement)).toBe(false);
   });
 
   test("a late miss leaves the new key and other URLs alone", async () => {
@@ -70,7 +93,7 @@ describe.each(["cache", "memory"])("Object storage keys (%s)", (storage) => {
     const other = await reader.lookup(otherUrl);
     await reader.remember(first, original);
     await reader.remember(first, replacement);
-    expect(await writer.forget(url, original)).toBe(false);
+    await writer.forget(url, original);
     await reader.remember(other, original);
     expect((await reader.lookup(url)).keys).toEqual([replacement]);
     expect((await reader.lookup(otherUrl)).keys).toEqual([original]);
