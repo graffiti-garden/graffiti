@@ -161,6 +161,43 @@ describe("Verified deletion hints", () => {
     expect(remove.mock.calls.map(([, key]) => key).sort()).toEqual(["new", "old"]);
   });
 
+  test.each([true, false])(
+    "a queued delete loses the original announcement (key history retained: %s)",
+    async (retained) => {
+      const caches = mockCacheStorage();
+      const graffiti = new ValidationGraffiti();
+      const { object, message, bytes } = await graffiti.announcement("original");
+      mockSession(graffiti);
+      serveMessages(graffiti, [message]);
+      mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+      const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
+      const send = vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+
+      // The outbox has the object, but its announcement is gone when we refresh.
+      graffiti.inboxes.query.mockImplementation((_endpoint, _query, options) => {
+        if (!options?.refresh) return inboxStream([message]);
+        if (!retained) caches("object-storage-keys").entries.clear();
+        return inboxStream([]);
+      });
+      const session = { actor };
+      await graffiti.delete(object.url, session);
+      const flushed = graffiti.flush(object.url, session);
+      if (retained) {
+        await flushed;
+        expect(remove).toHaveBeenCalledExactlyOnceWith(
+          bucketEndpoint,
+          "original",
+          "session-token",
+        );
+        expect(send).toHaveBeenCalledOnce();
+      } else {
+        await expect(flushed).rejects.toThrow();
+        expect(remove).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   test("a forged announcement cannot make the author delete another object's key", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
@@ -180,10 +217,13 @@ describe("Verified deletion hints", () => {
       inboxStream(options?.refresh ? [forged] : [message]),
     );
     read.mockResolvedValue(other.bytes);
-    await expect(graffiti.delete(object.url, { actor })).rejects.toBeInstanceOf(
-      GraffitiErrorNotFound,
+    vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+    await expect(graffiti.delete(object.url, { actor })).resolves.toEqual(object);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(
+      bucketEndpoint,
+      "original",
+      "session-token",
     );
-    expect(remove).not.toHaveBeenCalled();
   });
 
   test("moving the bucket preserves the URL while old and new DID resolutions overlap", async () => {
@@ -1646,11 +1686,7 @@ describe("Verified deletion hints", () => {
         const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
         vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
         await expect(graffiti.delete(object.url, session)).resolves.toEqual(object);
-        expect(remove).toHaveBeenCalledExactlyOnceWith(
-          bucketEndpoint,
-          "new",
-          "session-token",
-        );
+        expect(remove.mock.calls.map(([, key]) => key).sort()).toEqual(["new", "old"]);
         read.mockRejectedValue(new GraffitiErrorNotFound());
       } else {
         await expect(refresh()).rejects.toBeInstanceOf(GraffitiErrorNotFound);

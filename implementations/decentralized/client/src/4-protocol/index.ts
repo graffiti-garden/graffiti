@@ -482,33 +482,6 @@ export class Protocol implements Graffiti {
       }),
     );
   }
-
-  /** Revoke retention of a message from the reader's personal inbox */
-  private async unpinPersonalMessages(
-    session: GraffitiSession,
-    endpoint: string,
-    messages: Omit<Services.InboxMessage, "payload">[],
-  ) {
-    let personalInbox: AuthorizedService;
-    try {
-      personalInbox = this.sessions.resolveSession(session).personalInbox;
-    } catch (error) {
-      // The reader may have logged out while we were checking the bucket.
-      console.warn("Could not unpin personal inbox messages:", error);
-      return;
-    }
-
-    // Message IDs are only unique within the inbox they came from.
-    if (endpoint !== personalInbox.serviceEndpoint) return;
-
-    await Promise.all(
-      // Don't use pinnedByMe like above:
-      // A pin may still be pending even when pinnedByMe is false.
-      messages.map(({ messageId }) =>
-        this.inboxes.unpin(endpoint, messageId, personalInbox.token),
-      ),
-    );
-  }
   // ── END    Inbox pins ──────────────────────────────────────────────────────
 
   // ── BEGIN  Publication ─────────────────────────────────────────────────────
@@ -967,11 +940,20 @@ export class Protocol implements Graffiti {
       return { confirmed: false, messageReference };
     }
 
-    // Unpin the message
-    if (session && messageReference)
-      await this.unpinPersonalMessages(session, messageReference.endpoint, [
-        messageReference,
-      ]);
+    // Unpin the message if it came from our personal inbox.
+    if (session && messageReference) {
+      try {
+        const { personalInbox } = this.sessions.resolveSession(session);
+        const { endpoint, messageId } = messageReference;
+
+        // Message IDs are only unique within the inbox they came from.
+        if (endpoint === personalInbox.serviceEndpoint)
+          await this.inboxes.unpin(endpoint, messageId, personalInbox.token);
+      } catch (error) {
+        // The reader may have logged out while we were checking the bucket.
+        console.warn("Could not unpin personal inbox message:", error);
+      }
+    }
     return { confirmed: true, messageReference };
   }
 
@@ -1184,8 +1166,6 @@ export class Protocol implements Graffiti {
     );
   };
 
-  // TODO: good til here
-
   /**
    * Delete an object, saving progress along the way to restore with
    * the outbox if things fail and need a retry.
@@ -1193,7 +1173,7 @@ export class Protocol implements Graffiti {
   async deleteRecord(
     {
       object,
-      data,
+      data: outboxData,
       kind = "object",
     }: {
       object: GraffitiObjectBase;
@@ -1224,15 +1204,26 @@ export class Protocol implements Graffiti {
     // verified - anyone can send us an announcement and we don't want
     // to delete an unrelated key just because someone claimed it was for this object.
     const lookup = await this.lookupRecord("delete", objectUrl, kind, { session });
-
-    // We can finish a queued deletion after losing the bucket's reply.
-    // We still have the object needed to send its deletion hint.
-    // TODO: if we don't have a lookup, how can we proceed here?
-    if (!lookup && !deliveryProgress)
-      throw new GraffitiErrorNotFound("Object not found");
-
     const sources = lookup?.sources ?? [];
     const storageKeys = new Set(sources.map(({ storageKey }) => storageKey));
+
+    // Also include any keys we verified earlier in case they
+    // disappeared from the inboxes
+    const { keys: keyHistory } = await this.objectStorageKeys.lookup(objectUrl);
+    for (const key of keyHistory ?? []) storageKeys.add(key);
+
+    // If we're deleting a post that's still in the outbox, we may
+    // have uploaded it to the bucket but not yet announced it to
+    // our inbox. The outbox still knows the key we uploaded it under.
+    if (outboxData) storageKeys.add(outboxData.storageReference.key);
+
+    // If we can't find any storage keys, there are two possibilities:
+    // - We already deleted them all (keyHistory is empty)
+    // - We don't know where the object is stored (keyHistory is undefined)
+    // In the first case we can proceed with announcing the deletion.
+    // In the second case, we have to fail.
+    if (storageKeys.size === 0 && keyHistory === undefined)
+      throw new Error("Could not find a storage key to confirm deletion");
 
     // 2. Delete every verified copy. The author may have moved buckets
     // since login, so check that our credentials are for the same bucket.
@@ -1241,51 +1232,38 @@ export class Protocol implements Graffiti {
       throw new GraffitiErrorForbidden(
         "Your storage bucket has changed. Log in again to delete this object.",
       );
-
-    // A cancelled upload may never have reached our inbox. We chose its
-    // key ourselves and deleting it is safe even if the upload never arrived.
-    if (data) storageKeys.add(data.storageReference.key);
-
-    const cached = await this.objectStorageKeys.lookup(objectUrl);
     for (const key of storageKeys) {
       await this.buckets.delete(serviceEndpoint, key, token);
-      // If interrupted, forget only the keys we managed to delete.
       await this.objectStorageKeys.forget(objectUrl, key);
     }
 
-    // Once all deletes succeed, also forget any old keys the inbox no
-    // longer advertises.
-    if (storageKeys.size) {
-      for (const key of cached.keys ?? []) {
-        if (!storageKeys.has(key)) await this.objectStorageKeys.forget(objectUrl, key);
-      }
-    }
+    // 3. Find all announcements for this URL and release their pins
+    // in the background so a slow inbox can't delay the deletion announcement.
+    const { personalInbox, sharedInboxes } = storedSession;
+    const inboxes = object.allowed
+      ? [personalInbox]
+      : [personalInbox, ...sharedInboxes];
+    inboxes.forEach(async (inbox) => {
+      try {
+        // We already refreshed our personal inbox in lookupRecord
+        const refresh = inbox !== personalInbox;
 
-    // 3. Only public posts went to shared inboxes. Find the announcements
-    // for the deleted storage keys and release their pins in the background
-    // so a slow inbox can't delay the deletion announcement.
-    if (storageKeys.size && !object.allowed) {
-      storedSession.sharedInboxes.forEach(async (inbox) => {
-        try {
-          const announcements = this.announcementsForUrl(inbox, objectUrl);
-          for await (const announcement of announcements) {
-            // Leave deletion hints and uploads under other keys alone.
-            if (!announcement.storageReference) continue;
-            if (!storageKeys.has(announcement.storageReference.key)) continue;
-            await this.inboxes.unpin(
-              inbox.serviceEndpoint,
-              announcement.messageId,
-              inbox.token,
-            );
-          }
-        } catch (error) {
-          console.warn("Could not find shared announcements:", error);
+        const announcements = this.announcementsForUrl(inbox, objectUrl, refresh);
+        for await (const announcement of announcements) {
+          if (!announcement.storageReference) continue;
+
+          await this.inboxes.unpin(
+            inbox.serviceEndpoint,
+            announcement.messageId,
+            inbox.token,
+          );
         }
-      });
-    }
+      } catch (error) {
+        console.warn("Could not unpin announcements:", error);
+      }
+    });
 
-    if (lookup)
-      await this.unpinPersonalMessages(session, lookup.inbox.serviceEndpoint, sources);
+    // 4. Announce the deletion hint (an object with no storage reference)
     await this.announce({ object }, storedSession, deliveryProgress);
     return object;
   }

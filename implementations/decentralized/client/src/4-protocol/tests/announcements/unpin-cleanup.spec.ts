@@ -29,7 +29,7 @@ describe("Deleted announcement cleanup", () => {
     vi.unstubAllGlobals();
   });
 
-  test("only the deleted keys are unpinned in the author's shared inbox", async () => {
+  test("the author unpins all shared announcements for the URL regardless of storage key", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("post");
     const other = await graffiti.announcement("other");
@@ -44,7 +44,7 @@ describe("Deleted announcement cleanup", () => {
     });
     serveMessages(graffiti, []);
     const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
-    vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
+    const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
     vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
     const reference = { key: "post", size: bytes.length };
     graffiti.inboxes.query.mockImplementation((endpoint, query) => {
@@ -58,8 +58,8 @@ describe("Deleted announcement cleanup", () => {
         { messageId: "different-url", payload: inboxPayload(other.object, reference) },
         { messageId: "hint", payload: inboxPayload(object) },
         {
-          messageId: "newer",
-          payload: inboxPayload(object, { ...reference, key: "new" }),
+          messageId: "older",
+          payload: inboxPayload(object, { ...reference, key: "old" }),
         },
         // A pin may be pending or its status unknown.
         { ...message, messageId: "pending", pinnedByMe: false },
@@ -86,19 +86,54 @@ describe("Deleted announcement cleanup", () => {
       const calls = graffiti.inboxes.unpin.mock.calls.filter(
         ([endpoint]) => endpoint === shared,
       );
-      expect(calls).toHaveLength(2);
+      expect(calls).toHaveLength(3);
+      expect(calls).toContainEqual([shared, "older", "shared-token"]);
       expect(calls).toContainEqual([shared, "pending", "shared-token"]);
       expect(calls).toContainEqual([shared, "unknown", "shared-token"]);
     });
     const keys = read.mock.calls.map(([, key]) => key);
     expect(new Set(keys)).toEqual(new Set(["post"]));
+    expect(remove.mock.calls.map(([, key]) => key)).toEqual(["post"]);
   });
 
-  test("the author deletes one key and releases both personal copies found during deletion", async () => {
+  test("the author still unpins personal and shared announcements when the last key is gone", async () => {
+    const graffiti = new ValidationGraffiti();
+    const { object, message, bytes } = await graffiti.announcement("post");
+    mockSession(graffiti);
+    const session = { actor };
+    const author = graffiti.sessions.resolveSession(session);
+    const shared = "https://example.test/shared";
+    author.sharedInboxes.push({ ...author.personalInbox, serviceEndpoint: shared });
+    serveMessages(graffiti, [message]);
+
+    // The key disappears between reading the object and carrying out the deletion.
+    vi.spyOn(graffiti.buckets, "get")
+      .mockResolvedValueOnce(bytes)
+      .mockRejectedValue(new GraffitiErrorNotFound());
+    const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
+    vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
+
+    await graffiti.delete(object.url, session);
+    expect(remove).not.toHaveBeenCalled();
+    await vi.waitFor(() => {
+      for (const endpoint of [inboxEndpoint, shared])
+        expect(graffiti.inboxes.unpin).toHaveBeenCalledWith(
+          endpoint,
+          message.messageId,
+          "session-token",
+        );
+    });
+  });
+
+  test("the author reuses the personal inbox query to unpin all copies of the post", async () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("original");
     mockSession(graffiti);
-    serveMessages(graffiti, [message, { ...message, messageId: "resend" }]);
+    serveMessages(graffiti, [
+      message,
+      { messageId: "hint", payload: inboxPayload(object) },
+      { ...message, messageId: "resend" },
+    ]);
     mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
     vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
@@ -107,7 +142,12 @@ describe("Deleted announcement cleanup", () => {
 
     expect(remove).toHaveBeenCalledOnce();
     const unpin = graffiti.inboxes.unpin;
-    expect(unpin).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(unpin).toHaveBeenCalledTimes(2));
+    expect(graffiti.inboxes.query).toHaveBeenLastCalledWith(
+      inboxEndpoint,
+      { url: object.url, schema: {} },
+      { token: "session-token", refresh: false },
+    );
     for (const id of [message.messageId, "resend"])
       expect(unpin).toHaveBeenCalledWith(inboxEndpoint, id, "session-token");
   });
