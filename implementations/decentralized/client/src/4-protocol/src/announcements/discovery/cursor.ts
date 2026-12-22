@@ -45,7 +45,7 @@ export class DiscoveryCursor<Schema extends JSONSchema> {
   /** Only a continuation can owe a tombstone for a prior scan's result. */
   readonly isContinuation: boolean;
   readonly outbox?: string;
-  readonly cursors: Record<string, string>;
+  private readonly cursors: Record<string, string>;
   private readonly pending: Record<string, infer_<typeof PendingReadSchema>[]>;
   private readonly progress = new Map<
     string,
@@ -97,25 +97,32 @@ export class DiscoveryCursor<Schema extends JSONSchema> {
     }
   }
 
+  get dueDeletionRetries() {
+    return this.deletionRetries.due.values();
+  }
+
   /**
+   * Track this inbox's position and failed reads together.
+   *
    * An inbox can advance past an unavailable bucket. Retry only the missed
    * reads, alongside new arrivals. Commit both together when the stream
    * finishes so an interrupted read leaves its previous position intact.
    */
-  async *messages<T>(
-    endpoint: string,
-    arrivals: AsyncGenerator<T, { cursor: string }>,
-  ) {
+  startInbox(endpoint: string) {
     const retries = new RetryQueue<{ id: string; url: string }>(
       this.pending[endpoint] ?? [],
       (read) => read.id,
     );
     const page: { retries: typeof retries; position?: string } = { retries };
     this.progress.set(endpoint, page);
-    // If we have retries to do, start them before any new arrivals.
-    for (const { id, url } of retries.due.values())
-      yield { retry: { messageId: id, objectUrl: url } };
-    page.position = (yield* arrivals).cursor;
+
+    return {
+      previousPosition: this.cursors[endpoint],
+      duePostRetries: retries.due.values(),
+      async *trackPosition<T>(messages: AsyncGenerator<T, { cursor: string }>) {
+        page.position = (yield* messages).cursor;
+      },
+    };
   }
 
   postpone(endpoint: string, read: { id: string; url: string }) {

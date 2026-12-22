@@ -45,7 +45,7 @@ On the way back, [AnnouncementQuery](src/announcements/query.ts) describes what 
 
 [mapConcurrent](../0-shared/map-concurrent.ts) handles up to 128 messages at a time across the inboxes in one discovery. A [KeyedQueue](../0-shared/keyed-queue.ts) processes messages for the same URL in the order the client receives them. Other URLs can make progress while one waits on storage.
 
-[DiscoveryCursor](src/announcements/discovery/cursor.ts) saves each inbox’s position together with any failed reads once the stream finishes. Later polls retry those reads when due, alongside new arrivals. If we couldn’t save the verification history, we keep that inbox’s previous position so we can read it again even if the message is unavailable by ID. Discovery requests retention as each eligible personal message reaches the local schema check. Closing a stream early leaves those requests in the inbox service.
+[DiscoveryCursor](src/announcements/discovery/cursor.ts) saves each inbox’s position together with any failed reads once the stream finishes. Later polls retry those reads when due, alongside new arrivals. If we couldn’t save the verification history for a new message, we keep that inbox’s previous position so we can read it again even if the message is unavailable by ID. If a retry fails, we can still advance past newer messages. Discovery requests retention as each eligible personal message reaches the local schema check. Closing a stream early leaves those requests in the inbox service.
 
 | Question | Entry point | Responsibility |
 | --- | --- | --- |
@@ -105,7 +105,7 @@ The [inbox service](../1-services/src/inboxes/index.ts) owns query history. A re
 
 [ObjectStorageKeys](src/announcements/object-storage-keys.ts) remembers where we verified each URL in the author's bucket. `lookup` returns the known keys. After verifying a key, pass the lookup result and the key to `remember` so it can detect a concurrent deletion. `forget` removes one key at a time, as soon as we learn it's gone. A missing list tells us nothing about deletion. An empty list means we removed the last verified key.
 
-[ObjectMessages](src/announcements/object-messages.ts) remembers the first verified message ID and inbox for each reader of an object. Anyone can resend a genuine announcement, so a duplicate cannot replace the original. The inbox holds the message itself. Get uses the inbox's URL query. Discovery uses `reconstructDeletedObject` to retrieve the saved message by ID and verify it against the original bytes for a tombstone. If the message or original bytes are missing, the cursor expires and the app can rebuild its results.
+[ObjectMessages](src/announcements/object-messages.ts) remembers the first verified message ID and inbox for each reader of an object. Anyone can resend a genuine announcement, so a duplicate cannot replace the original. The inbox holds the message itself. Get uses the inbox's URL query. Discovery uses `reconstructDeletedObject` to retrieve the original message by ID and verify it against the original bytes for a tombstone. If the message or original bytes are missing, the cursor expires and the app can rebuild its results.
 
 All readers of a URL share one entry. An entry for other readers lets us ignore a hint for a post this reader never saw. If the entry itself is missing but verified storage keys remain, check the bucket before expiring a cursor. If both histories disappear, the protocol has no evidence that it ever saw this URL.
 

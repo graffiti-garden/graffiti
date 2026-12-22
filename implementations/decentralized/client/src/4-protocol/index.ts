@@ -8,7 +8,6 @@ import {
   type GraffitiObject,
   type GraffitiObjectBase,
   type GraffitiObjectStream,
-  type GraffitiObjectStreamError,
   type GraffitiObjectUrl,
   type GraffitiPostObject,
   type GraffitiReadOptions,
@@ -1280,11 +1279,8 @@ export class Protocol implements Graffiti {
 
   // ── BEGIN  Channel discovery ───────────────────────────────────────────────
 
-  /**
-   * Look up a post we saw earlier. Use the same inbox and make sure the
-   * message still points to the object we were trying to read.
-   */
-  private async getSavedAnnouncement(
+  /** Look up a message by its ID in the given inbox */
+  private async getAnnouncementByMessageId(
     { serviceEndpoint, token }: InboxAccess,
     messageId: string,
     url: string,
@@ -1292,40 +1288,38 @@ export class Protocol implements Graffiti {
     const message = await this.inboxes.getMessage(serviceEndpoint, messageId, {
       token,
     });
+    // An inbox may be unable to retrieve a message by ID,
+    // e.g. due to an evicted cache.
     if (!message) return;
+
     const decoded = this.decodeAnnouncement(message);
     if (
       message.messageId !== messageId ||
       decoded.objectUrl !== url ||
       !decoded.storageReference
     )
-      throw new InvalidAnnouncement("Saved announcement changed");
+      throw new InvalidAnnouncement("Inbox message does not match the requested post");
     return decoded;
   }
 
-  /**
-   * Reconstruct the original object for a tombstone. The app needs to know
-   * which result to remove, and a deletion hint only gives us the URL.
-   *
-   * @returns The verified object, or undefined for a different kind or size.
-   *   The caller applies the same visibility rules as for new announcements.
-   * @throws {@link GraffitiErrorCursorExpired} if we lost the announcement
-   *   or stored bytes needed to reconstruct the object.
-   */
+  /** Reconstruct the an object for its tombstone. */
   private async reconstructDeletedObject(
     { recipient, channels, maxSize }: AnnouncementQuery,
     url: string,
     messageReference: ObjectMessage | undefined,
     inboxes: InboxAccess[],
   ) {
-    // We know the object was deleted. If the saved message is gone,
-    // the caller must rebuild the results from a fresh discovery.
     const inbox = inboxes.find(
       ({ serviceEndpoint }) => serviceEndpoint === messageReference?.endpoint,
     );
+
+    // If we don't have a reference to a message telling us about the object,
+    // access to the message's inbox, or access to the message itself,
+    // we cannot reconstruct the object and need to expire the cursor.
+    // Among other possibilities, the cache may have been evicted
     if (!messageReference || !inbox)
       throw new GraffitiErrorCursorExpired("Missing original message");
-    const decoded = await this.getSavedAnnouncement(
+    const decoded = await this.getAnnouncementByMessageId(
       inbox,
       messageReference.messageId,
       url,
@@ -1334,8 +1328,7 @@ export class Protocol implements Graffiti {
     });
     if (!decoded) throw new GraffitiErrorCursorExpired("Missing original message");
 
-    // The bucket may still have the original bytes cached. Verify them
-    // as usual, but don't restore the deleted key to ObjectStorageKeys.
+    // Get the original bytes from the bucket cache, if possible
     try {
       const { key, size } = decoded.storageReference;
       if (decoded.kind === "media" || size > maxRecordBytes(maxSize)) return;
@@ -1343,7 +1336,7 @@ export class Protocol implements Graffiti {
       const bucket = await this.bucketFor(decoded.actor);
       const bytes = await this.buckets.get(bucket, key, {
         maxBytes: size,
-        refresh: false,
+        refresh: false, // use the cache only, the original have been deleted
       });
       return await this.verifyAnnouncement(decoded, bytes, recipient, channels);
     } catch {
@@ -1354,23 +1347,17 @@ export class Protocol implements Graffiti {
   }
 
   /**
-   * Search the shared inboxes and, if signed in, our personal inbox.
-   * Yield post announcements, deletion hints and inbox errors as they arrive.
-   * Include any retries that are due. For a post we saved its URL and
-   * message ID. For a deletion hint we only need the URL.
+   * Look up all the announcements matching the channels and schema
+   * in the discovery cursor.
+   *
+   * Yield post announcements, deletion hints and inbox errors
+   * as they arrive, including any retries that are due.
    */
   private async *announcementsForChannels(
     cursor: DiscoveryCursor<JSONSchema>,
     inboxes: InboxAccess[],
     { session, refresh = true }: GraffitiReadOptions,
-  ): AsyncGenerator<
-    | {
-        inbox: InboxAccess;
-        post: DecodedAnnouncement | { objectUrl: string; messageId: string };
-      }
-    | { url: string; origin: string }
-    | GraffitiObjectStreamError
-  > {
+  ) {
     const { channels, schema } = cursor;
 
     // The channels and allowed list in an inbox index can be broader
@@ -1384,8 +1371,21 @@ export class Protocol implements Graffiti {
     const protocol = this;
     async function* readInbox(inbox: InboxAccess) {
       const { serviceEndpoint, personalActor, token } = inbox;
+      const progress = cursor.startInbox(serviceEndpoint);
+
+      // There may be inbox results that we couldn't verify before
+      // due to a bucket being offline or the client having a slow
+      // internet connection. The cursor tracks these and schedules
+      // them to run again. We just output the message ID and object
+      // URL - waiting to retrieve the message here would hold up the
+      // rest of this inbox.
+      for (const { id, url } of progress.duePostRetries) {
+        const post = { retry: true as const, messageId: id, objectUrl: url };
+        yield { inbox, post };
+      }
+
       // Filter by channels/schema unless we have a cursor for this inbox
-      const saved = cursor.cursors[serviceEndpoint];
+      const saved = progress.previousPosition;
       const filter =
         saved !== undefined ? { cursor: saved } : { channels, schema: inboxSchema };
 
@@ -1399,17 +1399,16 @@ export class Protocol implements Graffiti {
         token,
         refresh,
       });
-      for await (const message of cursor.messages(serviceEndpoint, arrivals)) {
-        // Let readPost retrieve the message alongside the other reads.
-        // Waiting for it here would hold up the rest of this inbox.
-        if ("retry" in message) {
-          yield { inbox, post: message.retry };
-          continue;
-        }
+      // trackPosition remembers where we left off so we can
+      // resume the query later.
+      for await (const message of progress.trackPosition(arrivals)) {
         try {
           const announcement = protocol.decodeAnnouncement(message);
           if (announcement.storageReference) yield { inbox, post: announcement };
-          else yield { origin: serviceEndpoint, url: announcement.objectUrl };
+          else
+            yield {
+              deletionHint: { origin: serviceEndpoint, url: announcement.objectUrl },
+            };
         } catch (error) {
           if (!(error instanceof InvalidAnnouncement)) throw error;
           yield { origin: serviceEndpoint, error };
@@ -1417,10 +1416,11 @@ export class Protocol implements Graffiti {
       }
     }
 
-    yield* cursor.deletionRetries.due.values();
+    // Retry deletion checks once per URL, whichever inbox the hint came from.
+    for (const deletionHint of cursor.dueDeletionRetries) yield { deletionHint };
 
-    // Start each search independently. A slow personal inbox shouldn't
-    // hold up matches from shared inboxes.
+    // Search the inboxes independently and merge their results together.
+    // One slow inbox shouldn't hold up the rest from returning results.
     yield* mergeInboxStreams(
       inboxes.map((inbox) => ({
         origin: inbox.serviceEndpoint,
@@ -1510,10 +1510,11 @@ export class Protocol implements Graffiti {
      */
     const readPost = async (
       inbox: InboxAccess,
-      post: DecodedAnnouncement | { objectUrl: string; messageId: string },
+      post: DecodedAnnouncement | { retry: true; objectUrl: string; messageId: string },
     ) => {
       const { objectUrl: url, messageId } = post;
       const origin = inbox.serviceEndpoint;
+      const retrying = "retry" in post;
       const failedRead = (cause: unknown) => {
         // Invalid messages cannot be repaired by retrying the same read.
         if (!(cause instanceof InvalidAnnouncement))
@@ -1521,29 +1522,27 @@ export class Protocol implements Graffiti {
         return reportError(origin, cause);
       };
 
-      let announcement: DecodedAnnouncement | undefined;
-      try {
-        announcement =
-          "storageReference" in post
-            ? post
-            : await this.getSavedAnnouncement(inbox, messageId, url);
-      } catch (cause) {
-        return failedRead(cause);
-      }
-      // If we can no longer retrieve the announcement, abandon the retry.
-      // This read failed, so there's nothing to retract.
-      if (!announcement) return;
-
-      // If the object is our own, but returned by a shared inbox rather
-      // than our own personal inbox, skip it. The one in our own inbox
-      // will have all of the object's channels.
-      const isSharedInbox = inbox.personalActor === undefined;
-      if (announcement.actor === recipient && isSharedInbox) return;
-
       let read: AnnouncementResult;
       try {
+        const announcement = retrying
+          ? await this.getAnnouncementByMessageId(inbox, messageId, url)
+          : post;
+        // If we can no longer retrieve the announcement, abandon the retry.
+        // This read failed, so there's nothing to retract.
+        if (!announcement) return;
+
+        // If the object is our own, but returned by a shared inbox rather
+        // than our own personal inbox, skip it. The one in our own inbox
+        // will have all of the object's channels.
+        const isSharedInbox = inbox.personalActor === undefined;
+        if (announcement.actor === recipient && isSharedInbox) return;
+
         read = await this.resolveAnnouncement(announcement, origin, query);
       } catch (cause) {
+        // On a retry the inbox cursor is already past this message.
+        // Replaying the inbox would only repeat newer messages.
+        if (retrying) return failedRead(cause);
+
         // If we couldn't save the result, we can't rely on retrieving
         // the message by ID. Keep the previous position for this inbox.
         cursor.replay(origin);
@@ -1569,14 +1568,15 @@ export class Protocol implements Graffiti {
     // cached bytes. Other URLs and other discoveries can proceed independently.
     const byUrl = new KeyedQueue<string>();
     const results = mapConcurrent(announcements, 128, async (item) => {
-      if ("error" in item) return item;
-      if ("post" in item) {
+      if (item.error) return item;
+      if (item.post) {
         const { inbox, post } = item;
         return byUrl.run(post.objectUrl, () => readPost(inbox, post));
       }
 
       // One check covers consecutive deletion hints received before it starts.
-      return byUrl.run(item.url, () => tombstoneFor(item.url, item.origin), {
+      const { url, origin } = item.deletionHint;
+      return byUrl.run(url, () => tombstoneFor(url, origin), {
         coalesce: true,
       });
     });
@@ -1615,13 +1615,13 @@ export class Protocol implements Graffiti {
     cursor.validateInboxes(inboxes);
 
     // Include pending writes and suppress duplicate results as they reach the inboxes.
-    const announcements = this.discoverFromInboxes(cursor, inboxes, reads);
-    const outbox = yield* this.outbox.changes.merge<Schema>(
-      announcements,
+    const inboxResults = this.discoverFromInboxes(cursor, inboxes, reads);
+    const outboxCursor = yield* this.outbox.changes.merge<Schema>(
+      inboxResults,
       cursor,
       reads,
     );
-    return { cursor: cursor.encode(recipient, outbox) };
+    return { cursor: cursor.encode(recipient, outboxCursor) };
   }
 
   discover: Graffiti["discover"] = (channels, schema, options) => {

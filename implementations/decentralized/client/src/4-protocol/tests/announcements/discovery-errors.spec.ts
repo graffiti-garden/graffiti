@@ -369,6 +369,48 @@ describe("Discovery object errors", () => {
     expect(JSON.parse(recovered.cursor).cursors[inboxEndpoint]).toBe("advanced");
   });
 
+  test("a failed retry doesn't replay newer messages from the same inbox", async () => {
+    const graffiti = new ValidationGraffiti();
+    const earlier = await graffiti.announcement("earlier");
+    const later = await graffiti.announcement("later");
+    serveMessages(graffiti, [earlier.message]);
+    mockBucketDownloads(graffiti.buckets)
+      .mockRejectedValueOnce(new Error("Bucket offline"))
+      .mockImplementation(async (_, key) =>
+        key === "earlier" ? earlier.bytes : later.bytes,
+      );
+    const first = await collectDiscovery(graffiti.discover([channel], {}));
+
+    // A new message arrives while we're retrying the earlier one.
+    now += 1000;
+    graffiti.inboxes.query.mockImplementation((_, query) => {
+      const seen = "cursor" in query && query.cursor === "latest";
+      return inboxStream(seen ? [] : [later.message], "latest");
+    });
+
+    // We can now read the earlier object, but can't save its verification.
+    const save = graffiti.objectMessages.remember.bind(graffiti.objectMessages);
+    const error = new DOMException("Write failed", "QuotaExceededError");
+    const write = vi
+      .spyOn(graffiti.objectMessages, "remember")
+      .mockImplementation(async (url, message) => {
+        if (url === earlier.object.url) throw error;
+        return save(url, message);
+      });
+    const second = await collectDiscovery(graffiti.continueDiscover(first.cursor));
+    expect(second.entries).toEqual(
+      expect.arrayContaining([
+        { object: later.object },
+        { error, origin: inboxEndpoint },
+      ]),
+    );
+
+    write.mockRestore();
+    now += 60_000;
+    const next = await collectDiscovery(graffiti.continueDiscover(second.cursor));
+    expect(next.entries).toEqual([{ object: earlier.object }]);
+  });
+
   test("a temporary message lookup failure lets other arrivals through", async () => {
     const graffiti = new ValidationGraffiti();
     const earlier = await graffiti.announcement("earlier");
