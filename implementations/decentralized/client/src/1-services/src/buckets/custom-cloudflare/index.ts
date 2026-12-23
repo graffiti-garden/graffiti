@@ -13,7 +13,7 @@ import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/a
 // All batch-capable bucket servers accept these transport limits.
 const BATCH_KEYS = 32; // total number of keys in a batch request
 const BATCH_TOTAL_VALUE_BYTES = 1024 * 1024; // total response limit
-const VALIDATION_READ_TIMEOUT_MS = 30_000;
+const SMALL_REQUEST_TIMEOUT_MS = 30_000;
 // Missing values have no HTTP freshness lifetime on this server. Keep a
 // small, short-lived cache for callers who explicitly allow stale reads.
 const MISS_TTL_MS = 60_000;
@@ -79,6 +79,7 @@ export class StorageBuckets implements StorageBucketsAPI {
     authorizationToken: string,
   ): Promise<void> {
     verifyHTTPSEndpoint(storageBucketEndpoint);
+    // A large upload can take longer than the deadline for small requests.
     await this.write(valueUrl(storageBucketEndpoint, key), {
       method: "PUT",
       headers: {
@@ -97,6 +98,7 @@ export class StorageBuckets implements StorageBucketsAPI {
     verifyHTTPSEndpoint(storageBucketEndpoint);
     await this.write(valueUrl(storageBucketEndpoint, key), {
       method: "DELETE",
+      signal: AbortSignal.timeout(SMALL_REQUEST_TIMEOUT_MS),
       headers: {
         Authorization: `Bearer ${authorizationToken}`,
       },
@@ -232,7 +234,7 @@ export class StorageBuckets implements StorageBucketsAPI {
           keys: requests.map(({ key }) => key),
           maxValueBytes: maxBytes,
         }).slice(),
-        signal: AbortSignal.timeout(VALIDATION_READ_TIMEOUT_MS),
+        signal: AbortSignal.timeout(SMALL_REQUEST_TIMEOUT_MS),
       });
       if (response.status === 404) {
         // An older bucket server has no /values route but still serves GETs.
@@ -291,7 +293,7 @@ export class StorageBuckets implements StorageBucketsAPI {
       cache: !refresh ? "default" : maxBytes === 0 ? "no-store" : "no-cache",
       // Small reads have the same deadline whether batched or sent alone.
       signal: maxBytes !== undefined && batchWidth(maxBytes) >= 2
-        ? AbortSignal.timeout(VALIDATION_READ_TIMEOUT_MS) : undefined,
+        ? AbortSignal.timeout(SMALL_REQUEST_TIMEOUT_MS) : undefined,
     });
     if (!response.ok) {
       // Public reads use neither a token nor a cursor. Only a missing value

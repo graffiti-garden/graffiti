@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { encode } from "@ipld/dag-cbor";
-import { GraffitiErrorForbidden } from "@graffiti-garden/api";
+import { GraffitiErrorForbidden, GraffitiErrorTooLarge } from "@graffiti-garden/api";
 import { StorageBuckets } from "../../../buckets/custom-cloudflare/index.js";
 import { Inboxes } from "../../../inboxes/custom-cloudflare/index.js";
 
@@ -8,7 +8,7 @@ const endpoint = "https://example.test";
 const bytes = new Uint8Array([3, 4]);
 afterEach(() => vi.unstubAllGlobals());
 
-test("a transient PUT failure retries the same bucket bytes and deadline once", async () => {
+test("a bucket upload retries the same bytes without a deadline", async () => {
   const request = vi
     .fn<typeof fetch>()
     .mockRejectedValueOnce(new TypeError("connection reset"))
@@ -19,8 +19,18 @@ test("a transient PUT failure retries the same bucket bytes and deadline once", 
   expect(request).toHaveBeenCalledTimes(2);
   const [first, second] = request.mock.calls;
   expect(first[1]?.body).toEqual(bytes);
+  expect(first[1]?.signal).toBeUndefined();
   expect(second).toEqual(first);
-  expect(second[1]?.signal).toBe(first[1]?.signal);
+});
+
+test("the bucket reports an oversized upload without retrying it", async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(new Response(null, { status: 413 }));
+  vi.stubGlobal("fetch", request);
+  const upload = new StorageBuckets().put(endpoint, "key", bytes, "token");
+  await expect(upload).rejects.toBeInstanceOf(GraffitiErrorTooLarge);
+  expect(request).toHaveBeenCalledOnce();
 });
 
 test("a repeated inbox send uses the same message and returns its ID", async () => {
@@ -38,6 +48,7 @@ test("a repeated inbox send uses the same message and returns its ID", async () 
   };
   expect(await new Inboxes().send(endpoint, object, bytes)).toBe("accepted");
   expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
   expect(request.mock.calls[1]).toEqual(request.mock.calls[0]);
 });
 

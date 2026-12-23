@@ -85,6 +85,7 @@ export class Inboxes implements Omit<InboxService, "getMessage"> {
 
     const response = await writeWithRetry(url, {
       method: "PUT",
+      signal: AbortSignal.timeout(INBOX_REQUEST_TIMEOUT_MS),
       headers: {
         "Content-Type": "application/cbor",
       },

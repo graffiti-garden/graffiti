@@ -29,7 +29,7 @@ export async function getAuthorizationEndpoint(
 /**
  * Retry one transient failure while the caller still owns this write.
  * Bucket writes replace or delete one key. Cloudflare deduplicates identical
- * inbox messages. Reuse the exact bytes and deadline across both attempts.
+ * inbox messages. Reuse the exact bytes and any deadline across both attempts.
  */
 export async function writeWithRetry(
   url: string,
@@ -37,24 +37,23 @@ export async function writeWithRetry(
     method: "PUT" | "DELETE";
     headers: HeadersInit;
     body?: Uint8Array<ArrayBuffer>;
+    signal?: AbortSignal;
   },
 ) {
-  const signal = AbortSignal.timeout(30_000);
-  const options = { ...request, signal };
   let response: Response;
   try {
-    response = await fetch(url, options);
+    response = await fetch(url, request);
   } catch (error) {
-    if (!(error instanceof TypeError) || signal.aborted) throw error;
-    return fetchWithErrorHandling(url, options);
+    if (!(error instanceof TypeError) || request.signal?.aborted) throw error;
+    return fetchWithErrorHandling(url, request);
   }
   if (
     [408, 502, 503, 504].includes(response.status) &&
     !response.headers.has("Retry-After") &&
-    !signal.aborted
+    !request.signal?.aborted
   ) {
     await response.body?.cancel().catch(() => {});
-    return fetchWithErrorHandling(url, options);
+    return fetchWithErrorHandling(url, request);
   }
   return checkResponse(response);
 }
