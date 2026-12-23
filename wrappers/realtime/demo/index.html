@@ -34,12 +34,9 @@
 import { createApp, computed, ref, watch, onUnmounted } from "vue";
 import { GraffitiPlugin, useGraffiti, useGraffitiSession, useGraffitiDiscover } from "@graffiti-garden/wrapper-vue";
 import { GraffitiDecentralized } from "/decentralized/index.js";
-import { GraffitiOutbox } from "/outbox/index.js";
 import { GraffitiRealtime } from "/realtime/index.js";
-const storage = new GraffitiDecentralized();
-const realtime = new GraffitiRealtime(new GraffitiOutbox({
-  graffiti: storage, preparePost: storage.preparePost, postPrepared: storage.postPrepared,
-}));
+const storage = new GraffitiDecentralized({ gracePeriod: 1000 });
+const realtime = new GraffitiRealtime(storage);
 // This standalone demo shares a channel through its URL; Social.Wiki supplies routing and imports.
 const channel = location.hash.slice(1) || `cursors:${crypto.randomUUID()}`;
 location.hash = channel;

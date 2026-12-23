@@ -360,7 +360,10 @@ export interface Inboxes {
    *
    * @yields Each message with its payload and the reader's pin status when known.
    * @returns A cursor for the next read after the stream is exhausted.
-   * @throws If access is denied or the cursor has expired.
+   * @throws `GraffitiErrorCursorExpired` if the inbox can no longer guarantee
+   *   that it returns every matching message between the supplied cursor and
+   *   the next one, including unpinned messages.
+   * @throws If access is denied.
    */
   query(
     /** The endpoint of the inbox to search. */

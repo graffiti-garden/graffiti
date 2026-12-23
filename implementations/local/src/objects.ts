@@ -246,62 +246,22 @@ export class GraffitiLocalObjects {
   post = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
     this.postRecord<Schema>("object", ...args);
 
-  /** Prepare an object's final identity without writing it to the database. */
-  async preparePost<Schema extends JSONSchema>(
-    ...[partial, session]: Parameters<typeof Graffiti.prototype.post<Schema>>
-  ) {
-    return {
-      object: localObject(cloneGraffitiData(partial), session.actor, randomBase64()) as GraffitiObject<Schema>,
-    };
-  }
-
-  /** Publish the object under its prepared URL. */
-  async postPrepared(
-    post: { object: GraffitiObjectBase },
-    session: GraffitiSession,
-  ) {
-    await this.storePrepared("object", post.object, session);
-  }
-
   async postRecord<Schema extends JSONSchema>(
     kind: "object" | "media",
-    ...args: Parameters<typeof Graffiti.prototype.post<Schema>>
+    ...[partial, session]: Parameters<typeof Graffiti.prototype.post<Schema>>
   ): Promise<GraffitiObject<Schema>> {
-    const { object } = await this.preparePost<Schema>(...args);
-    await this.storePrepared(kind, object, args[1]);
-    return object;
-  }
-
-  private async storePrepared(
-    kind: "object" | "media",
-    object: GraffitiObjectBase,
-    session: GraffitiSession,
-  ) {
-    if (
-      object.actor !== session.actor ||
-      decodeObjectUrl(object.url).actor !== session.actor
-    ) {
-      throw new GraffitiErrorForbidden("Cannot publish another actor's object");
-    }
-    const { value, channels, allowed } = object;
+    const object = localObject(cloneGraffitiData(partial), session.actor, randomBase64());
     const db = await this.db;
-    try {
-      await db.put({
-        _id: object.url,
-        kind,
-        value: base64.baseEncode(await graffitiToCBOR(value)),
-        channels,
-        allowed,
-        lastModified: await this.getOperationClock(),
-        tombstone: false,
-      });
-    } catch (error) {
-      if (!(error && typeof error === "object" && "status" in error && error.status === 409)) {
-        throw error;
-      }
-      // Prepared data is unchanged between attempts. A conflict means this
-      // object is already stored; leave its existing revision alone.
-    }
+    await db.put({
+      _id: object.url,
+      kind,
+      value: base64.baseEncode(await graffitiToCBOR(object.value)),
+      channels: object.channels,
+      allowed: object.allowed,
+      lastModified: await this.getOperationClock(),
+      tombstone: false,
+    });
+    return object as GraffitiObject<Schema>;
   }
 
   sizeOf: Graffiti["sizeOf"] = async (object, session) => {

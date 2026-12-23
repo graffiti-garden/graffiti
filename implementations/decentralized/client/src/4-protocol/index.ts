@@ -309,7 +309,7 @@ export class Protocol implements Graffiti {
   }
   // ── END    Finding services ────────────────────────────────────────────────
 
-  // ── BEGIN  Posting objects ─────────────────────────────────────────────────
+  // ── BEGIN  Preparing objects for storage ───────────────────────────────────
 
   /** A content address immutably links an object's URL to the bytes that go in a bucket */
   private async encodeContentAddress(bytes: Uint8Array) {
@@ -406,26 +406,6 @@ export class Protocol implements Graffiti {
     };
   }
 
-  // TODO: this should be moved under publishRecord
-  post = async <Schema extends JSONSchema>(
-    draft: GraffitiPostObject<Schema>,
-    session: GraffitiSession,
-  ) => {
-    this.sessions.resolveSession(session);
-
-    // Compute the final URL and attestations without publishing anything.
-    const { object, ...data } = await this.prepareForStorage<Schema>(
-      draft,
-      session.actor,
-      "object",
-    );
-
-    // Have the outbox handle writing the post out to the remote services.
-    // Under the hood this calls this.publishRecord
-    await this.outbox.post({ object, data }, session);
-    return object;
-  };
-
   private sampleContentAddress?: Promise<string>;
   sizeOf: Graffiti["sizeOf"] = async (object, session) => {
     if (isPostedObject(object)) return objectSize(object);
@@ -448,43 +428,7 @@ export class Protocol implements Graffiti {
       url: this.objectUrlEncoder.encode(actor, await this.sampleContentAddress),
     });
   };
-
-  flush: Graffiti["flush"] = async (url, session) => {
-    // If there's nothing pending at this URL, flush needs no session.
-    await this.outbox.flush(url, () => {
-      this.sessions.resolveSession(session);
-      return session;
-    });
-  };
-  // ── END    Posting objects ─────────────────────────────────────────────────
-
-  // ── BEGIN  Inbox pins ──────────────────────────────────────────────────────
-  // Pins mark messages in inboxes for retaining. They exist largely as a spam
-  // prevention measure - a pin is an explicit claim: "I want to keep this here".
-  // Depending on the inbox implementation, these can be used to meter accounts or
-  // run a background process in the client to keep external trackers alive.
-  //
-  // It is an author's responsibility to pin messages they send to personal and
-  // shared inboxes while it is a reader's responsibility to pin messages they
-  // verify in their own personal inbox.
-  //
-  // Pins are best effort and it is an inbox service's job to keep a pin alive
-  // and retry it if it fails. A failure cannot undo a publication or a read.
-
-  /** Retain messages from the reader's personal inbox. */
-  private async pinPersonalMessages(
-    { personalActor, serviceEndpoint, token }: InboxAccess,
-    messages: Omit<Services.InboxMessage, "payload">[],
-  ) {
-    if (!personalActor || !token) return;
-
-    await Promise.all(
-      messages.map(async ({ messageId, pinnedByMe }) => {
-        if (!pinnedByMe) await this.inboxes.pin(serviceEndpoint, messageId, token);
-      }),
-    );
-  }
-  // ── END    Inbox pins ──────────────────────────────────────────────────────
+  // ── END    Preparing objects for storage ───────────────────────────────────
 
   // ── BEGIN  Publication ─────────────────────────────────────────────────────
 
@@ -531,8 +475,17 @@ export class Protocol implements Graffiti {
       : { objectUrl };
     if (isPost && allowed === null) payload.allowed = null;
 
-    // Keep track of messages to pin. We can pin copies sent to inboxes
-    // we have an authorized session with. Deletion hints can expire
+    // Pins mark messages in inboxes for retaining. They exist largely as a spam
+    // prevention measure - a pin is an explicit claim: "I want to keep this here".
+    // Depending on the inbox implementation, these can be used to meter accounts or
+    // run a background process in the client to keep external trackers alive.
+    //
+    // Pins are best effort and it is an inbox service's job to keep a pin alive
+    // and retry it if it fails. A failure cannot undo a publication or a read.
+
+    // We can pin copies sent to inboxes we have an authorized session with.
+    // Authors pin the copies they send to their own personal and shared inboxes.
+    // Readers pin messages they verify in their own personal inbox.
     const messagesToPin: { inbox: AuthorizedService; messageId: string }[] = [];
     const sendToInbox = async (
       { serviceEndpoint, token }: InboxAccess,
@@ -544,9 +497,6 @@ export class Protocol implements Graffiti {
       const messageId = await this.inboxes.send(serviceEndpoint, index, bytes);
 
       // Only pin if we are posting. Deletion hints can expire.
-      // TODO: inbox cursor expiration should be related to the lifetime
-      // of an unpinned message so we know that if the cursor doesn't expire,
-      // we get all relevant updates.
       if (isPost && token !== undefined)
         messagesToPin.push({ inbox: { serviceEndpoint, token }, messageId });
     };
@@ -682,6 +632,32 @@ export class Protocol implements Graffiti {
     await this.announce({ object, postData }, author, deliveryProgress);
   }
 
+  post = async <Schema extends JSONSchema>(
+    draft: GraffitiPostObject<Schema>,
+    session: GraffitiSession,
+  ) => {
+    this.sessions.resolveSession(session);
+
+    // Compute the final URL and attestations without publishing anything.
+    const { object, ...data } = await this.prepareForStorage<Schema>(
+      draft,
+      session.actor,
+      "object",
+    );
+
+    // Have the outbox handle writing the post out to the remote services.
+    // Under the hood this calls this.publishRecord
+    await this.outbox.post({ object, data }, session);
+    return object;
+  };
+
+  flush: Graffiti["flush"] = async (url, session) => {
+    // If there's nothing pending at this URL, flush needs no session.
+    await this.outbox.flush(url, () => {
+      this.sessions.resolveSession(session);
+      return session;
+    });
+  };
   // ── END    Publication ─────────────────────────────────────────────────────
 
   // ── BEGIN  Reading from inboxes ────────────────────────────────────────────
@@ -876,6 +852,20 @@ export class Protocol implements Graffiti {
 
     const source = { messageId, pinnedByMe, storageKey, refreshed: refresh };
     return { object, source };
+  }
+
+  /** Retain messages from the reader's personal inbox. */
+  private async pinPersonalMessages(
+    { personalActor, serviceEndpoint, token }: InboxAccess,
+    messages: Omit<Services.InboxMessage, "payload">[],
+  ) {
+    if (!personalActor || !token) return;
+
+    await Promise.all(
+      messages.map(async ({ messageId, pinnedByMe }) => {
+        if (!pinnedByMe) await this.inboxes.pin(serviceEndpoint, messageId, token);
+      }),
+    );
   }
   // ── END    Reading from inboxes ────────────────────────────────────────────
 
