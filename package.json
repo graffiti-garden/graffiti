@@ -36,12 +36,15 @@
     "changeset": "changeset",
     "version-packages": "changeset version",
     "release": "npm run build && changeset publish",
+    "format": "biome format --write",
+    "check:format": "biome format",
     "check": "npm run check --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "validate": "npm run build && npm run check && npm test"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@changesets/cli": "^3.0.1"
   },
   "allowScripts": {

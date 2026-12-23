@@ -76,6 +76,13 @@ npm ci
 ### Common Commands
 
 ```sh
+# Format TypeScript across the monorepo or in a single directory
+npm run format
+npm run format -- api/src
+
+# Check TypeScript formatting without changing files
+npm run check:format
+
 # Build packages, documentation, and apps in dependency order
 npm run build
 
