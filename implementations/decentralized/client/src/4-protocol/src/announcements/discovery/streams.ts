@@ -10,10 +10,7 @@ interface SourceStream<T extends object> {
 }
 
 /** Read all inboxes concurrently, identifying the source of each error. */
-export async function* mergeInboxStreams<T extends object>(
-  streams: SourceStream<T>[],
-  onInboxError: (error: Error) => void,
-) {
+export async function* mergeInboxStreams<T extends object>(streams: SourceStream<T>[]) {
   // Keep one read in flight per inbox. A caller can pause at a yield or close
   // without consuming the prefetched result, so handle rejection immediately.
   async function next(stream: SourceStream<T>) {
@@ -50,8 +47,6 @@ export async function* mergeInboxStreams<T extends object>(
           error instanceof GraffitiErrorInvalidSchema
         )
           throw error;
-        // Notify even if the caller stops iterating at this error.
-        onInboxError(error);
         yield { error, origin };
       } else if (!ready.result.done) {
         yield ready.result.value;

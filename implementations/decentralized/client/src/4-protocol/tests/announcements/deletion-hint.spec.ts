@@ -1087,7 +1087,7 @@ describe("Verified deletion hints", () => {
       object: original.object,
     });
     expect(failed.entries.some((entry) => entry.error)).toBe(true);
-    expect(JSON.parse(failed.cursor).hints).toEqual([]);
+    expect(JSON.parse(failed.cursor).deletionHints).toEqual([]);
     clock.mockReturnValue(Date.now() + 1000);
     read.mockClear().mockResolvedValue(original.bytes);
     const retried = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
@@ -1238,13 +1238,15 @@ describe("Verified deletion hints", () => {
     });
     expect(failed.entries).toContainEqual({ object: second.object, tombstone: true });
     const waiting = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
-    expect(JSON.parse(waiting.cursor).hints).toMatchObject([{ url: first.object.url }]);
+    expect(JSON.parse(waiting.cursor).deletionHints).toMatchObject([
+      { url: first.object.url },
+    ]);
     expect(read).toHaveBeenCalledTimes(3);
 
     clock.mockReturnValue(Date.now() + 1000);
     const recovered = await collectDiscovery(graffiti.continueDiscover(waiting.cursor));
     expect(recovered.entries).toEqual([]);
-    expect(JSON.parse(recovered.cursor).hints).toEqual([]);
+    expect(JSON.parse(recovered.cursor).deletionHints).toEqual([]);
     expect(read).toHaveBeenCalledTimes(4);
   });
 
@@ -1260,14 +1262,14 @@ describe("Verified deletion hints", () => {
     read.mockRejectedValueOnce(failure);
     const failed = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
     expect(failed.entries).toEqual([{ error: failure, origin: inboxEndpoint }]);
-    expect(JSON.parse(failed.cursor).hints).toHaveLength(1);
+    expect(JSON.parse(failed.cursor).deletionHints).toHaveLength(1);
     expect((await graffiti.get(object.url, {})).value).toEqual(object.value);
     expect(read).toHaveBeenCalledTimes(2);
 
     clock.mockReturnValue(Date.now() + 1000);
     const recovered = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
     expect(recovered.entries).toEqual([]);
-    expect(JSON.parse(recovered.cursor).hints).toEqual([]);
+    expect(JSON.parse(recovered.cursor).deletionHints).toEqual([]);
     expect(read).toHaveBeenCalledTimes(3);
   });
 
@@ -1331,7 +1333,7 @@ describe("Verified deletion hints", () => {
       object: original.object,
     });
     expect(next.entries.some((entry) => entry.error)).toBe(true);
-    expect(JSON.parse(next.cursor).hints).toEqual([]);
+    expect(JSON.parse(next.cursor).deletionHints).toEqual([]);
   });
 
   test("retries a failed deletion check and emits the verified original, not the hint payload", async () => {
@@ -1353,10 +1355,10 @@ describe("Verified deletion hints", () => {
       { error: expect.any(Error), origin: inboxEndpoint },
     ]);
     // Inbox progress is committed; only the failed URL check remains pending.
-    expect(JSON.parse(failed.cursor).cursors).not.toEqual(
-      JSON.parse(initial.cursor).cursors,
+    expect(JSON.parse(failed.cursor).inboxCursors).not.toEqual(
+      JSON.parse(initial.cursor).inboxCursors,
     );
-    expect(JSON.parse(failed.cursor).hints).toHaveLength(1);
+    expect(JSON.parse(failed.cursor).deletionHints).toHaveLength(1);
     // Neither an empty poll nor a repeated hint should recheck the cache
     // or report another error before the retry is due.
     const attempts = read.mock.calls.length;
@@ -1450,7 +1452,9 @@ describe("Verified deletion hints", () => {
     const waiting = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
     expect(has).toHaveBeenCalledOnce();
     expect(waiting.entries).toEqual([]);
-    expect(JSON.parse(waiting.cursor).hints).toEqual(JSON.parse(failed.cursor).hints);
+    expect(JSON.parse(waiting.cursor).deletionHints).toEqual(
+      JSON.parse(failed.cursor).deletionHints,
+    );
 
     // A resend can use the cached bytes while the deletion check is waiting.
     graffiti.inboxes.query.mockReturnValueOnce(
@@ -1458,7 +1462,9 @@ describe("Verified deletion hints", () => {
     );
     const replay = await collectDiscovery(graffiti.continueDiscover(waiting.cursor));
     expect(replay.entries).toEqual([{ object }]);
-    expect(JSON.parse(replay.cursor).hints).toEqual(JSON.parse(failed.cursor).hints);
+    expect(JSON.parse(replay.cursor).deletionHints).toEqual(
+      JSON.parse(failed.cursor).deletionHints,
+    );
 
     // Forget the missing key now, but wait for the scheduled deletion check.
     vi.mocked(graffiti.buckets.get).mockRejectedValueOnce(new GraffitiErrorNotFound());
@@ -1470,7 +1476,7 @@ describe("Verified deletion hints", () => {
     const deleted = await collectDiscovery(graffiti.continueDiscover(early.cursor));
     expect(deleted.entries).toEqual([{ object, tombstone: true }]);
     expect(has).toHaveBeenCalledOnce();
-    expect(JSON.parse(deleted.cursor).hints).toEqual([]);
+    expect(JSON.parse(deleted.cursor).deletionHints).toEqual([]);
   });
 
   test("a hint from another inbox waits for the first verification of the object", async () => {
@@ -1613,7 +1619,7 @@ describe("Verified deletion hints", () => {
     );
     read.mockRejectedValue(new TypeError("Offline"));
     const failed = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
-    expect(JSON.parse(failed.cursor).hints).toHaveLength(34);
+    expect(JSON.parse(failed.cursor).deletionHints).toHaveLength(34);
     read.mockClear();
     clock.mockReturnValue(Date.now() + 1000);
     const retry = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
@@ -2223,7 +2229,7 @@ describe("Verified deletion hints", () => {
     );
     const first = await collectDiscovery(graffiti.discover([channel], {}));
     expect(first.entries).toEqual([]);
-    expect(JSON.parse(first.cursor).pending).toEqual({});
+    expect(JSON.parse(first.cursor).pendingPostReads).toEqual({});
     clock.mockReturnValue(Date.now() + 60 * 60 * 1000);
     expect(
       (await collectDiscovery(graffiti.continueDiscover(first.cursor))).entries,

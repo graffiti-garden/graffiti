@@ -26,13 +26,10 @@ function concurrentInboxes(error: Error) {
     throw error;
   }
 
-  const stream = mergeInboxStreams(
-    [
-      { origin: "https://example.test/other", messages: available() },
-      { origin: inboxEndpoint, messages: unavailable() },
-    ],
-    () => {},
-  );
+  const stream = mergeInboxStreams([
+    { origin: "https://example.test/other", messages: available() },
+    { origin: inboxEndpoint, messages: unavailable() },
+  ]);
   return { stream, fail: pending.resolve };
 }
 
@@ -53,13 +50,10 @@ describe("Discovery prefetch", () => {
       }
     }
 
-    const stream = mergeInboxStreams(
-      [
-        { origin: "busy", messages: busy() },
-        { origin: "blocked", messages: blocked() },
-      ],
-      () => {},
-    );
+    const stream = mergeInboxStreams([
+      { origin: "busy", messages: busy() },
+      { origin: "blocked", messages: blocked() },
+    ]);
     try {
       for (let number = 1; number <= 100; number++)
         expect((await stream.next()).value).toEqual({ number });

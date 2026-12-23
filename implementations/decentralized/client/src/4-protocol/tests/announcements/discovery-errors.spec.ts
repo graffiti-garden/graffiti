@@ -21,7 +21,7 @@ import {
 } from "./discovery-fixture.js";
 
 function pendingReads(cursor: string) {
-  return JSON.parse(cursor).pending[inboxEndpoint] ?? [];
+  return JSON.parse(cursor).pendingPostReads[inboxEndpoint] ?? [];
 }
 
 async function finishDiscovery(stream: GraffitiObjectStream<{}>) {
@@ -178,7 +178,7 @@ describe("Discovery object errors", () => {
     } as const;
     const cursor = await finishDiscovery(graffiti.discover([channel], schema));
     expect(JSON.parse(cursor).schema).toEqual(schema);
-    expect(JSON.parse(cursor).cursors[inboxEndpoint]).toBe("after-messages");
+    expect(JSON.parse(cursor).inboxCursors[inboxEndpoint]).toBe("after-messages");
 
     graffiti.inboxes.query.mockReturnValueOnce(
       inboxStream([other.message, match.message]),
@@ -226,7 +226,9 @@ describe("Discovery object errors", () => {
       expect(result.entries).toContainEqual({ error: failure, origin: inboxEndpoint });
       expect(result.entries).toContainEqual({ object: second.object });
       expect(read).toHaveBeenCalledTimes(2); // No retry during this discovery.
-      expect(JSON.parse(result.cursor).cursors[inboxEndpoint]).toBe("after-messages");
+      expect(JSON.parse(result.cursor).inboxCursors[inboxEndpoint]).toBe(
+        "after-messages",
+      );
       expect(pendingReads(result.cursor)).toEqual([
         {
           id: first.message.messageId,
@@ -366,7 +368,7 @@ describe("Discovery object errors", () => {
     const recovered = await collectDiscovery(next.continueDiscover(cursor));
     expect(recovered.entries).toEqual([{ object: good.object }]);
     expect(pendingReads(recovered.cursor)).toEqual([]);
-    expect(JSON.parse(recovered.cursor).cursors[inboxEndpoint]).toBe("advanced");
+    expect(JSON.parse(recovered.cursor).inboxCursors[inboxEndpoint]).toBe("advanced");
   });
 
   test("a failed retry doesn't replay newer messages from the same inbox", async () => {
@@ -486,7 +488,7 @@ describe("Discovery object errors", () => {
       { error: expect.any(Error), origin: inboxEndpoint },
     ]);
     // Without a durable retry reference it is unsafe to advance this inbox.
-    expect(JSON.parse(failed.cursor).cursors).toEqual({});
+    expect(JSON.parse(failed.cursor).inboxCursors).toEqual({});
     expect(
       (await collectDiscovery(graffiti.continueDiscover<{}>(failed.cursor))).entries,
     ).toEqual([{ object }]);
@@ -494,7 +496,7 @@ describe("Discovery object errors", () => {
   });
 
   test.each(["reader-announcements", "object-storage-keys"])(
-    "a failed write to %s leaves the inbox position unchanged",
+    "a failed write to %s retries the message by ID",
     async (store) => {
       const caches = mockCacheStorage();
       const graffiti = new ValidationGraffiti();
@@ -506,12 +508,14 @@ describe("Discovery object errors", () => {
 
       const failed = await collectDiscovery(graffiti.discover([channel], {}));
       expect(failed.entries).toEqual([{ error, origin: inboxEndpoint }]);
+      expect(pendingReads(failed.cursor)).toMatchObject([
+        { id: post.message.messageId },
+      ]);
 
-      // We can only recover the post by querying the inbox again.
-      graffiti.inboxes.getMessage.mockResolvedValue(undefined);
       now += 60_000;
       const next = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
       expect(next.entries).toEqual([{ object: post.object }]);
+      expect(pendingReads(next.cursor)).toEqual([]);
     },
   );
 
@@ -757,7 +761,7 @@ describe("Discovery object errors", () => {
       expect(result.entries).toContainEqual({ object: good.object });
       // A proven-invalid message is complete, so it must not keep replaying
       // on every poll and prevent the inbox checkpoint from advancing.
-      expect(JSON.parse(result.cursor).cursors[inboxEndpoint]).toEqual(
+      expect(JSON.parse(result.cursor).inboxCursors[inboxEndpoint]).toEqual(
         expect.any(String),
       );
       expect(

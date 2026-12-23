@@ -15,25 +15,13 @@ test("a busy key holds up only its own tasks, even if the first one fails", asyn
   expect(await second).toBe(2);
 });
 
-test("only adjacent tasks that are still waiting can coalesce", async () => {
+test("every task for the same key runs in order, including repeats", async () => {
   const queue = new KeyedQueue<string>();
-  const started = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
-  const first = queue.run(
-    "a",
-    async () => {
-      started.resolve();
-      await finish.promise;
-      return 1;
-    },
-    { coalesce: true },
-  );
-  await started.promise;
+  const order: number[] = [];
+  const add = (n: number) => queue.run("a", async () => order.push(n));
 
-  const add = (n: number) => queue.run("a", async () => n, { coalesce: true });
-  const tasks = [first, add(2), add(3), queue.run("a", async () => 4), add(5)];
-  finish.resolve();
-  expect(await Promise.all(tasks)).toEqual([1, 2, undefined, 4, 5]);
+  await Promise.all([add(1), add(2), add(2), add(3)]);
+  expect(order).toEqual([1, 2, 2, 3]);
 });
 
 test("closing skips waiting tasks and lets the current task finish", async () => {

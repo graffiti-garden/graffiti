@@ -11,4 +11,10 @@ export {
   ObjectMessages,
   type ObjectMessage,
 } from "./object-messages.js";
-export { DiscoveryCursor, mergeInboxStreams } from "./discovery/index.js";
+export {
+  decodeDiscoveryCursor,
+  encodeDiscoveryCursor,
+  InboxPosition,
+  RetryQueue,
+  mergeInboxStreams,
+} from "./discovery/index.js";

@@ -19,143 +19,89 @@ import {
   union,
   url,
 } from "zod/mini";
-import { RetryQueue } from "./retry-queue.js";
 import { DISCOVERY_CACHE_VERSION } from "../cache-version.js";
+import type { RetryQueue } from "./retry-queue.js";
 
 const retry = {
   url: string(),
   delay: int().check(nonnegative()),
   retryAt: int().check(nonnegative()),
 };
-const PendingHintSchema = strictObject({ ...retry, origin: url() });
-const PendingReadSchema = strictObject({ ...retry, id: string() });
+const DeletionHintSchema = strictObject({ ...retry, origin: url() });
+const PendingPostReadSchema = strictObject({ ...retry, id: string() });
 const CursorSchema = strictObject({
   protocol: literal(DISCOVERY_CACHE_VERSION),
   scope: nullable(string()),
-  hints: array(PendingHintSchema),
-  cursors: record(url(), string()),
+  deletionHints: array(DeletionHintSchema),
+  inboxCursors: record(url(), string()),
   outbox: optional(string()),
-  pending: record(url(), array(PendingReadSchema)),
+  pendingPostReads: record(url(), array(PendingPostReadSchema)),
   channels: array(string()),
   schema: union([looseObject({}), boolean()]),
 });
 
-/** Each inbox has its own position in the same channel query. */
-export class DiscoveryCursor<Schema extends JSONSchema> {
-  /** Only a continuation can owe a tombstone for a prior scan's result. */
-  readonly isContinuation: boolean;
-  readonly outbox?: string;
-  private readonly cursors: Record<string, string>;
-  private readonly pending: Record<string, infer_<typeof PendingReadSchema>[]>;
-  private readonly progress = new Map<
-    string,
-    { position?: string; retries: RetryQueue<{ id: string; url: string }> }
-  >();
-  readonly deletionRetries;
+type Saved = infer_<typeof CursorSchema>;
 
-  constructor(
-    readonly channels: string[],
-    readonly schema: Schema,
-    previous?: infer_<typeof CursorSchema>,
-  ) {
-    this.isContinuation = previous !== undefined;
-    this.outbox = previous?.outbox;
-    this.cursors = previous?.cursors ?? {};
-    this.pending = previous?.pending ?? {};
-    // A deletion check covers a URL across all inboxes. Each missed object
-    // read needs the specific message that carried its key and proofs.
-    this.deletionRetries = new RetryQueue<{ url: string; origin: string }>(
-      previous?.hints ?? [],
-      (hint) => hint.url,
-    );
+/** Validate the cursor and its reader before looking up any inboxes. */
+export function decodeDiscoveryCursor<Schema extends JSONSchema>(
+  value: string,
+  reader: string | null,
+) {
+  let saved: Saved;
+  try {
+    saved = CursorSchema.parse(JSON.parse(value));
+  } catch {
+    throw new GraffitiErrorCursorExpired("Invalid cursor");
+  }
+  if (saved.scope !== reader)
+    throw new GraffitiErrorForbidden("Discovery reader changed");
+
+  for (const endpoint of Object.keys(saved.pendingPostReads)) {
+    if (!(endpoint in saved.inboxCursors))
+      throw new GraffitiErrorCursorExpired("Missing inbox cursor");
   }
 
-  static parse<Schema extends JSONSchema>(cursor: string, recipient: string | null) {
-    let saved: infer_<typeof CursorSchema>;
-    try {
-      saved = CursorSchema.parse(JSON.parse(cursor));
-    } catch {
-      throw new GraffitiErrorCursorExpired("Invalid cursor");
-    }
-    if (saved.scope !== recipient)
-      throw new GraffitiErrorForbidden("Discovery reader changed");
+  // The cursor carries the schema used to start this typed stream.
+  return { ...saved, schema: saved.schema as Schema };
+}
 
-    for (const endpoint of Object.keys(saved.pending)) {
-      if (!(endpoint in saved.cursors))
-        throw new GraffitiErrorCursorExpired("Missing inbox cursor");
-    }
+/** Remember where we left off in one inbox. */
+export class InboxPosition {
+  next?: string;
 
-    // The cursor carries the schema used to start this typed stream.
-    return new DiscoveryCursor<Schema>(saved.channels, saved.schema as Schema, saved);
+  constructor(readonly previous?: string) {}
+
+  /** The inbox returns its next cursor after the last message. */
+  async *track<T>(messages: AsyncGenerator<T, { cursor: string }>) {
+    this.next = (yield* messages).cursor;
+  }
+}
+
+/** Save each inbox's position and pending reads together after verification. */
+export function encodeDiscoveryCursor(
+  query: Pick<Saved, "channels" | "schema" | "scope" | "outbox">,
+  inboxPositions: Record<string, InboxPosition>,
+  postRetries: Record<string, RetryQueue<{ id: string; url: string }>>,
+  deletionRetries: RetryQueue<{ url: string; origin: string }>,
+) {
+  const inboxCursors: Saved["inboxCursors"] = {};
+  const pendingPostReads: Saved["pendingPostReads"] = {};
+  for (const [endpoint, position] of Object.entries(inboxPositions)) {
+    // Don't advance past a message until we've checked it or saved a retry.
+    // An interrupted query leaves its previous position and missed reads intact.
+    const cursor = position.next ?? position.previous;
+    if (cursor === undefined) continue;
+    inboxCursors[endpoint] = cursor;
+    const retries = postRetries[endpoint];
+    const missed = position.next === undefined ? retries.original : retries.remaining;
+    if (missed.length) pendingPostReads[endpoint] = missed;
   }
 
-  validateInboxes(inboxes: { serviceEndpoint: string }[]) {
-    for (const endpoint of Object.keys(this.cursors)) {
-      if (!inboxes.some((inbox) => inbox.serviceEndpoint === endpoint)) {
-        throw new GraffitiErrorForbidden("Cursor does not match actor's inboxes");
-      }
-    }
-  }
-
-  get dueDeletionRetries() {
-    return this.deletionRetries.due.values();
-  }
-
-  /**
-   * Track this inbox's position and failed reads together.
-   *
-   * An inbox can advance past an unavailable bucket. Retry only the missed
-   * reads, alongside new arrivals. Commit both together when the stream
-   * finishes so an interrupted read leaves its previous position intact.
-   */
-  startInbox(endpoint: string) {
-    const retries = new RetryQueue<{ id: string; url: string }>(
-      this.pending[endpoint] ?? [],
-      (read) => read.id,
-    );
-    const page: { retries: typeof retries; position?: string } = { retries };
-    this.progress.set(endpoint, page);
-
-    return {
-      previousPosition: this.cursors[endpoint],
-      duePostRetries: retries.due.values(),
-      async *trackPosition<T>(messages: AsyncGenerator<T, { cursor: string }>) {
-        page.position = (yield* messages).cursor;
-      },
-    };
-  }
-
-  postpone(endpoint: string, read: { id: string; url: string }) {
-    this.progress.get(endpoint)?.retries.postpone(read);
-  }
-
-  /** Read this inbox again from its previous position on the next poll. */
-  replay(endpoint: string) {
-    this.progress.delete(endpoint);
-  }
-
-  /**
-   * Save the new position and any failed reads together. If the stream
-   * was interrupted, the next poll can resume from the previous position.
-   */
-  encode(recipient: string | null, outbox?: string) {
-    // All the verifications have finished, including any that failed
-    // after their inbox returned its cursor.
-    for (const [endpoint, { position, retries }] of this.progress) {
-      if (position === undefined) continue;
-      this.cursors[endpoint] = position;
-      if (retries.pending.size) this.pending[endpoint] = [...retries.pending.values()];
-      else delete this.pending[endpoint];
-    }
-    return JSON.stringify({
-      protocol: DISCOVERY_CACHE_VERSION,
-      scope: recipient,
-      hints: [...this.deletionRetries.pending.values()],
-      channels: this.channels,
-      cursors: this.cursors,
-      outbox,
-      pending: this.pending,
-      schema: this.schema,
-    } satisfies infer_<typeof CursorSchema>);
-  }
+  return JSON.stringify({
+    protocol: DISCOVERY_CACHE_VERSION,
+    ...query,
+    deletionHints: deletionRetries.remaining,
+    inboxCursors,
+    pendingPostReads,
+  } satisfies Saved);
 }

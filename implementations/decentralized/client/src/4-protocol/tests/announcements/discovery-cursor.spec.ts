@@ -143,16 +143,16 @@ describe("Discovery cursors", () => {
     const cursor = JSON.parse(await finishDiscovery(graffiti.discover([channel], {})));
     if (issue === "previous cache version") cursor.protocol--;
     else if (issue === "nested inbox checkpoint") {
-      delete cursor.pending;
-      cursor.cursors[inboxEndpoint] = JSON.stringify({
+      delete cursor.pendingPostReads;
+      cursor.inboxCursors[inboxEndpoint] = JSON.stringify({
         version: cursor.protocol,
         scope: null,
         cursor: "completed",
         pending: [],
       });
     } else {
-      delete cursor.cursors[inboxEndpoint];
-      cursor.pending[inboxEndpoint] = [
+      delete cursor.inboxCursors[inboxEndpoint];
+      cursor.pendingPostReads[inboxEndpoint] = [
         { id: "pending", url: "graffiti:pending", delay: 1000, retryAt: 0 },
       ];
     }

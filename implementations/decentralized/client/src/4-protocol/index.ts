@@ -77,7 +77,10 @@ import {
   ObjectStorageKeys,
   ObjectMessages,
   type ObjectMessage,
-  DiscoveryCursor,
+  decodeDiscoveryCursor,
+  encodeDiscoveryCursor,
+  InboxPosition,
+  RetryQueue,
   mergeInboxStreams,
 } from "./src/announcements/index.js";
 import { Media } from "./src/media.js";
@@ -1302,7 +1305,7 @@ export class Protocol implements Graffiti {
     return decoded;
   }
 
-  /** Reconstruct the an object for its tombstone. */
+  /** Reconstruct a deleted object for its tombstone. */
   private async reconstructDeletedObject(
     { recipient, channels, maxSize }: AnnouncementQuery,
     url: string,
@@ -1346,62 +1349,105 @@ export class Protocol implements Graffiti {
     }
   }
 
-  /**
-   * Look up all the announcements matching the channels and schema
-   * in the discovery cursor.
-   *
-   * Yield post announcements, deletion hints and inbox errors
-   * as they arrive, including any retries that are due.
-   */
-  private async *announcementsForChannels(
-    cursor: DiscoveryCursor<JSONSchema>,
-    inboxes: InboxAccess[],
-    { session, refresh = true }: GraffitiReadOptions,
-  ) {
-    const { channels, schema } = cursor;
+  /** Start or resume a Graffiti discovery */
+  private async *discoverObjects<Schema extends JSONSchema>(
+    input: { channels: string[]; schema: Schema } | string,
+    options?: GraffitiReadOptions | GraffitiSession | null,
+  ): GraffitiObjectStream<Schema> {
+    const reads = normalizeGraffitiReadOptions(options);
+    const { session, refresh = true, maxSize = DEFAULT_DISCOVER_MAX_SIZE } = reads;
+    const recipient = session?.actor ?? null;
 
-    // The channels and allowed list in an inbox index can be broader
-    // than the masked channels and allowed lists a reader will eventually
-    // receive. Certain schemas like { properties: { channels: { maxItems: 1 } } }
-    // might reject the index, but match the masked object. Therefore,
-    // send only the parts of the schema the inbox can safely filter on.
-    // The full schema is checked later on.
-    const inboxSchema = transformSchema(schema).schema;
+    // Unpack the cursor, if used. It remembers what we're looking for, where
+    // we left off in each inbox, and which announcements we still need to verify.
+    let savedProgress;
+    if (typeof input === "string") { // a cursor
+      savedProgress = decodeDiscoveryCursor<Schema>(input, recipient);
+      input = savedProgress;
+    }
+    const { channels, schema } = input;
+    const {
+      inboxCursors,
+      pendingPostReads,
+      deletionHints,
+      outbox: previousOutbox,
+    } = savedProgress ?? {};
+    const isContinuation = savedProgress !== undefined;
+
+    const inboxes = this.inboxesFor(session);
+    for (const endpoint of Object.keys(inboxCursors ?? {})) {
+      if (!inboxes.some((inbox) => inbox.serviceEndpoint === endpoint))
+        throw new GraffitiErrorForbidden("Cursor does not match actor's inboxes");
+    }
+
+    // For each inbox, there is a sub-cursor tracking the read position
+    // within that particular, as well as state tracking unverified messages
+    // that need to be retrieved due to e.g., a storage bucket that was
+    // offline previous or a client with a slow internet connection
+    const inboxPositions: Record<string, InboxPosition> = {};
+    const postRetries: Record<string, RetryQueue<{ id: string; url: string }>> = {};
+    for (const { serviceEndpoint: endpoint } of inboxes) {
+      inboxPositions[endpoint] = new InboxPosition(inboxCursors?.[endpoint]);
+      postRetries[endpoint] = new RetryQueue<{ id: string; url: string }>(
+        pendingPostReads?.[endpoint] ?? [],
+        (post) => post.id, // how to uniquely identify the retry
+      );
+    }
+
+    // We also track deletion announcements that need to be retried.
+    // These are tracked globally rather than per-inbox because
+    // whether an object is deleted is independent of which inbox announced it.
+    const deletionRetries = new RetryQueue<{ url: string; origin: string }>(
+      deletionHints ?? [],
+      (hint) => hint.url,  // how to uniquely identify the retry
+    );
+
+    // As errors are encountered within the stream, turn them into events
+    // stamped with the offending origin, so as not to disprupt other valid results
+    const streamError = (origin: string, cause: unknown) => {
+      this.sessions.forgetIfUnauthorized(cause, session);
+      return {
+        error: cause instanceof Error ? cause : new Error(String(cause)),
+        origin,
+      };
+    };
 
     const protocol = this;
-    async function* readInbox(inbox: InboxAccess) {
-      const { serviceEndpoint, personalActor, token } = inbox;
-      const progress = cursor.startInbox(serviceEndpoint);
 
-      // There may be inbox results that we couldn't verify before
-      // due to a bucket being offline or the client having a slow
-      // internet connection. The cursor tracks these and schedules
-      // them to run again. We just output the message ID and object
-      // URL - waiting to retrieve the message here would hold up the
-      // rest of this inbox.
-      for (const { id, url } of progress.duePostRetries) {
+    /** Read announcements from a single inbox */
+    async function* readInbox(inbox: InboxAccess, inboxSchema: JSONSchema) {
+      const { serviceEndpoint, personalActor, token } = inbox;
+      const position = inboxPositions[serviceEndpoint];
+
+      // Retry any inbox results we couldn't verify before, outputting just
+      // the message ID and object URL - waiting to retrieve the message
+      // here would hold up the rest of this inbox.
+      for (const { id, url } of postRetries[serviceEndpoint].due) {
         const post = { retry: true as const, messageId: id, objectUrl: url };
         yield { inbox, post };
       }
 
-      // Filter by channels/schema unless we have a cursor for this inbox
-      const saved = progress.previousPosition;
-      const filter =
-        saved !== undefined ? { cursor: saved } : { channels, schema: inboxSchema };
-
-      // If it's our personal inbox, mask the channels we're searching with,
-      // just like we did with announce
-      if (personalActor && filter.channels)
-        filter.channels = await protocol.maskPersonalChannels(personalActor, channels);
+      // Filter by channels/schema or cursor
+      let filter;
+      if (position.previous !== undefined) {
+        filter = { cursor: position.previous };
+      } else {
+        // If it's our personal inbox, mask the channels we're searching with,
+        // just like we did with announce
+        const searchChannels = personalActor
+          ? await protocol.maskPersonalChannels(personalActor, channels)
+          : channels;
+        filter = { channels: searchChannels, schema: inboxSchema };
+      }
 
       // Query the actual inbox and read its announcement messages
       const arrivals = protocol.inboxes.query(serviceEndpoint, filter, {
         token,
         refresh,
       });
-      // trackPosition remembers where we left off so we can
-      // resume the query later.
-      for await (const message of progress.trackPosition(arrivals)) {
+
+      // When we finish reading, position.track remembers where we left off.
+      for await (const message of position.track(arrivals)) {
         try {
           const announcement = protocol.decodeAnnouncement(message);
           if (announcement.storageReference) yield { inbox, post: announcement };
@@ -1416,37 +1462,35 @@ export class Protocol implements Graffiti {
       }
     }
 
-    // Retry deletion checks once per URL, whichever inbox the hint came from.
-    for (const deletionHint of cursor.dueDeletionRetries) yield { deletionHint };
+    /** Merge our individual inbox readers to read from all the inboxes */
+    async function* announcements() {
+      // The channels and allowed list in an inbox index can be broader
+      // than the masked channels and allowed lists a reader will eventually
+      // receive. Certain schemas like { properties: { channels: { maxItems: 1 } } }
+      // might reject the index, but match the masked object. Therefore,
+      // send only the parts of the schema the inbox can safely filter on.
+      // The full schema is checked later on.
+      const inboxSchema = transformSchema(schema).schema;
 
-    // Search the inboxes independently and merge their results together.
-    // One slow inbox shouldn't hold up the rest from returning results.
-    yield* mergeInboxStreams(
-      inboxes.map((inbox) => ({
+      // Mark deletion hints for retry
+      for (const deletionHint of deletionRetries.due) yield { deletionHint };
+
+      // Search the inboxes independently and merge their results together.
+      // One slow inbox shouldn't hold up the rest from returning results.
+      const streams = inboxes.map((inbox) => ({
         origin: inbox.serviceEndpoint,
-        messages: readInbox(inbox),
-      })),
-      (error) => this.sessions.forgetIfUnauthorized(error, session),
-    );
-  }
+        messages: readInbox(inbox, inboxSchema),
+      }));
+      for await (const item of mergeInboxStreams(streams)) {
+        if (item.error) yield streamError(item.origin, item.error);
+        else yield item;
+      }
+    }
 
-  /**
-   * Read announcements from each inbox concurrently and yield matching
-   * objects, tombstones and errors as they are ready.
-   */
-  private async *discoverFromInboxes<Schema extends JSONSchema>(
-    cursor: DiscoveryCursor<Schema>,
-    inboxes: InboxAccess[],
-    options: GraffitiReadOptions,
-  ) {
-    const { session, maxSize = DEFAULT_DISCOVER_MAX_SIZE } = options;
-    const { channels, schema, deletionRetries } = cursor;
-    const recipient = session?.actor ?? null;
-    const query = { recipient, maxSize, channels };
+    const query = { recipient, channels, maxSize };
     const matchesSchema = await compileGraffitiObjectSchema<Schema>(schema);
-    const announcements = this.announcementsForChannels(cursor, inboxes, options);
 
-    // Apply the same visibility rules to objects and tombstones.
+    // Compute Graffiti-based visibility rules, applied to objects and tombstones
     const requestedChannels = new Set(channels);
     const visibleToReader = async (object: GraffitiObjectBase) => {
       if (!isActorAllowedGraffitiObject(object, session)) return;
@@ -1455,80 +1499,82 @@ export class Protocol implements Graffiti {
       if (await fitsMaxSize(visible, maxSize)) return visible;
     };
 
-    // Return matches as they arrive, once per URL until the state changes.
-    // During key rotation, another announcement may reveal that the object
-    // still exists under a different storage key, even after a tombstone.
-    const reported = new Map<string, "live" | "deleted">();
-
-    const reportError = (origin: string, cause: unknown) => {
-      this.sessions.forgetIfUnauthorized(cause, session);
-      return {
-        error: cause instanceof Error ? cause : new Error(String(cause)),
-        origin,
-      };
-    };
+    // Track what we see over the course of discovery so
+    // that we can skip announcing duplicates
+    const seen = new Map<string, "live" | "deleted">();
 
     /**
      * Check a deletion hint or missing key. If we confirm the deletion,
      * return a tombstone for the original object if it matches this query.
      * If we can't reconstruct a required tombstone, expire the cursor.
      */
-    const tombstoneFor = async (url: string, origin: string) => {
-      const previous = reported.get(url);
-      // A repeated hint or 404 can wait for an existing retry.
-      if (previous === "deleted" || deletionRetries.pending.has(url)) return;
+    const handleDeletion = async (url: string, origin: string) => {
+      // Skip if we've already seen the deletion, or are waiting for a retry
+      const previous = seen.get(url);
+      if (previous === "deleted" || deletionRetries.isWaiting(url)) return;
+
       try {
-        // A fresh scan can retract only what it returned in this scan.
-        const needsTombstone = cursor.isContinuation || previous === "live";
+        // We only need to produce a tombstone if we've already announced the object
+        // or might have announced the object before this continue
+        const needsTombstone = previous === "live" || isContinuation;
+
+        // Even if we don't have a tombstone to announce, we still call
+        // resolveDeletion to clear our cache of it so it is not accidentally
+        // returned as still alive in a different query.
         const deletion = await this.resolveDeletion(url, session);
+
+        // If the object is not actually deleted or we don't
+        // need a tombstone, we can end now
         if (!deletion || !needsTombstone) return;
+
+        // If we don't have enough information to confirm the deletion,
+        // e.g. the cache expired, we need to expire the cursor
         if (!deletion.confirmed)
           throw new GraffitiErrorCursorExpired("Missing storage keys");
 
+        // Otherwise, recontruct the original object
         const original = await this.reconstructDeletedObject(
           query,
           url,
           deletion.messageReference,
           inboxes,
         );
+
+        // Mask the object and make sure it matches the query
         const object = original && (await visibleToReader(original));
         if (!object || !matchesSchema(object)) return;
-        reported.set(url, "deleted");
+        seen.set(url, "deleted");
         return { object, tombstone: true as const };
       } catch (cause) {
         if (cause instanceof GraffitiErrorCursorExpired) throw cause;
-        // To retry a deletion check we only need the URL, since we
-        // already remember the storage keys we verified.
+
+        // Unless the cursor is expired, there might be insufficient
+        // evidence of the deletion and we can retry later on.
         deletionRetries.postpone({ url, origin });
-        return reportError(origin, cause);
+        return streamError(origin, cause);
       }
     };
 
     /**
-     * Return a matching object, a tombstone or an error for this post.
-     * Return undefined to skip the message.
+     * Verify an object's announcement, returning the matching object if it
+     * exists, a tombstone if we find it was deleted, an error if relevant,
+     * or undefined if there is nothing to report.
      */
-    const readPost = async (
+    const handlePost = async (
       inbox: InboxAccess,
       post: DecodedAnnouncement | { retry: true; objectUrl: string; messageId: string },
     ) => {
       const { objectUrl: url, messageId } = post;
       const origin = inbox.serviceEndpoint;
-      const retrying = "retry" in post;
-      const failedRead = (cause: unknown) => {
-        // Invalid messages cannot be repaired by retrying the same read.
-        if (!(cause instanceof InvalidAnnouncement))
-          cursor.postpone(origin, { id: messageId, url });
-        return reportError(origin, cause);
-      };
 
-      let read: AnnouncementResult;
+      let announcementResult;
       try {
-        const announcement = retrying
-          ? await this.getAnnouncementByMessageId(inbox, messageId, url)
-          : post;
+        // If we are retrying we need to refetch the message content itself
+        const announcement =
+          "retry" in post
+            ? await this.getAnnouncementByMessageId(inbox, messageId, url)
+            : post;
         // If we can no longer retrieve the announcement, abandon the retry.
-        // This read failed, so there's nothing to retract.
         if (!announcement) return;
 
         // If the object is our own, but returned by a shared inbox rather
@@ -1537,96 +1583,98 @@ export class Protocol implements Graffiti {
         const isSharedInbox = inbox.personalActor === undefined;
         if (announcement.actor === recipient && isSharedInbox) return;
 
-        read = await this.resolveAnnouncement(announcement, origin, query);
+        announcementResult = await this.resolveAnnouncement(
+          announcement,
+          origin,
+          query,
+        );
       } catch (cause) {
-        // On a retry the inbox cursor is already past this message.
-        // Replaying the inbox would only repeat newer messages.
-        if (retrying) return failedRead(cause);
-
-        // If we couldn't save the result, we can't rely on retrieving
-        // the message by ID. Keep the previous position for this inbox.
-        cursor.replay(origin);
-        return reportError(origin, cause);
+        announcementResult = { error: cause };
       }
-      if (!read) return;
-      if ("error" in read) return failedRead(read.error);
-      if ("keyMissing" in read) return tombstoneFor(url, origin);
 
-      const object = await visibleToReader(read.object);
+      // Pass through skippable results (e.g. objects that don't match query, etc.)
+      if (!announcementResult) return;
+
+      if ("error" in announcementResult) {
+        // So long as the announcement is not invalid, we can retry it later on
+        if (!(announcementResult.error instanceof InvalidAnnouncement))
+          postRetries[origin].postpone({ id: messageId, url });
+
+        return streamError(origin, announcementResult.error);
+      }
+
+      if ("keyMissing" in announcementResult) return handleDeletion(url, origin);
+
+      // Mask the object according to Graffiti rules
+      const object = await visibleToReader(announcementResult.object);
       if (!object) return;
-      // Retain each verified personal copy, even if another inbox
-      // returned it first or the app's schema filters it out.
-      await this.pinPersonalMessages(inbox, [read.source]);
-      if (reported.get(url) === "live" || !matchesSchema(object)) return;
-      reported.set(url, "live");
+
+      // Pin the object now that it is all verified but before we do
+      // a final schema match. This ensures that we are not revealing
+      // information to the inboxes about the schema
+      await this.pinPersonalMessages(inbox, [announcementResult.source]);
+
+      // Make sure this is not a duplicate announcement and matches the schema
+      if (seen.get(url) === "live" || !matchesSchema(object)) return;
+      seen.set(url, "live");
       return { object };
     };
 
-    // Finish each announcement before processing another for the same URL,
-    // even if it came from a different inbox. A hint must see the key we just
-    // verified. A later post must see if that key was removed before reusing
-    // cached bytes. Other URLs and other discoveries can proceed independently.
-    const byUrl = new KeyedQueue<string>();
-    const results = mapConcurrent(announcements, 128, async (item) => {
-      if (item.error) return item;
-      if (item.post) {
-        const { inbox, post } = item;
-        return byUrl.run(post.objectUrl, () => readPost(inbox, post));
-      }
+    /**
+     * Read from the inboxes, verifying announcements in paralell and
+     * yielding as they are ready.
+     */
+    async function* inboxResults() {
+      // Keep a per-URL queue so that we finish each announcement for a given URL
+      // before processing the next. Otherwise, we might check a deletion before
+      // learning where the object was stored, or return a cached object while
+      // we're still verifying its deletion.
+      // Other URLs and other discoveries can proceed independently.
+      const byUrl = new KeyedQueue<string>();
 
-      // One check covers consecutive deletion hints received before it starts.
-      const { url, origin } = item.deletionHint;
-      return byUrl.run(url, () => tombstoneFor(url, origin), {
-        coalesce: true,
+      // Process the announcements in parallel, up to 128 at a time
+      const results = mapConcurrent(announcements(), 128, async (item) => {
+        if (item.error) return item;
+        if (item.post) {
+          const { inbox, post } = item;
+          return byUrl.run(post.objectUrl, () => handlePost(inbox, post));
+        }
+
+        const { url, origin } = item.deletionHint;
+        return byUrl.run(url, () => handleDeletion(url, origin));
       });
-    });
 
-    try {
-      for await (const result of results) if (result) yield result;
-    } finally {
-      // If the caller stops reading, don't start any more queued bucket reads.
-      byUrl.close();
+      try {
+        for await (const result of results) {
+          if (result) yield result;
+        }
+      } finally {
+        // If the caller stops reading, don't start any more queued bucket reads.
+        byUrl.close();
+      }
     }
-  }
 
-  /**
-   * Start or resume a channel search across the reader's inboxes.
-   *
-   * @yields Verified objects matching the channels and schema, tombstones
-   *   for confirmed deletions, and read errors with their inbox of origin.
-   * @returns `{ cursor }` when the stream ends. Pass the cursor to
-   *   {@link continueDiscover} to poll for changes.
-   * @throws {@link GraffitiErrorCursorExpired} if the cursor is invalid or
-   *   a required tombstone cannot be reconstructed.
-   * @throws {@link GraffitiErrorForbidden} if the cursor belongs to a different
-   *   reader or refers to inboxes the reader no longer uses.
-   */
-  private async *discoverObjects<Schema extends JSONSchema>(
-    query: DiscoveryCursor<Schema> | string,
-    options?: GraffitiReadOptions | GraffitiSession | null,
-  ): GraffitiObjectStream<Schema> {
-    const reads = normalizeGraffitiReadOptions(options);
-    const recipient = reads.session?.actor ?? null;
-    const cursor =
-      typeof query === "string"
-        ? DiscoveryCursor.parse<Schema>(query, recipient)
-        : query;
-    const inboxes = this.inboxesFor(reads.session);
-    cursor.validateInboxes(inboxes);
-
-    // Include pending writes and suppress duplicate results as they reach the inboxes.
-    const inboxResults = this.discoverFromInboxes(cursor, inboxes, reads);
-    const outboxCursor = yield* this.outbox.changes.merge<Schema>(
-      inboxResults,
-      cursor,
+    // Include any pending posts or delets that are queued locally in the outbox
+    const outbox = yield* this.outbox.changes.merge<Schema>(
+      inboxResults(),
+      { channels, schema, outbox: previousOutbox },
       reads,
     );
-    return { cursor: cursor.encode(recipient, outboxCursor) };
+
+    // Package up each inbox's position, retries, and other state into
+    // an opaque cursor for the next discovery to build on
+    const cursor = encodeDiscoveryCursor(
+      { channels, schema, scope: recipient, outbox },
+      inboxPositions,
+      postRetries,
+      deletionRetries,
+    );
+    return { cursor };
   }
 
   discover: Graffiti["discover"] = (channels, schema, options) => {
-    // Snapshot even reactive schemas, whose nested proxies cannot be structured-cloned.
-    const query = new DiscoveryCursor([...channels], cloneGraffitiData(schema));
+    // Snapshot the query so it can't change once started
+    const query = { channels: [...channels], schema: cloneGraffitiData(schema) };
     return this.discoverObjects(query, options);
   };
 

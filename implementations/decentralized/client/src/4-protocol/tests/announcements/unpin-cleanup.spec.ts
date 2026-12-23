@@ -203,7 +203,7 @@ describe("Deleted announcement cleanup", () => {
     );
     const missing = await collectDiscovery(graffiti.discover([channel], {}, { actor }));
     expect(missing.entries).toEqual([]);
-    expect(JSON.parse(missing.cursor).pending).toEqual({});
+    expect(JSON.parse(missing.cursor).pendingPostReads).toEqual({});
 
     // A missing key alone cannot establish deletion of the object.
     clock.mockReturnValue(Date.now() + 60_000);
@@ -275,7 +275,7 @@ describe("Deleted announcement cleanup", () => {
       graffiti.continueDiscover(first.cursor, { actor }),
     );
     expect(deleted.entries).toEqual([{ tombstone: true, object: original.object }]);
-    expect(JSON.parse(deleted.cursor).hints).toEqual([]);
+    expect(JSON.parse(deleted.cursor).deletionHints).toEqual([]);
     expect(unpin).toHaveBeenCalledWith(
       inboxEndpoint,
       original.message.messageId,

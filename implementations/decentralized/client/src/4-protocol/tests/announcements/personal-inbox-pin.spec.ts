@@ -380,9 +380,9 @@ describe("Personal inbox pins", () => {
       .mockRejectedValue(new GraffitiErrorNotFound("Expired"));
     const initial = await collect(graffiti.discover<{}>([channel], {}, { actor }));
     expect(initial.entries).toEqual([{ object: item.object }]);
-    const { cursors, pending } = JSON.parse(initial.cursor);
-    expect(cursors[personal]).toBe("after-page");
-    expect(pending).toEqual({});
+    const { inboxCursors, pendingPostReads } = JSON.parse(initial.cursor);
+    expect(inboxCursors[personal]).toBe("after-page");
+    expect(pendingPostReads).toEqual({});
     expect(
       (await collect(graffiti.continueDiscover(initial.cursor, { actor }))).entries,
     ).toEqual([]);
