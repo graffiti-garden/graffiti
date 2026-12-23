@@ -35,12 +35,13 @@ type Cursor = infer_<typeof CursorSchema>;
 
 /** Combine pending local changes with ordinary Graffiti reads. */
 export class PendingChanges<T> {
-  constructor(private readonly store: Promise<OutboxStore<T> | undefined>) {}
+  constructor(private readonly store: Promise<OutboxStore<T>>) {}
 
   /** Return the pending post, or hide the remote copy of a pending deletion. */
   async get(url: string, session?: GraffitiSession | null) {
     const store = await this.store;
-    const pending = await store?.get(url);
+    if (!store.persistent) return;
+    const pending = await store.get(url);
     // Once only notifications remain, a local copy could hide a remote deletion.
     if (!pending || pending.remainingDestinations) return;
     if (pending.tombstone || !isActorAllowedGraffitiObject(pending.object, session))
@@ -68,13 +69,13 @@ export class PendingChanges<T> {
       }
       // Without outstanding local results the inbox cursors are sufficient,
       // even on a device where persistent storage is unavailable.
-      if (!store || previous.version !== OUTBOX_VERSION) {
+      if (!store.persistent || previous.version !== OUTBOX_VERSION) {
         if (Object.keys(previous.pending).length)
           throw new GraffitiErrorCursorExpired();
         previous = undefined;
       }
     }
-    if (!store) {
+    if (!store.persistent) {
       yield* inboxes;
       return;
     }
@@ -119,14 +120,6 @@ export class PendingChanges<T> {
           states.delete(object.url);
           continue;
         }
-        // The remote outcome is unknown. Only a reader who has seen this
-        // pending write needs to restart to establish the current state.
-        if (entry.state === "uncertain") {
-          const previous = states.get(object.url);
-          if (previous && isPending(previous))
-            throw new GraffitiErrorCursorExpired("Unconfirmed pending change");
-          continue;
-        }
         const deleted = isDeleted(entry.state);
         const accepted = accept(object.url, entry.state);
         // Initial discovery hides queued deletions without announcing tombstones.
@@ -144,8 +137,8 @@ export class PendingChanges<T> {
         (url) => states.get(url) === "pending",
       );
       if (posts.length) {
-        const queued = await store.pendingUrls();
-        awaitingConfirmation = posts.filter((url) => !queued.has(url));
+        const undelivered = await store.undeliveredUrls();
+        awaitingConfirmation = posts.filter((url) => !undelivered.has(url));
       }
     }
 

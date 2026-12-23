@@ -164,18 +164,20 @@ describe("Publication pins", () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
-  test("a public post needs at least one successful shared send", async () => {
-    const { graffiti, send, pin, remove } = setup([
-      shared,
-      "https://example.test/other",
-    ]);
+  test("without persistent storage, flush can retry missed sends in the same tab", async () => {
+    const other = "https://example.test/other";
+    const { graffiti, send, pin, put, remove } = setup([shared, other]);
+    vi.spyOn(graffiti.services.buckets, "has").mockResolvedValue(true);
     send.mockResolvedValueOnce("personal").mockRejectedValue(new Error("Offline"));
-    await expect(graffiti.post({ value: {}, channels: [] }, { actor })).rejects.toThrow(
-      "Offline",
-    );
-    expect(send).toHaveBeenCalledTimes(3);
+    const post = await graffiti.post({ value: {}, channels: [] }, { actor });
+    expect(pin.mock.calls).toEqual([[personal, "personal", "token"]]);
+    await expect(graffiti.flush(post.url, { actor })).rejects.toThrow("Offline");
+    send.mockClear().mockResolvedValue("accepted");
+    await graffiti.flush(post.url, { actor });
+    await graffiti.flush(post.url, { actor });
+    expect(send.mock.calls.map(([endpoint]) => endpoint)).toEqual([shared, other]);
+    expect(put).toHaveBeenCalledOnce();
     expect(remove).not.toHaveBeenCalled();
-    expect(pin).not.toHaveBeenCalled();
   });
 
   test("delivers to a recipient while another recipient's inbox lookup is pending", async () => {
@@ -217,7 +219,7 @@ describe("Publication pins", () => {
     await expect(posting).resolves.toMatchObject({ actor });
   });
 
-  test("recipient delivery remains best effort and never uses the author's pin credentials", async () => {
+  test("recipient delivery never uses the author's pin credentials", async () => {
     const { graffiti, send, pin } = setup();
     const recipient = "did:web:recipient.test";
     const inbox = "https://recipient.test/inbox";
@@ -273,6 +275,9 @@ describe("Publication pin policy", () => {
         endpoint,
         decentralizedSharedInbox,
       ]);
+      send.mockClear();
+      await writer.flush(post.url, author);
+      expect(send.mock.calls.map(([target]) => target)).toEqual([endpoint]);
     } finally {
       send.mockRestore();
       log.mockRestore();

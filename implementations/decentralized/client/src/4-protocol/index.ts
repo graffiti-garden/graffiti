@@ -126,6 +126,8 @@ export class Protocol implements Graffiti {
   // None of them refer to a specific server, but facilitate communication to
   // independent instances of particular server types. These services can be assumed
   // to be implemented efficiently with caching, concurrency deduplication, batching, etc.
+  // As a rule of thumb, if an optimization only need the arguments and results of
+  // one service, it should be implemented behind that service's API.
   //
   // Decentralized identifiers (DIDs) are used to represent actors and handles.
   // A DID can be resolved into a document. An actor's document points to
@@ -388,9 +390,9 @@ export class Protocol implements Graffiti {
     // learning an object's URL (which is easy to share accidentally) does not
     // implicitly grant a capability to read it.
     //
-    // Keys should always be random and never reused for different
-    // records, even after deletion. Reusing a key might result in its object
-    // not being discoverable.
+    // Keys should always be random and never reused for different bytes,
+    // even after deletion or a move between buckets. Reusing a key might
+    // result in its object not being discoverable.
     //
     // The outbox uses the same key each time it retries a post.
     const key = await this.stringEncoder.encode(
@@ -568,8 +570,8 @@ export class Protocol implements Graffiti {
           ),
         ),
       );
-      // Direct writes (including media) have no outbox to retry missed sends.
-      // They need at least one shared copy. The outbox requires all of them.
+      // Media bypasses the outbox and needs at least one shared copy.
+      // For object posts, flush requires all of them.
       if (isPost && !outboxDeliveryProgress && !accepted.some(Boolean))
         throw deliveryProgress.firstError ?? new Error("No shared inbox available");
     }
@@ -652,11 +654,8 @@ export class Protocol implements Graffiti {
   };
 
   flush: Graffiti["flush"] = async (url, session) => {
-    // If there's nothing pending at this URL, flush needs no session.
-    await this.outbox.flush(url, () => {
-      this.sessions.resolveSession(session);
-      return session;
-    });
+    this.sessions.resolveSession(session);
+    await this.outbox.flush(url, session);
   };
   // ── END    Publication ─────────────────────────────────────────────────────
 
@@ -1644,7 +1643,7 @@ export class Protocol implements Graffiti {
       }
     }
 
-    // Include any pending posts or delets that are queued locally in the outbox
+    // Include any pending posts or deletes that are queued locally in the outbox
     const outbox = yield* this.outbox.changes.merge<Schema>(
       inboxResults(),
       { channels, schema, outbox: previousOutbox },

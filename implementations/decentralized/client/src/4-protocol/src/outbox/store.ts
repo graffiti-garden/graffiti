@@ -1,5 +1,8 @@
 import {
   GraffitiErrorCursorExpired,
+  GraffitiErrorForbidden,
+  GraffitiErrorNotFound,
+  GraffitiErrorTooLarge,
   type GraffitiObjectBase,
 } from "@graffiti-garden/api";
 import { byteArraysToBlobs, graffitiToCBOR } from "@graffiti-garden/api/utilities";
@@ -13,19 +16,24 @@ export const OUTBOX_VERSION = 2;
 
 export type Pending<T> = Write<T> & {
   started?: true;
+  // A failed flush leaves the write available for an explicit retry.
+  paused?: true;
   // Once the write succeeds, only the missed destinations need another try.
   remainingDestinations?: string[];
-  // Measured from the first failed send, even across restarts.
-  expiresAt?: number;
-  delay?: number;
+  announcementFailures?: number;
   // Keep the grace deadline when retrying, including across refreshes.
   due: number;
   retryAt?: number;
   sequence: number;
 };
+
+// A permanent failure replaces the queued write. We only need enough
+// information to report the error when the author calls flush.
+type Failure = { actor: string; failure: "tooLarge" | "deleted" };
+
 type Change = {
   object: GraffitiObjectBase;
-  state: "pending" | "deleting" | "deleted" | "uncertain";
+  state: "pending" | "deleting" | "deleted";
 };
 
 // The outbox already has each pending post. Keep its URL in the log so
@@ -50,31 +58,46 @@ function restoreValue(object: GraffitiObjectBase) {
 /** Pending writes and the recent changes needed to continue discovery. */
 export class OutboxStore<T> {
   private constructor(
-    private readonly writes: Awaited<ReturnType<typeof createCache<Pending<T>>>>,
+    private readonly writes: Awaited<
+      ReturnType<typeof createCache<Pending<T> | Failure>>
+    >,
     private readonly changes: Awaited<
       ReturnType<typeof createCache<JournalEntry | number>>
     >,
   ) {}
 
   /** Only acknowledge a local write if we can recover it after a reload. */
+  get persistent() {
+    return this.writes.shared && this.changes.shared;
+  }
+
   static async open<T>() {
     const name = `graffiti-decentralized-outbox-v${OUTBOX_VERSION}`;
     const codec = { encode: graffitiToCBOR, decode };
     const [writes, changes] = await Promise.all([
-      createCache<Pending<T>>(`${name}:writes`, codec),
+      createCache<Pending<T> | Failure>(`${name}:writes`, codec),
       createCache<JournalEntry | number>(`${name}:changes`, codec),
     ]);
-    if (writes.shared && changes.shared) return new OutboxStore<T>(writes, changes);
+    return new OutboxStore<T>(writes, changes);
   }
 
-  async get(url: string) {
+  /** Only flush needs to report a permanent failure. Other callers skip it. */
+  async get(url: string, flushAs?: string) {
     const write = await this.writes.get(url);
-    if (write) restoreValue(write.object);
+    if (!write) return;
+    if ("failure" in write) {
+      if (flushAs === undefined) return;
+      if (write.actor !== flushAs) throw new GraffitiErrorForbidden();
+      if (write.failure === "tooLarge")
+        throw new GraffitiErrorTooLarge("Post exceeds the bucket's size limit");
+      throw new GraffitiErrorNotFound("The uploaded post has been removed");
+    }
+    restoreValue(write.object);
     return write;
   }
 
-  // Reconcile pending results without loading the stored object values.
-  async pendingUrls() {
+  // Include both pending and failed writes without loading the object values.
+  async undeliveredUrls() {
     return new Set(await this.writes.keys());
   }
 
@@ -83,7 +106,7 @@ export class OutboxStore<T> {
       await this.writes.keys(),
       async (key) => {
         const write = await this.writes.get(key);
-        if (write) return select(write);
+        if (write && "object" in write) return select(write);
       },
       BATCH_SIZE,
     );
@@ -91,13 +114,10 @@ export class OutboxStore<T> {
   }
 
   deadlines() {
-    return this.mapWrites(({ object, due, retryAt, remainingDestinations }) => ({
-      remainingDestinations,
-      url: object.url,
-      actor: object.actor,
-      due,
-      retryAt,
-    }));
+    return this.mapWrites(({ object, due, retryAt, remainingDestinations, paused }) => {
+      if (paused) return;
+      return { url: object.url, actor: object.actor, due, retryAt, remainingDestinations };
+    });
   }
 
   // This lock protects only short local changes, never network requests.
@@ -132,10 +152,25 @@ export class OutboxStore<T> {
     });
   }
 
-  /** Tell readers about a cancelled post, or invalidate an unconfirmed result. */
-  async cancel(write: Write<T>, state: "deleted" | "uncertain" = "deleted") {
-    const { object } = write;
-    await this.change({ object, state }, () => this.writes.delete(object.url));
+  /** In-memory writes have no deadline or optimistic change to report. */
+  saveMissedSends(write: Write<T>, failed: Set<string>) {
+    return this.update({
+      ...write,
+      remainingDestinations: [...failed],
+      started: true,
+      paused: true,
+      due: 0,
+      sequence: 0,
+    });
+  }
+
+  /** Retract a cancelled or permanently failed post from local discovery. */
+  async cancel({ object }: Write<T>, failure?: Failure["failure"]) {
+    await this.change({ object, state: "deleted" }, () =>
+      failure
+        ? this.writes.set(object.url, { actor: object.actor, failure })
+        : this.writes.delete(object.url),
+    );
   }
 
   async read(since?: number) {
@@ -166,7 +201,8 @@ export class OutboxStore<T> {
         // Once the post was delivered, read it from the inbox. A different
         // device may already have deleted it.
         const write = await this.writes.get(change.url);
-        if (write?.sequence === version && !write.remainingDestinations)
+        if (!write || "failure" in write) return;
+        if (write.sequence === version && !write.remainingDestinations)
           return localChange(write);
       },
       BATCH_SIZE,
@@ -202,7 +238,7 @@ export class OutboxStore<T> {
 
   /** Serialize publication and cancellation of one URL, including across tabs. */
   lock<T>(url: string, work: () => Promise<T>): Promise<T> {
-    // Bound the wait for another tab. Once acquired, let the write finish.
-    return this.writes.lock(work, "exclusive", url, AbortSignal.timeout(30_000));
+    // A flush or delete may have to wait for a large upload to finish.
+    return this.writes.lock(work, "exclusive", url);
   }
 }

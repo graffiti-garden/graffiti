@@ -90,7 +90,7 @@ export class PublicationQueue {
       void this.publish(url)
         .catch((error) => {
           // Publication normally saves its retry deadline. Also retry failures
-          // before it starts, such as timing out while acquiring a URL lock.
+          // before it starts, such as an error reading the pending write.
           if (!this.pending.has(url)) this.add(url, Date.now() + 5000);
           console.error("Graffiti background publication failed", error);
         })
