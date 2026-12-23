@@ -351,6 +351,21 @@ export const graffitiCRUDTests = (
         expect(gotten).toEqual(output);
       });
 
+      it("flush resolves when there is nothing pending", async () => {
+        await graffiti.flush(randomUrl(), session);
+      });
+
+      it("can confirm the same post or deletion again", async () => {
+        const post = await graffiti.post(randomPostObject(), session);
+        await graffiti.flush(post.url, session);
+        await graffiti.flush(post.url, session);
+
+        await graffiti.delete(post, session);
+        await graffiti.flush(post.url, session);
+        await graffiti.flush(post.url, session);
+        await expect(graffiti.get(post, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+      });
+
       it("multi 'device' get", async () => {
         const graffiti1 = useGraffiti();
         const graffiti2 = useGraffiti();
@@ -372,9 +387,6 @@ export const graffitiCRUDTests = (
         await expect(graffiti1.get(posted, {}, { session: session1 })).rejects.toThrow(
           GraffitiErrorNotFound,
         );
-
-        // Wait for "labels" to propagate
-        await new Promise((resolve) => setTimeout(resolve, 1000));
 
         // Flush to ensure that the delete has propagated to the other instance.
         await graffiti1.flush(posted.url, session1);
