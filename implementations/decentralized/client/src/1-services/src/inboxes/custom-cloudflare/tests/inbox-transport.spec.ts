@@ -2,11 +2,13 @@ import { useCloudflareTestEnvironment, decentralizedSharedInbox, decentralizedTe
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { randomBytes } from "@noble/hashes/utils.js";
+import type { JSONSchema } from "@graffiti-garden/api";
+import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
 import { Inboxes } from "../index.js";
 import { cborResponse, inboxUrl, message, queryPage } from "./inbox-page.js";
 
 describe("Inbox HTTP API", () => {
-  useCloudflareTestEnvironment();
+  const environment = useCloudflareTestEnvironment();
   const { inboxEndpoint, token: inboxToken } = decentralizedTestUsers[0];
   test.each([inboxEndpoint, decentralizedSharedInbox])(
     "keeps URL and channel lookup keys distinct at %s",
@@ -35,6 +37,49 @@ describe("Inbox HTTP API", () => {
       expect(await ids({ channels: [channel], schema })).toEqual([]);
     },
   );
+
+  test("indexes complete fields beside a large image and keeps filtering on them", async () => {
+    const sender = new Inboxes();
+    const channel = crypto.randomUUID();
+    const image = new Blob([new Uint8Array(8 * 1024 * 1024)]);
+    const send = (score: number) => sender.send(decentralizedSharedInbox, {
+      url: `graffiti:${crypto.randomUUID()}`,
+      actor: "did:example:author",
+      channels: [channel],
+      value: { attachment: { image }, details: { score } },
+    }, Uint8Array.of(1));
+    const match = await send(10);
+    await send(1);
+
+    // A different device can use the index without having seen the post.
+    const value = {
+      required: ["attachment", "details"],
+      properties: { details: { properties: { score: { minimum: 5 } } } },
+    };
+    const results = await Array.fromAsync(new Inboxes().query(decentralizedSharedInbox, {
+      channels: [channel], schema: { properties: { value } },
+    }));
+    expect(results.map(message => message.messageId)).toEqual([match]);
+  });
+
+  test("bounds the stored value without ruling out a match on an omitted field", async () => {
+    const inbox = new Inboxes();
+    const url = `graffiti:${crypto.randomUUID()}`;
+    const value = Object.fromEntries(Array.from({ length: 10_000 }, (_, i) => [`field${i}`, i]));
+    const id = await inbox.send(decentralizedSharedInbox, {
+      url, actor: "did:example:author", channels: [], value,
+    }, Uint8Array.of(1));
+
+    const db = await environment.database();
+    const stored = await db.prepare("SELECT object_cbor FROM inbox_messages WHERE message_id = ?")
+      .bind(id).first<number[]>("object_cbor");
+    const index = dagCborDecode<{ value: object }>(new Uint8Array(stored!));
+    expect(dagCborEncode(index.value).length).toBeLessThanOrEqual(1024);
+
+    const schema = { not: { properties: { value: { maxProperties: 9999 } } } };
+    const results = await Array.fromAsync(inbox.query(decentralizedSharedInbox, { url, schema }));
+    expect(results.map(message => message.messageId)).toEqual([id]);
+  });
 
   test("body cursors preserve authorization, expiry and rate limits", async () => {
     const headers = {
@@ -213,10 +258,14 @@ describe("Cloudflare inbox transport", () => {
       for (const schema of [byChannel, byRecipient, byValue]) {
         await inbox.query(inboxUrl, { channels: ["quiet"], schema }).next();
       }
-      const schemas = fetch.mock.calls.map(([, init]) =>
-        dagCborDecode<{ schema: unknown }>(init!.body as Uint8Array).schema,
+      const [channel, recipient, value] = fetch.mock.calls.map(([, init]) =>
+        dagCborDecode<{ schema: JSONSchema }>(init!.body as Uint8Array).schema,
       );
-      expect(schemas).toEqual([{}, {}, byValue]);
+      expect([channel, recipient]).toEqual([{}, {}]);
+      const matches = await compileGraffitiObjectSchema(value);
+      const object = { url: "graffiti:example", actor: "did:example:author", channels: [] };
+      expect(matches({ ...object, value: { channels: [] } })).toBe(true);
+      expect(matches({ ...object, value: {} })).toBe(false);
     });
 
     test("leaves constraints with different worker semantics to the client", async () => {

@@ -1,11 +1,11 @@
 import { PinBatches } from "./pin-batches.js";
-import { transformSchema } from "../../../../0-shared/schema.js";
-import { supportsField } from "./schema.js";
+import { indexSchema } from "./schema.js";
 import { getPublicKeyAsync } from "@noble/ed25519";
 import { sha256 } from "@noble/hashes/webcrypto.js";
 import { graffitiToCBOR } from "@graffiti-garden/api/utilities";
 import {
   compactMessage,
+  indexValue,
   CloudflareInboxMessageSchema,
   CloudflareExportSchema,
   personalChannelTag,
@@ -76,7 +76,12 @@ export class Inboxes implements Omit<InboxService, "getMessage"> {
     ];
     // Channels are searchable by their lookup keys. The opaque payload carries
     // whichever channel names the sender wants the recipient to see.
-    const object = { ...index, channels: [] };
+    const object = {
+      actor: index.actor,
+      url: index.url,
+      channels: [],
+      value: await indexValue(index.value),
+    };
 
     const response = await writeWithRetry(url, {
       method: "PUT",
@@ -175,8 +180,7 @@ export class Inboxes implements Omit<InboxService, "getMessage"> {
               "url" in query
                 ? [new TextEncoder().encode(query.url)]
                 : await channelTags(inboxUrl, query.channels),
-            // The worker stores channel lookup keys separately from the index.
-            schema: transformSchema(query.schema, supportsField).schema,
+            schema: indexSchema(query.schema),
           };
     return yield* this.stream(inboxUrl, "query", MessageResultSchema, body, token);
   }
