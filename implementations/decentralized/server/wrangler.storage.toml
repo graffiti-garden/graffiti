@@ -1,0 +1,22 @@
+# This name identifies the Worker that owns the active Durable Object namespace.
+name = "graffiti-migration-storage"
+main = "worker/storage.ts"
+compatibility_date = "2025-12-26"
+workers_dev = false
+preview_urls = false
+send_metrics = false
+
+[observability]
+enabled = false
+
+[[r2_buckets]]
+binding = "STORAGE"
+bucket_name = "graffiti-bucket-v2"
+
+[[durable_objects.bindings]]
+name = "DESTINATION"
+class_name = "StorageBucketDO"
+
+[[migrations]]
+tag = "migration-storage-1"
+new_sqlite_classes = ["StorageBucketDO"]

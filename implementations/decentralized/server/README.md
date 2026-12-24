@@ -28,7 +28,7 @@ After `npm ci` at the repository root:
 
 ```sh
 cd implementations/decentralized/server
-npx wrangler d1 migrations apply graffiti-db --local
+npx wrangler d1 migrations apply DB --local
 npm run dev
 ```
 
@@ -42,7 +42,22 @@ reload.
 
 ## Deployment
 
-For first time deployments:
+### graffiti.actor
+
+The public Worker (`wrangler.toml`) uses `graffiti-db-v2` and calls the
+private storage Worker through `BUCKETS`. Despite its name,
+`graffiti-migration-storage` owns the active Durable Objects and uses
+`graffiti-bucket-v2` (`wrangler.storage.toml`). Keep that Worker and its name.
+The original namespace and R2 bucket remain paired on the public Worker.
+
+`npm run build` checks both Workers with a dry run. `npm run deploy`
+deploys the storage Worker first, then the public Worker.
+
+### First time deployments
+
+For a new installation, one Worker is enough. In `wrangler.toml`, remove
+the external `BUCKETS` binding, rename `ORIGINAL_BUCKETS` to `BUCKETS` and
+remove `REJECT_LEGACY_ANNOUNCEMENTS`.
 
 1. [Create a D1 database](https://developers.cloudflare.com/d1/get-started/#2-create-a-database) either
    using the Cloudflare dashboard or the `wrangler` CLI:
@@ -63,7 +78,7 @@ For first time deployments:
 2. [Create an R2 bucket](https://developers.cloudflare.com/r2/get-started/#2-create-a-bucket)
    using the Cloudflare dashboard.
 
-   Copy the database name into your `wranger.toml` file:
+   Copy the bucket name into your `wrangler.toml` file:
 
    ```toml
    [[r2_buckets]]
@@ -73,7 +88,8 @@ For first time deployments:
 
 3. Update `BASE_HOST` and `[[routes]]` to reflect your production domain.
 
-4. Apply the D1 schema with `npx wrangler d1 migrations apply graffiti-db --remote`, then run `npm run deploy`.
+4. Apply the D1 schema with `npx wrangler d1 migrations apply DB --remote`,
+   then run `npm run build:web && npx wrangler deploy --config wrangler.toml`.
 
 When upgrading a populated inbox, apply 0013 separately and backfill `object_cbor` with
 the DAG-CBOR encoding of each stored JSON object. Keep the dual-write Worker serving
