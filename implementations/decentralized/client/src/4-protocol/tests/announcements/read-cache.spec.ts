@@ -11,6 +11,16 @@ import { StorageBuckets } from "../../../1-services/src/buckets/custom-cloudflar
 import { Inboxes } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
 import { decentralizedSharedInbox } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
 
+// The test worker already records fetch calls. Ignore pins from earlier
+// reads or writes that finish in the background.
+function reads() {
+  return vi.mocked(fetch).mock.calls
+    .map(([input, init]) => ({ url: String(input), cache: init?.cache }))
+    .filter(({ url }) => !url.endsWith("/pin") && !url.endsWith("/unpin"));
+}
+
+const queries = () => reads().filter(({ url }) => url.endsWith("/query"));
+
 describe("Read caching", () => {
   const { sessions } = useProtocolTestEnvironment();
 
@@ -125,38 +135,26 @@ describe("Read caching", () => {
     const session = sessions[0];
     const posted = await graffiti.post({ value: { n: 1 }, channels: [] }, session);
     await graffiti.get(posted, {}, { session });
-    const original = globalThis.fetch;
-    const calls: { url: string; cache?: RequestCache }[] = [];
-    globalThis.fetch = (input, init) => {
-      // Pins from earlier reads or writes can finish during a cache hit.
-      const url = String(input);
-      if (!url.endsWith("/pin") && !url.endsWith("/unpin"))
-        calls.push({ url, cache: init?.cache });
-      return original(input, init);
-    };
-    try {
-      const cached = await graffiti.get(posted, {}, { session });
-      cached.value.n = 99;
-      expect((await graffiti.get(posted, {}, { session })).value).toEqual({
-        n: 1,
-      });
-      await expect(
-        graffiti.get(
-          posted,
-          { properties: { value: { properties: { n: { const: 2 } } } } },
-          { session },
-        ),
-      ).rejects.toBeInstanceOf(GraffitiErrorSchemaMismatch);
-      expect(calls).toHaveLength(0);
-      await graffiti.get(posted, {}, { session, refresh: true });
-      // Refresh queries the inbox and revalidates storage through HTTP too.
-      expect(calls.some((call) => call.url.endsWith("/query"))).toBe(true);
-      expect(calls.filter((call) => call.url.includes("/value/"))).toEqual([
-        { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "no-cache" },
-      ]);
-    } finally {
-      globalThis.fetch = original;
-    }
+    vi.mocked(fetch).mockClear();
+    const cached = await graffiti.get(posted, {}, { session });
+    cached.value.n = 99;
+    expect((await graffiti.get(posted, {}, { session })).value).toEqual({
+      n: 1,
+    });
+    await expect(
+      graffiti.get(
+        posted,
+        { properties: { value: { properties: { n: { const: 2 } } } } },
+        { session },
+      ),
+    ).rejects.toBeInstanceOf(GraffitiErrorSchemaMismatch);
+    expect(reads()).toHaveLength(0);
+    await graffiti.get(posted, {}, { session, refresh: true });
+    // Refresh queries the inbox and revalidates storage through HTTP too.
+    expect(queries().length).toBeGreaterThan(0);
+    expect(reads().filter((call) => call.url.includes("/value/"))).toEqual([
+      { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "no-cache" },
+    ]);
     await graffiti.delete(posted, session);
     await expect(graffiti.get(posted, {}, { session })).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
@@ -172,20 +170,11 @@ describe("Read caching", () => {
     await expect(reader.get(posted, {}, { session })).rejects.toBeInstanceOf(
       GraffitiErrorNotFound,
     );
-    const original = globalThis.fetch;
-    const queries: string[] = [];
-    globalThis.fetch = (input, init) => {
-      if (String(input).endsWith("/query")) queries.push(String(input));
-      return original(input, init);
-    };
-    try {
-      await expect(reader.get(posted, {}, { session })).rejects.toBeInstanceOf(
-        GraffitiErrorNotFound,
-      );
-      expect(queries.length).toBeGreaterThan(0);
-    } finally {
-      globalThis.fetch = original;
-    }
+    vi.mocked(fetch).mockClear();
+    await expect(reader.get(posted, {}, { session })).rejects.toBeInstanceOf(
+      GraffitiErrorNotFound,
+    );
+    expect(queries().length).toBeGreaterThan(0);
   });
 
   test.each([false, true])(
@@ -244,7 +233,6 @@ describe("Read caching", () => {
 
   test("persists media descriptors across instances without sharing private access", async () => {
     const caches = mockCacheStorage();
-    const original = globalThis.fetch;
     try {
       const [owner, other] = sessions;
       const writer = createGraffiti();
@@ -256,17 +244,13 @@ describe("Read caching", () => {
       // A URL query can recover the message from the provider.
       caches.keepOnly("object-storage-keys", "reader-announcements");
       // Losing the download cache forces a fetch of both the descriptor and file.
-      const calls: { url: string; cache?: RequestCache }[] = [];
-      globalThis.fetch = (input, init) => {
-        calls.push({ url: String(input), cache: init?.cache });
-        return original(input, init);
-      };
+      vi.mocked(fetch).mockClear();
       const reader = createGraffiti();
       expect(
         await (await reader.getMedia(url, {}, { session: owner })).data.text(),
       ).toBe("private");
-      expect(calls.filter((call) => call.url.endsWith("/query"))).toHaveLength(1);
-      expect(calls.filter((call) => call.url.includes("/value/"))).toEqual([
+      expect(queries()).toHaveLength(1);
+      expect(reads().filter((call) => call.url.includes("/value/"))).toEqual([
         { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "default" },
         { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "default" },
       ]);
@@ -281,7 +265,6 @@ describe("Read caching", () => {
         GraffitiErrorNotFound,
       );
     } finally {
-      globalThis.fetch = original;
       vi.unstubAllGlobals();
     }
   });
@@ -300,29 +283,20 @@ describe("Read caching", () => {
     await writer.post({ value: { n: 2 }, channels }, session);
     await writer.delete(first, session);
 
-    const original = globalThis.fetch;
-    const requests: string[] = [];
-    globalThis.fetch = (input, init) => {
-      if (String(input).endsWith("/query")) requests.push(String(input));
-      return original(input, init);
-    };
-    try {
-      const saved = await collect(
-        reader.discover(channels, {}, { session, refresh: false }),
-      );
-      expect(saved.objects.map((o) => o.url)).toEqual([first.url]);
-      expect(requests).toHaveLength(0);
-      const unchanged = await collect(
-        reader.continueDiscover(saved.cursor, { session, refresh: false }),
-      );
-      expect(unchanged.objects).toEqual([]);
-      expect(unchanged.deleted).toEqual([]);
-      expect(requests).toHaveLength(0);
-      await collect(reader.continueDiscover(unchanged.cursor, { session }));
-      expect(requests.length).toBeGreaterThan(0);
-    } finally {
-      globalThis.fetch = original;
-    }
+    vi.mocked(fetch).mockClear();
+    const saved = await collect(
+      reader.discover(channels, {}, { session, refresh: false }),
+    );
+    expect(saved.objects.map((o) => o.url)).toEqual([first.url]);
+    expect(queries()).toHaveLength(0);
+    const unchanged = await collect(
+      reader.continueDiscover(saved.cursor, { session, refresh: false }),
+    );
+    expect(unchanged.objects).toEqual([]);
+    expect(unchanged.deleted).toEqual([]);
+    expect(queries()).toHaveLength(0);
+    await collect(reader.continueDiscover(unchanged.cursor, { session }));
+    expect(queries().length).toBeGreaterThan(0);
   });
 
   test("a completed empty discovery is reusable, and default discovery refreshes it", async () => {
@@ -334,27 +308,18 @@ describe("Read caching", () => {
       [],
     );
     const posted = await writer.post({ value: {}, channels }, session);
-    const original = globalThis.fetch;
-    const requests: string[] = [];
-    globalThis.fetch = (input, init) => {
-      if (String(input).endsWith("/query")) requests.push(String(input));
-      return original(input, init);
-    };
-    try {
-      expect(
-        (await collect(reader.discover(channels, {}, { session, refresh: false })))
-          .objects,
-      ).toEqual([]);
-      expect(requests).toEqual([]);
-      expect(
-        (await collect(reader.discover(channels, {}, { session }))).objects.map(
-          (o) => o.url,
-        ),
-      ).toContain(posted.url);
-      expect(requests.length).toBeGreaterThan(0);
-    } finally {
-      globalThis.fetch = original;
-    }
+    vi.mocked(fetch).mockClear();
+    expect(
+      (await collect(reader.discover(channels, {}, { session, refresh: false })))
+        .objects,
+    ).toEqual([]);
+    expect(queries()).toEqual([]);
+    expect(
+      (await collect(reader.discover(channels, {}, { session }))).objects.map(
+        (o) => o.url,
+      ),
+    ).toContain(posted.url);
+    expect(queries().length).toBeGreaterThan(0);
   });
 
   test("replaying a cached inbox after deletion must not restore cached bytes", async () => {

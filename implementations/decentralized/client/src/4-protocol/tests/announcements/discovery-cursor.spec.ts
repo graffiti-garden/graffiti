@@ -3,12 +3,12 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
-  type GraffitiObjectStream,
   type JSONSchema,
 } from "@graffiti-garden/api";
 import {
   actor,
   collectDiscovery,
+  finishDiscovery,
   inboxStream,
   mockSession,
   personalChannel,
@@ -19,12 +19,6 @@ import { Protocol as GraffitiDecentralized } from "../../index.js";
 
 const inboxEndpoint = "https://example.test/inbox";
 const channel = "discovery-cursors";
-async function finishDiscovery(stream: GraffitiObjectStream<{}>) {
-  while (true) {
-    const next = await stream.next();
-    if (next.done) return next.value.cursor;
-  }
-}
 
 describe("Discovery cursors", () => {
   afterEach(() => vi.restoreAllMocks());
@@ -47,7 +41,7 @@ describe("Discovery cursors", () => {
     channels[0] = "another channel";
     const cursor = await finishDiscovery(stream);
 
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([next.message]));
+    graffiti.nextPage([next.message]);
     const resumed = await collectDiscovery(graffiti.continueDiscover(cursor));
     expect(resumed.entries).toEqual([{ object: next.object }]);
   });

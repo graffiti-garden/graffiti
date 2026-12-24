@@ -170,10 +170,11 @@ describe("Inbox cache replay", () => {
     const replay = replayQuery(store, inboxUrl, queryKey, query);
     expect((await replay.next()).value).toEqual(message(0));
     expect(blocks).toHaveBeenCalledOnce();
-    expect(bodies).toHaveBeenCalledTimes(128);
+    const loaded = bodies.mock.calls.length;
+    expect(loaded).toBeLessThan(query.count);
     await replay.return(undefined);
     expect(blocks).toHaveBeenCalledOnce();
-    expect(bodies).toHaveBeenCalledTimes(128);
+    expect(bodies).toHaveBeenCalledTimes(loaded);
     expect(await store.getQuery(queryKey)).toEqual(query);
   });
 

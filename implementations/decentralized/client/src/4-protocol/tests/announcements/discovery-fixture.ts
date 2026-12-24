@@ -1,5 +1,6 @@
 import type { GraffitiObjectBase, GraffitiObjectStream } from "@graffiti-garden/api";
 import { vi } from "vitest";
+import { mockBucketDownloads } from "./bucket-fixture.js";
 import { createCache } from "../../../0-shared/cache.js";
 import { discoveryCacheName } from "../../src/announcements/cache-version.js";
 import type { InboxMessage, Inboxes } from "../../../1-services/index.js";
@@ -85,16 +86,12 @@ export class ValidationGraffiti extends GraffitiDecentralized {
   constructor(defaultInboxEndpoints = [inboxEndpoint]) {
     super({ defaultInboxEndpoints });
   }
-  get inboxService() {
-    return this.inboxes;
+
+  /** Send these messages on the next query, then resume the default inbox. */
+  nextPage(messages: InboxMessage[], cursor?: string) {
+    this.inboxes.query.mockReturnValueOnce(inboxStream(messages, cursor));
   }
-  get services() {
-    return {
-      buckets: this.buckets,
-      dids: this.dids,
-      sessions: this.sessions,
-    };
-  }
+
   async announcement(id: string, kind?: RecordKind, channels = [channel]) {
     const encoded = await this.prepareForStorage<{}>(
       { value: { text: id }, channels },
@@ -114,6 +111,15 @@ export class ValidationGraffiti extends GraffitiDecentralized {
   }
 }
 
+/** A single announcement backed by an available, cacheable bucket record. */
+export async function publishedPost(key: string) {
+  const graffiti = new ValidationGraffiti();
+  const post = await graffiti.announcement(key);
+  serveMessages(graffiti, [post.message]);
+  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(post.bytes);
+  return { graffiti, ...post, read };
+}
+
 export async function* inboxStream(
   results: InboxMessage[],
   cursor = "after-messages",
@@ -123,7 +129,7 @@ export async function* inboxStream(
 }
 
 export function serveMessages(graffiti: ValidationGraffiti, messages: InboxMessage[]) {
-  vi.spyOn(graffiti.services.dids, "resolve").mockResolvedValue({
+  vi.spyOn(graffiti.dids, "resolve").mockResolvedValue({
     id: actor,
     service: [
       {
@@ -139,16 +145,15 @@ export function serveMessages(graffiti: ValidationGraffiti, messages: InboxMessa
   );
 }
 
-export function mockSession(graffiti: ValidationGraffiti) {
-  vi.spyOn(graffiti.inboxService, "pin").mockResolvedValue();
+export function mockSession(graffiti: ValidationGraffiti, shared: string[] = []) {
   const service = { token: "session-token" };
-  vi.spyOn(graffiti.services.sessions, "resolveSession").mockReturnValue({
+  vi.spyOn(graffiti.sessions, "resolveSession").mockReturnValue({
     actor,
     personalInbox: { ...service, serviceEndpoint: inboxEndpoint },
     storageBucket: { ...service, serviceEndpoint: bucketEndpoint },
-    sharedInboxes: [],
+    sharedInboxes: shared.map((serviceEndpoint) => ({ ...service, serviceEndpoint })),
   });
-  return vi.spyOn(graffiti.services.sessions, "forget").mockImplementation(() => {});
+  return vi.spyOn(graffiti.sessions, "forget").mockImplementation(() => {});
 }
 
 export async function collectDiscovery(stream: GraffitiObjectStream<{}>) {
@@ -158,4 +163,8 @@ export async function collectDiscovery(stream: GraffitiObjectStream<{}>) {
     if (next.done) return { entries, cursor: next.value.cursor };
     entries.push(next.value);
   }
+}
+
+export async function finishDiscovery(stream: GraffitiObjectStream<{}>) {
+  return (await collectDiscovery(stream)).cursor;
 }

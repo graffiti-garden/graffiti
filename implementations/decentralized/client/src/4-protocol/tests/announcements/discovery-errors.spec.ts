@@ -4,16 +4,17 @@ import {
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorNotFound,
-  type GraffitiObjectStream,
 } from "@graffiti-garden/api";
 import { GraffitiErrorUnauthorized } from "../../../1-services/index.js";
 import { mockCacheStorage } from "./cache/mock-cache-storage.js";
 import {
   inboxPayload,
   ValidationGraffiti,
+  publishedPost,
   serveMessages,
   inboxStream,
   collectDiscovery,
+  finishDiscovery,
   mockSession,
   inboxEndpoint,
   actor,
@@ -22,13 +23,6 @@ import {
 
 function pendingReads(cursor: string) {
   return JSON.parse(cursor).pendingPostReads[inboxEndpoint] ?? [];
-}
-
-async function finishDiscovery(stream: GraffitiObjectStream<{}>) {
-  while (true) {
-    const next = await stream.next();
-    if (next.done) return next.value.cursor;
-  }
 }
 
 describe("Discovery object errors", () => {
@@ -56,11 +50,11 @@ describe("Discovery object errors", () => {
       );
       let stream = graffiti.discover<{}>([channel], {});
       if (kind === "retried") {
-        graffiti.inboxes.query.mockReturnValueOnce(inboxStream([slow.message]));
+        graffiti.nextPage([slow.message]);
         read.mockRejectedValueOnce(new TypeError("Offline"));
         const cursor = await finishDiscovery(stream);
         now += 1000;
-        graffiti.inboxes.query.mockReturnValueOnce(inboxStream([fast.message]));
+        graffiti.nextPage([fast.message]);
         stream = graffiti.continueDiscover<{}>(cursor);
       }
 
@@ -170,7 +164,7 @@ describe("Discovery object errors", () => {
     const other = await graffiti.announcement("other");
     const match = await graffiti.announcement("match");
     serveMessages(graffiti, []);
-    mockBucketDownloads(graffiti.services.buckets).mockImplementation(async (_, key) =>
+    mockBucketDownloads(graffiti.buckets).mockImplementation(async (_, key) =>
       key === "other" ? other.bytes : match.bytes,
     );
     const schema = {
@@ -180,9 +174,7 @@ describe("Discovery object errors", () => {
     expect(JSON.parse(cursor).schema).toEqual(schema);
     expect(JSON.parse(cursor).inboxCursors[inboxEndpoint]).toBe("after-messages");
 
-    graffiti.inboxes.query.mockReturnValueOnce(
-      inboxStream([other.message, match.message]),
-    );
+    graffiti.nextPage([other.message, match.message]);
     const { entries } = await collectDiscovery(graffiti.continueDiscover<{}>(cursor));
     expect(entries).toEqual([{ object: match.object }]);
   });
@@ -198,18 +190,16 @@ describe("Discovery object errors", () => {
       let cursor: string | undefined;
       if (start === "continued") {
         // First obtain a checkpoint before either object has arrived.
-        graffiti.inboxes.query.mockReturnValueOnce(inboxStream([]));
+        graffiti.nextPage([]);
         cursor = await finishDiscovery(graffiti.discover<{}>([channel], {}));
-        graffiti.inboxes.query.mockReturnValueOnce(
-          inboxStream([first.message, second.message]),
-        );
+        graffiti.nextPage([first.message, second.message]);
       }
       const failure = new TypeError("Connection lost");
       const available = new Map([
         [second.message.messageId, second.bytes],
         [third.message.messageId, third.bytes],
       ]);
-      const read = mockBucketDownloads(graffiti.services.buckets).mockImplementation(
+      const read = mockBucketDownloads(graffiti.buckets).mockImplementation(
         async (_, key) => {
           const bytes = available.get(key);
           if (!bytes) throw failure;
@@ -239,7 +229,7 @@ describe("Discovery object errors", () => {
       ]);
       // A poll before the retry is due still returns new objects and completes
       // without waiting or replaying the already delivered second object.
-      graffiti.inboxes.query.mockReturnValueOnce(inboxStream([third.message]));
+      graffiti.nextPage([third.message]);
       const deferred = await collectDiscovery(
         graffiti.continueDiscover<{}>(result.cursor),
       );
@@ -263,7 +253,7 @@ describe("Discovery object errors", () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("offline");
     serveMessages(graffiti, [message]);
-    const read = mockBucketDownloads(graffiti.services.buckets).mockRejectedValue(
+    const read = mockBucketDownloads(graffiti.buckets).mockRejectedValue(
       new TypeError("Offline"),
     );
     let cursor = await finishDiscovery(graffiti.discover<{}>([channel], {}));
@@ -301,7 +291,7 @@ describe("Discovery object errors", () => {
       graffiti,
       announcements.map(({ message }) => message),
     );
-    const read = mockBucketDownloads(graffiti.services.buckets).mockRejectedValue(
+    const read = mockBucketDownloads(graffiti.buckets).mockRejectedValue(
       new TypeError("Offline"),
     );
     let cursor = await finishDiscovery(graffiti.discover<{}>([channel], {}));
@@ -326,7 +316,7 @@ describe("Discovery object errors", () => {
     const first = new ValidationGraffiti();
     const { object, message, bytes } = await first.announcement("shared");
     serveMessages(first, [message]);
-    const firstRead = mockBucketDownloads(first.services.buckets).mockRejectedValue(
+    const firstRead = mockBucketDownloads(first.buckets).mockRejectedValue(
       new TypeError("Offline"),
     );
     const cursor = await finishDiscovery(first.discover<{}>([channel], {}));
@@ -334,7 +324,7 @@ describe("Discovery object errors", () => {
     // Only getMessage can recover the original. The query has no new arrivals.
     const reloaded = new ValidationGraffiti();
     serveMessages(reloaded, []);
-    const secondRead = mockBucketDownloads(reloaded.services.buckets).mockResolvedValue(
+    const secondRead = mockBucketDownloads(reloaded.buckets).mockResolvedValue(
       bytes,
     );
     const deferred = await finishDiscovery(reloaded.continueDiscover<{}>(cursor));
@@ -363,7 +353,7 @@ describe("Discovery object errors", () => {
     const next = new ValidationGraffiti();
     const good = await next.announcement("following");
     serveMessages(next, []);
-    next.inboxes.query.mockReturnValueOnce(inboxStream([good.message], "advanced"));
+    next.nextPage([good.message], "advanced");
     mockBucketDownloads(next.buckets).mockResolvedValue(good.bytes);
     const recovered = await collectDiscovery(next.continueDiscover(cursor));
     expect(recovered.entries).toEqual([{ object: good.object }]);
@@ -428,7 +418,7 @@ describe("Discovery object errors", () => {
     now += 1000;
     const error = new Error("Inbox temporarily unavailable");
     graffiti.inboxes.getMessage.mockRejectedValueOnce(error);
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([next.message]));
+    graffiti.nextPage([next.message]);
     const poll = await collectDiscovery(graffiti.continueDiscover(cursor));
     expect(poll.entries).toEqual(
       expect.arrayContaining([
@@ -446,10 +436,7 @@ describe("Discovery object errors", () => {
   test.each(["wrong URL", "malformed", "wrong ID"])(
     "an unusable original message expires the cursor after a confirmed deletion (%s)",
     async (problem) => {
-      const graffiti = new ValidationGraffiti();
-      const { object, message, bytes } = await graffiti.announcement("original");
-      serveMessages(graffiti, [message]);
-      mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+      const { graffiti, object, message } = await publishedPost("original");
       const first = await collectDiscovery(graffiti.discover([channel], {}));
       const other = await graffiti.announcement("other");
       const changed =
@@ -461,9 +448,7 @@ describe("Discovery object errors", () => {
                 problem === "wrong URL" ? other.message.payload : new Uint8Array(),
             };
       graffiti.inboxes.getMessage.mockResolvedValue(changed);
-      graffiti.inboxes.query.mockReturnValueOnce(
-        inboxStream([{ messageId: "hint", payload: inboxPayload(object) }]),
-      );
+      graffiti.nextPage([{ messageId: "hint", payload: inboxPayload(object) }]);
       vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
 
       await expect(
@@ -474,12 +459,7 @@ describe("Discovery object errors", () => {
 
   test("does not advance past a failed read if its retry reference cannot be persisted", async () => {
     const caches = mockCacheStorage();
-    const graffiti = new ValidationGraffiti();
-    const { object, message, bytes } = await graffiti.announcement("failed-write");
-    serveMessages(graffiti, [message]);
-    const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(
-      bytes,
-    );
+    const { graffiti, object, read } = await publishedPost("failed-write");
     const write = caches("test-messages").put;
     write.mockRejectedValueOnce(new DOMException("Write failed", "QuotaExceededError"));
     const failed = await collectDiscovery(graffiti.discover<{}>([channel], {}));
@@ -499,22 +479,19 @@ describe("Discovery object errors", () => {
     "a failed write to %s retries the message by ID",
     async (store) => {
       const caches = mockCacheStorage();
-      const graffiti = new ValidationGraffiti();
-      const post = await graffiti.announcement("failed-write");
-      serveMessages(graffiti, [post.message]);
-      mockBucketDownloads(graffiti.buckets).mockResolvedValue(post.bytes);
+      const { graffiti, object, message } = await publishedPost("failed-write");
       const error = new DOMException("Write failed", "QuotaExceededError");
       caches(store).put.mockRejectedValueOnce(error);
 
       const failed = await collectDiscovery(graffiti.discover([channel], {}));
       expect(failed.entries).toEqual([{ error, origin: inboxEndpoint }]);
       expect(pendingReads(failed.cursor)).toMatchObject([
-        { id: post.message.messageId },
+        { id: message.messageId },
       ]);
 
       now += 60_000;
       const next = await collectDiscovery(graffiti.continueDiscover(failed.cursor));
-      expect(next.entries).toEqual([{ object: post.object }]);
+      expect(next.entries).toEqual([{ object }]);
       expect(pendingReads(next.cursor)).toEqual([]);
     },
   );
@@ -524,7 +501,7 @@ describe("Discovery object errors", () => {
     const { message } = await graffiti.announcement("private-pending");
     serveMessages(graffiti, [message]);
     mockSession(graffiti);
-    mockBucketDownloads(graffiti.services.buckets).mockRejectedValue(
+    mockBucketDownloads(graffiti.buckets).mockRejectedValue(
       new TypeError("Offline"),
     );
     const cursor = await finishDiscovery(
@@ -542,13 +519,11 @@ describe("Discovery object errors", () => {
     const first = await graffiti.announcement("slow");
     const second = await graffiti.announcement("cached");
     serveMessages(graffiti, [second.message]);
-    const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(
       second.bytes,
     );
     await graffiti.get<{}>(second.object.url, {});
-    graffiti.inboxes.query.mockReturnValueOnce(
-      inboxStream([first.message, second.message]),
-    );
+    graffiti.nextPage([first.message, second.message]);
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => {
       release = resolve;
@@ -586,7 +561,7 @@ describe("Discovery object errors", () => {
     const media = await graffiti.announcement("media", "media");
     const good = await graffiti.announcement("object");
     serveMessages(graffiti, [media.message, good.message]);
-    const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(
+    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(
       good.bytes,
     );
     const initial = await collectDiscovery(graffiti.discover<{}>([channel], {}));
@@ -602,10 +577,10 @@ describe("Discovery object errors", () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement("object");
     serveMessages(graffiti, [message]);
-    const resolve = vi.mocked(graffiti.services.dids.resolve);
+    const resolve = vi.mocked(graffiti.dids.resolve);
     if (error) resolve.mockRejectedValueOnce(error);
     else resolve.mockResolvedValueOnce({ id: actor });
-    mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(bytes);
+    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
 
     const initial = await collectDiscovery(graffiti.discover<{}>([channel], {}));
     expect(initial.entries).toEqual([
@@ -686,7 +661,7 @@ describe("Discovery object errors", () => {
     // Both reads fail together, regardless of how an adapter batches requests.
     const failure = new TypeError("Connection lost");
     const batch = Promise.withResolvers<Uint8Array>();
-    const read = mockBucketDownloads(graffiti.services.buckets).mockReturnValue(
+    const read = mockBucketDownloads(graffiti.buckets).mockReturnValue(
       batch.promise,
     );
     const pending = collectDiscovery(graffiti.discover<{}>([channel], {}));
@@ -748,7 +723,7 @@ describe("Discovery object errors", () => {
       if (invalid === "contents") bad.bytes[bad.bytes.length - 1] ^= 1;
       else bad.message.payload = new Uint8Array();
       serveMessages(graffiti, [bad.message, good.message]);
-      mockBucketDownloads(graffiti.services.buckets).mockImplementation(
+      const read = mockBucketDownloads(graffiti.buckets).mockImplementation(
         async (_endpoint, key) => (key === "bad" ? bad.bytes : good.bytes),
       );
 
@@ -759,6 +734,8 @@ describe("Discovery object errors", () => {
         origin: inboxEndpoint,
       });
       expect(result.entries).toContainEqual({ object: good.object });
+      // A malformed payload can be rejected without looking up its bucket.
+      if (invalid === "metadata") expect(read).toHaveBeenCalledOnce();
       // A proven-invalid message is complete, so it must not keep replaying
       // on every poll and prevent the inbox checkpoint from advancing.
       expect(JSON.parse(result.cursor).inboxCursors[inboxEndpoint]).toEqual(
@@ -840,8 +817,8 @@ describe("Discovery object errors", () => {
       serveMessages(graffiti, [malformed, message]);
       mockSession(graffiti);
       const failure = new TypeError("Offline");
-      mockBucketDownloads(graffiti.services.buckets).mockRejectedValue(failure);
-      const remove = vi.spyOn(graffiti.services.buckets, "delete").mockResolvedValue();
+      mockBucketDownloads(graffiti.buckets).mockRejectedValue(failure);
+      const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
 
       await expect(
         method === "get"

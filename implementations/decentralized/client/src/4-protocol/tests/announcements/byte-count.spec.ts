@@ -5,10 +5,10 @@ import {
 } from "@graffiti-garden/api";
 import {
   ValidationGraffiti,
+  publishedPost,
   channel,
   collectDiscovery,
   inboxPayload,
-  inboxStream,
   serveMessages,
 } from "./discovery-fixture.js";
 import { mockBucketDownloads } from "./bucket-fixture.js";
@@ -19,25 +19,20 @@ afterEach(() => {
 });
 
 test("an overstated size in another announcement cannot suppress a deletion", async () => {
-  const graffiti = new ValidationGraffiti();
-  const { object, message, bytes } = await graffiti.announcement("first");
-  serveMessages(graffiti, [message]);
-  const reads = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+  const { graffiti, object, message, read: reads } = await publishedPost("first");
   const initial = await collectDiscovery(graffiti.discover([channel], {}));
   expect(initial.entries).toEqual([{ object }]);
   const replacement = {
     messageId: "second",
     payload: inboxPayload(object, { key: "second", size: 200_000 }),
   };
-  graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement, message]));
+  graffiti.nextPage([replacement, message]);
   expect(
     (await graffiti.get(object.url, {}, { refresh: true, maxSize: Infinity })).url,
   ).toBe(object.url);
   reads.mockClear().mockRejectedValue(new Error("Bucket no longer reachable"));
   vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
-  graffiti.inboxes.query.mockReturnValueOnce(
-    inboxStream([{ messageId: "hint", payload: inboxPayload(object) }]),
-  );
+  graffiti.nextPage([{ messageId: "hint", payload: inboxPayload(object) }]);
   const changes = await collectDiscovery(graffiti.continueDiscover(initial.cursor));
   expect(changes.entries).toEqual([{ tombstone: true, object }]);
   expect(reads).not.toHaveBeenCalled();
@@ -63,9 +58,7 @@ test("deleted bytes that are unavailable expire the cursor", async () => {
   serveMessages(graffiti, [message]);
   const read = vi.spyOn(graffiti.buckets, "get").mockResolvedValue(bytes);
   const { cursor } = await collectDiscovery(graffiti.discover([channel], {}));
-  graffiti.inboxes.query.mockReturnValueOnce(
-    inboxStream([{ messageId: "hint", payload: inboxPayload(object) }]),
-  );
+  graffiti.nextPage([{ messageId: "hint", payload: inboxPayload(object) }]);
   vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
   read.mockRejectedValue(new Error("The last copy was evicted"));
   await expect(

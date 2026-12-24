@@ -7,27 +7,23 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 
 describe("Storage buckets", async () => {
   useCloudflareTestEnvironment();
-  const { bucketEndpoint: storageBucketEndpoint, token: storageBucketToken } = decentralizedTestUsers[0];
+  const { bucketEndpoint: endpoint, token } = decentralizedTestUsers[0];
   const storageBuckets = new StorageBuckets();
+  const put = (key: string, bytes: Uint8Array) =>
+    storageBuckets.put(endpoint, key, bytes, token);
+  const remove = (key: string) => storageBuckets.delete(endpoint, key, token);
 
-  storageBucketsTests(
-    () => new StorageBuckets(),
-    storageBucketEndpoint,
-    storageBucketToken,
-  );
+  afterEach(() => vi.unstubAllGlobals());
+
+  storageBucketsTests(() => new StorageBuckets(), endpoint, token);
 
   test.each([16, 32769])(
     "conditional GET validates current bytes at size %i",
     async (size) => {
       const key = crypto.randomUUID();
-      const url = `${storageBucketEndpoint}/value/${key}`;
+      const url = `${endpoint}/value/${key}`;
       const bytes = new Uint8Array(size).fill(7);
-      await storageBuckets.put(
-        storageBucketEndpoint,
-        key,
-        bytes,
-        storageBucketToken,
-      );
+      await put(key, bytes);
       const initial = await fetch(url);
       const etag = initial.headers.get("ETag")!;
       expect(etag).toMatch(/^"[^"]+"$/);
@@ -74,12 +70,7 @@ describe("Storage buckets", async () => {
       }
 
       const updated = new Uint8Array(size).fill(8);
-      await storageBuckets.put(
-        storageBucketEndpoint,
-        key,
-        updated,
-        storageBucketToken,
-      );
+      await put(key, updated);
       const changed = await fetch(url, {
         headers: { "If-None-Match": etag },
       });
@@ -87,7 +78,7 @@ describe("Storage buckets", async () => {
       expect(changed.headers.get("ETag")).not.toBe(etag);
       expect(new Uint8Array(await changed.arrayBuffer())).toEqual(updated);
 
-      await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
+      await remove(key);
       for (const condition of [etag, "*"]) {
         const deleted = await fetch(url, {
           headers: { "If-None-Match": condition },
@@ -95,12 +86,7 @@ describe("Storage buckets", async () => {
         expect(deleted.status).toBe(404);
       }
 
-      await storageBuckets.put(
-        storageBucketEndpoint,
-        key,
-        updated,
-        storageBucketToken,
-      );
+      await put(key, updated);
       const recreated = await fetch(url, {
         headers: { "If-None-Match": etag },
       });
@@ -112,38 +98,24 @@ describe("Storage buckets", async () => {
   test("cacheable reads use native GETs while verification remains fresh", async () => {
     const key = crypto.randomUUID();
     const bytes = new Uint8Array([1, 2, 3]);
-    await storageBuckets.put(storageBucketEndpoint, key, bytes, storageBucketToken);
-    const url = `${storageBucketEndpoint}/value/${key}`;
+    await put(key, bytes);
+    const url = `${endpoint}/value/${key}`;
 
-    const original = globalThis.fetch;
-    const calls: { url: string; cache?: RequestCache; method?: string }[] = [];
-    globalThis.fetch = (input, init) => {
-      calls.push({ url: String(input), cache: init?.cache, method: init?.method });
-      return original(input, init);
-    };
-    try {
-      const read = () => storageBuckets.get(storageBucketEndpoint, key, {
-        maxBytes: 3,
-        refresh: false,
-      });
-      await expect(Promise.all([read(), read()])).resolves.toEqual([bytes, bytes]);
-      expect(calls).toEqual([{ url, cache: "default", method: undefined }]);
-      calls.length = 0;
-      await storageBuckets.get(storageBucketEndpoint, key, { maxBytes: 3 });
-      expect(calls).toEqual([{ url, cache: "no-cache", method: undefined }]);
-      await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
-      expect(calls.at(-1)).toMatchObject({ url, method: "DELETE" });
-    } finally {
-      globalThis.fetch = original;
-    }
+    const calls = vi.mocked(fetch).mockClear();
+    const read = () => storageBuckets.get(endpoint, key, { maxBytes: 3, refresh: false });
+    await expect(Promise.all([read(), read()])).resolves.toEqual([bytes, bytes]);
+    expect(calls).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ cache: "default" }));
+    calls.mockClear();
+    await storageBuckets.get(endpoint, key, { maxBytes: 3 });
+    expect(calls).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ cache: "no-cache" }));
+    await remove(key);
+    expect(calls).toHaveBeenLastCalledWith(url, expect.objectContaining({ method: "DELETE" }));
     const deleted = await fetch(url);
     expect(deleted.status).toBe(404);
     expect(deleted.headers.get("Cache-Control") ?? "").not.toContain("max-age=31536000");
   });
 
   describe("response bodies", () => {
-    afterEach(() => vi.unstubAllGlobals());
-
     test.each([401, 403, 404, 410])(
       "a public bucket returning HTTP %i for an unknown route reports a read failure",
       async (status) => {
@@ -152,7 +124,7 @@ describe("Storage buckets", async () => {
         );
         vi.stubGlobal("fetch", fetch);
         await expect(
-          storageBuckets.get(storageBucketEndpoint, "unknown-route", { maxBytes: 256 }),
+          storageBuckets.get(endpoint, "unknown-route", { maxBytes: 256 }),
         ).rejects.toMatchObject({ name: "Error", message: "Unknown route" });
         const [, init] = fetch.mock.calls[0];
         expect(new Headers(init?.headers).has("Authorization")).toBe(false);
@@ -181,7 +153,7 @@ describe("Storage buckets", async () => {
       vi.stubGlobal("fetch", fetch);
       try {
         const buckets = new StorageBuckets();
-        const reads = Promise.allSettled(Array.from({ length: count }, (_, i) => buckets.get(storageBucketEndpoint, String(i), { maxBytes: 32 * 1024 })));
+        const reads = Promise.allSettled(Array.from({ length: count }, (_, i) => buckets.get(endpoint, String(i), { maxBytes: 32 * 1024 })));
         await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
         controller.abort(failure);
         expect(await reads).toEqual(Array.from({ length: count }, () => ({ status: "rejected", reason: failure })));
@@ -197,7 +169,7 @@ describe("Storage buckets", async () => {
       }, { highWaterMark: 0 });
       vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { headers: { "Content-Length": "1", "Content-Encoding": "gzip" } })));
       const buckets = new StorageBuckets();
-      const results = await Promise.allSettled(["a", "b"].map((key) => buckets.get(storageBucketEndpoint, key, { maxBytes: 16 })));
+      const results = await Promise.allSettled(["a", "b"].map((key) => buckets.get(endpoint, key, { maxBytes: 16 })));
       for (const result of results) {
         expect(result).toMatchObject({ status: "rejected", reason: expect.any(Error) });
         // A malformed batch cannot establish the size of either value.
@@ -212,10 +184,10 @@ describe("Storage buckets", async () => {
       vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]))));
       try {
         const buckets = new StorageBuckets();
-        await buckets.get(storageBucketEndpoint, "large", { maxBytes: 1024 * 1024 });
-        await buckets.get(storageBucketEndpoint, "media", { maxBytes: 1024 * 1024, refresh: false });
+        await buckets.get(endpoint, "large", { maxBytes: 1024 * 1024 });
+        await buckets.get(endpoint, "media", { maxBytes: 1024 * 1024, refresh: false });
         expect(timeout).not.toHaveBeenCalled();
-        await buckets.get(storageBucketEndpoint, "small", { maxBytes: 32 * 1024, refresh: false });
+        await buckets.get(endpoint, "small", { maxBytes: 32 * 1024, refresh: false });
         expect(timeout).toHaveBeenCalledExactlyOnceWith(30_000);
       } finally { timeout.mockRestore(); }
     });
@@ -232,7 +204,7 @@ describe("Storage buckets", async () => {
       const headers = new Headers({ "Content-Length": String(wireLength) });
       if (encoding) headers.set("Content-Encoding", encoding);
       vi.stubGlobal("fetch", vi.fn(async () => new Response(bytes.slice(), { headers })));
-      expect(await storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: bytes.length }))
+      expect(await storageBuckets.get(endpoint, "key", { maxBytes: bytes.length }))
         .toEqual(bytes);
     });
 
@@ -247,7 +219,7 @@ describe("Storage buckets", async () => {
       });
       vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
       const key = crypto.randomUUID();
-      const result = await storageBuckets.get(storageBucketEndpoint, key, {
+      const result = await storageBuckets.get(endpoint, key, {
         maxBytes: size,
         refresh: false,
       });
@@ -270,7 +242,7 @@ describe("Storage buckets", async () => {
       vi.stubGlobal("fetch", vi.fn(async () => new Response(body, {
         headers: { "Content-Length": "2" },
       })));
-      await expect(storageBuckets.get(storageBucketEndpoint, "key", { maxBytes: 3 }))
+      await expect(storageBuckets.get(endpoint, "key", { maxBytes: 3 }))
         .rejects.toThrow("Value exceeds maximum byte limit");
       expect(cancel).toHaveBeenCalledOnce();
       expect(pulls).toBe(2);
@@ -292,7 +264,7 @@ describe("Storage buckets", async () => {
       vi.stubGlobal("fetch", vi.fn(async () => new Response(body, {
         headers: { "Content-Length": "4" },
       })));
-      await expect(storageBuckets.get(storageBucketEndpoint, "key"))
+      await expect(storageBuckets.get(endpoint, "key"))
         .rejects.toBe(failure);
       expect(body.locked).toBe(false);
     });
@@ -304,23 +276,23 @@ describe("Storage buckets", async () => {
     const large = new Uint8Array(32 * 1024 + 1).fill(42);
     const otherLarge = new Uint8Array(32 * 1024 + 1).fill(43);
 
-    await storageBuckets.put(storageBucketEndpoint, key, large, storageBucketToken);
-    expect(await storageBuckets.get(storageBucketEndpoint, key)).toEqual(large);
+    await put(key, large);
+    expect(await storageBuckets.get(endpoint, key)).toEqual(large);
 
-    await storageBuckets.put(storageBucketEndpoint, key, otherLarge, storageBucketToken);
+    await put(key, otherLarge);
     // A successful local overwrite invalidates the previous download.
-    expect(await storageBuckets.get(storageBucketEndpoint, key, { refresh: false }))
+    expect(await storageBuckets.get(endpoint, key, { refresh: false }))
       .toEqual(otherLarge);
-    expect(await storageBuckets.get(storageBucketEndpoint, key)).toEqual(otherLarge);
+    expect(await storageBuckets.get(endpoint, key)).toEqual(otherLarge);
 
-    await storageBuckets.put(storageBucketEndpoint, key, small, storageBucketToken);
-    expect(await storageBuckets.get(storageBucketEndpoint, key)).toEqual(small);
+    await put(key, small);
+    expect(await storageBuckets.get(endpoint, key)).toEqual(small);
 
-    await storageBuckets.put(storageBucketEndpoint, key, large, storageBucketToken);
-    expect(await storageBuckets.get(storageBucketEndpoint, key)).toEqual(large);
+    await put(key, large);
+    expect(await storageBuckets.get(endpoint, key)).toEqual(large);
 
-    await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
-    await expect(storageBuckets.get(storageBucketEndpoint, key)).rejects.toThrow(
+    await remove(key);
+    await expect(storageBuckets.get(endpoint, key)).rejects.toThrow(
       GraffitiErrorNotFound,
     );
   });
@@ -331,73 +303,56 @@ describe("Storage buckets", async () => {
     const missing = crypto.randomUUID();
     const small = new Uint8Array([1, 2, 3]);
     const large = new Uint8Array(32 * 1024 + 1).fill(7);
-    await storageBuckets.put(storageBucketEndpoint, first, small, storageBucketToken);
-    await storageBuckets.put(storageBucketEndpoint, second, large, storageBucketToken);
+    await put(first, small);
+    await put(second, large);
+    const batch = (keys: string[], maxValueBytes: number) =>
+      fetch(endpoint + "/values", {
+        method: "POST",
+        headers: { "Content-Type": "application/cbor" },
+        body: dagCborEncode({ keys, maxValueBytes }).slice(),
+      });
     try {
-      const response = await fetch(`${storageBucketEndpoint}/values`, {
-        method: "POST",
-        headers: { "Content-Type": "application/cbor" },
-        body: dagCborEncode({
-          keys: [first, missing, second, first],
-          maxValueBytes: small.length,
-        }).slice(),
-      });
+      const response = await batch([first, missing, second, first], small.length);
       expect(response.status).toBe(200);
-      const decoded = dagCborDecode(await response.arrayBuffer()) as {
-        results: Array<{ status: number; value?: Uint8Array; etag?: string }>;
-      };
-      expect(decoded.results.map(({ status }) => status)).toEqual([200, 404, 413, 200]);
-      expect(decoded.results[0].value).toEqual(small);
-      expect(decoded.results[0].etag).toBeTypeOf("string");
-      expect(decoded.results[3].value).toEqual(small);
-      const largeResponse = await fetch(`${storageBucketEndpoint}/values`, {
-        method: "POST",
-        headers: { "Content-Type": "application/cbor" },
-        body: dagCborEncode({
-          keys: [second],
-          maxValueBytes: large.length,
-        }).slice(),
+      expect(dagCborDecode(await response.arrayBuffer())).toMatchObject({
+        results: [
+          { status: 200, value: small, etag: expect.any(String) },
+          { status: 404 },
+          { status: 413 },
+          { status: 200, value: small },
+        ],
       });
+      const largeResponse = await batch([second], large.length);
       expect(largeResponse.status).toBe(200);
-      const largeDecoded = dagCborDecode(await largeResponse.arrayBuffer()) as {
-        results: Array<{ status: number; value?: Uint8Array }>;
-      };
-      expect(largeDecoded.results[0].value).toEqual(large);
-
-      const oversizedResponse = await fetch(`${storageBucketEndpoint}/values`, {
-        method: "POST",
-        headers: { "Content-Type": "application/cbor" },
-        body: dagCborEncode({
-          keys: [first, second],
-          maxValueBytes: 1024 * 1024,
-        }).slice(),
+      expect(dagCborDecode(await largeResponse.arrayBuffer())).toMatchObject({
+        results: [{ status: 200, value: large }],
       });
-      expect(oversizedResponse.status).toBe(400);
+      expect((await batch([first, second], 1024 * 1024)).status).toBe(400);
 
       const settled = await Promise.allSettled([
-        storageBuckets.get(storageBucketEndpoint, first, { maxBytes: small.length }),
-        storageBuckets.get(storageBucketEndpoint, missing, { maxBytes: small.length }),
-        storageBuckets.get(storageBucketEndpoint, second, { maxBytes: small.length }),
+        storageBuckets.get(endpoint, first, { maxBytes: small.length }),
+        storageBuckets.get(endpoint, missing, { maxBytes: small.length }),
+        storageBuckets.get(endpoint, second, { maxBytes: small.length }),
       ]);
       expect(settled[0]).toEqual({ status: "fulfilled", value: small });
       expect(settled[1].status).toBe("rejected");
       expect((settled[1] as PromiseRejectedResult).reason).toBeInstanceOf(GraffitiErrorNotFound);
       expect(settled[2].status).toBe("rejected");
       expect((settled[2] as PromiseRejectedResult).reason).toBeInstanceOf(GraffitiErrorTooLarge);
-      expect(await storageBuckets.get(storageBucketEndpoint, second)).toEqual(large);
+      expect(await storageBuckets.get(endpoint, second)).toEqual(large);
     } finally {
-      await storageBuckets.delete(storageBucketEndpoint, first, storageBucketToken);
-      await storageBuckets.delete(storageBucketEndpoint, second, storageBucketToken);
+      await remove(first);
+      await remove(second);
     }
   });
 
   test("an invalid key cannot disrupt other reads in a batch", async () => {
     const key = crypto.randomUUID();
     const value = Uint8Array.of(42);
-    await storageBuckets.put(storageBucketEndpoint, key, value, storageBucketToken);
+    await put(key, value);
     try {
       const reads = [key, "", "x".repeat(256), key].map((id) =>
-        storageBuckets.get(storageBucketEndpoint, id, { maxBytes: 1 }),
+        storageBuckets.get(endpoint, id, { maxBytes: 1 }),
       );
       expect(await Promise.allSettled(reads)).toEqual([
         { status: "fulfilled", value },
@@ -406,7 +361,7 @@ describe("Storage buckets", async () => {
         { status: "fulfilled", value },
       ]);
     } finally {
-      await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
+      await remove(key);
     }
   });
 
@@ -417,7 +372,7 @@ describe("Storage buckets", async () => {
       maxValueBytes: 0,
     }).slice();
     expect(body.byteLength).toBeGreaterThan(16 * 1024);
-    const response = await fetch(`${storageBucketEndpoint}/values`, {
+    const response = await fetch(`${endpoint}/values`, {
       method: "POST",
       headers: { "Content-Type": "application/cbor" },
       body,
@@ -429,100 +384,59 @@ describe("Storage buckets", async () => {
     expect(decoded.results.map(({ status }) => status)).toEqual(Array(32).fill(404));
   });
 
-  test("concurrent bounded gets share one batch", async () => {
-    const keys = Array.from({ length: 3 }, () => crypto.randomUUID());
-    const values = keys.map((_, i) => new Uint8Array([i + 1]));
-    for (let i = 0; i < keys.length; i++) {
-      await storageBuckets.put(storageBucketEndpoint, keys[i], values[i], storageBucketToken);
-    }
-    const originalFetch = globalThis.fetch;
-    const calls: string[] = [];
-    globalThis.fetch = (input, init) => {
-      const request = new Request(input, init);
-      calls.push(`${request.method} ${request.url}`);
-      return originalFetch(input, init);
-    };
-    try {
-      expect(await Promise.all(keys.map((key) =>
-        storageBuckets.get(storageBucketEndpoint, key, { maxBytes: 1 }),
-      ))).toEqual(values);
-      expect(calls.filter((call) => call === `POST ${storageBucketEndpoint}/values`)).toHaveLength(1);
-      expect(calls.filter((call) => call.includes("/value/"))).toHaveLength(0);
-    } finally {
-      globalThis.fetch = originalFetch;
-      for (const key of keys) {
-        await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
-      }
-    }
-  });
+  test.each(["supported", "unsupported"])(
+    "bounded reads use one batch when possible (batches %s)",
+    async (support) => {
+      const buckets = new StorageBuckets();
+      const keys = [crypto.randomUUID(), crypto.randomUUID()];
+      const values = [Uint8Array.of(1), Uint8Array.of(2)];
+      await Promise.all(keys.map((key, i) => put(key, values[i])));
+      try {
+        const calls = vi.mocked(fetch).mockClear();
+        if (support === "unsupported")
+          calls.mockResolvedValueOnce(new Response("Not found", { status: 404 }));
 
-  test("falls back to GET when a bucket server does not support batches", async () => {
-    const keys = Array.from({ length: 2 }, () => crypto.randomUUID());
-    const value = new Uint8Array([42]);
-    for (const key of keys) {
-      await storageBuckets.put(storageBucketEndpoint, key, value, storageBucketToken);
-    }
-    const originalFetch = globalThis.fetch;
-    let batchAttempts = 0;
-    globalThis.fetch = (input, init) => {
-      const request = new Request(input, init);
-      if (request.method === "POST" && request.url === `${storageBucketEndpoint}/values`) {
-        batchAttempts++;
-        return Promise.resolve(new Response("Not found", { status: 404 }));
+        const read = () => Promise.all(
+          keys.map((key) => buckets.get(endpoint, key, { maxBytes: 1 })),
+        );
+        expect(await read()).toEqual(values);
+        expect(calls).toHaveBeenCalledWith(
+          endpoint + "/values",
+          expect.objectContaining({ method: "POST" }),
+        );
+        if (support === "supported") {
+          expect(calls).toHaveBeenCalledOnce();
+        } else {
+          // Once the bucket reports no batch support, use individual GETs.
+          expect(await read()).toEqual(values);
+          expect(calls.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+        }
+      } finally {
+        await Promise.all(keys.map(remove));
       }
-      return originalFetch(input, init);
-    };
-    try {
-      const legacyBuckets = new StorageBuckets();
-      expect(await Promise.all(keys.map((key) =>
-        legacyBuckets.get(storageBucketEndpoint, key, { maxBytes: 1 }),
-      ))).toEqual([value, value]);
-      expect(await Promise.all(keys.map((key) =>
-        legacyBuckets.get(storageBucketEndpoint, key, { maxBytes: 1 }),
-      ))).toEqual([value, value]);
-      expect(batchAttempts).toBe(1);
-    } finally {
-      globalThis.fetch = originalFetch;
-      for (const key of keys) {
-        await storageBuckets.delete(storageBucketEndpoint, key, storageBucketToken);
-      }
-    }
-  });
+    },
+  );
 
   test("a batch error does not disable batching or fall back to GET", async () => {
-    const originalFetch = globalThis.fetch;
-    let batchAttempts = 0;
-    let getAttempts = 0;
-    globalThis.fetch = (input, init) => {
-      const request = new Request(input, init);
-      if (request.method === "POST") {
-        batchAttempts++;
-        return Promise.resolve(new Response("Batch limit exceeded", { status: 413 }));
-      }
-      getAttempts++;
-      return originalFetch(input, init);
-    };
-    try {
-      const buckets = new StorageBuckets();
-      const readPair = () => Promise.all([
-        buckets.get(storageBucketEndpoint, "a", { maxBytes: 1 }),
-        buckets.get(storageBucketEndpoint, "b", { maxBytes: 1 }),
-      ]);
-      await expect(readPair()).rejects.toThrow("Batch limit exceeded");
-      await expect(readPair()).rejects.toThrow("Batch limit exceeded");
-      expect(batchAttempts).toBe(2);
-      expect(getAttempts).toBe(0);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+    const calls = vi.fn<typeof fetch>(async () =>
+      new Response("Batch limit exceeded", { status: 413 }),
+    );
+    vi.stubGlobal("fetch", calls);
+    const buckets = new StorageBuckets();
+    const readPair = () => Promise.all(
+      ["a", "b"].map((key) => buckets.get(endpoint, key, { maxBytes: 1 })),
+    );
+    await expect(readPair()).rejects.toThrow("Batch limit exceeded");
+    await expect(readPair()).rejects.toThrow("Batch limit exceeded");
+    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
   });
 
   test("export rejects malformed CBOR bodies", async () => {
     for (const body of [null, { cursor: "" }, { cursor: 3 }]) {
-      const response = await fetch(`${storageBucketEndpoint}/export`, {
+      const response = await fetch(`${endpoint}/export`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${storageBucketToken}`,
+          Authorization: `Bearer ${token}`,
           "Content-Type": "application/cbor",
         },
         body: dagCborEncode(body).slice(),
@@ -535,50 +449,30 @@ describe("Storage buckets", async () => {
     // Put a whole bunch of stuff so the export needs to page
     const keys = new Set<string>();
     for (let i = 0; i < 256; i++) {
-      const key = Math.random().toString(36).substring(2, 15);
+      const key = crypto.randomUUID();
       keys.add(key);
 
       const input = "Hello world " + i;
       const bytes = new TextEncoder().encode(input);
-      await storageBuckets.put(
-        storageBucketEndpoint,
-        key,
-        bytes,
-        storageBucketToken,
+      await put(key, bytes);
+    }
+
+    const calls = vi.mocked(fetch).mockClear();
+    const retrievedKeys = new Set<string>();
+    for await (const { key } of storageBuckets.export(endpoint, token)) {
+      if (keys.has(key)) retrievedKeys.add(key);
+    }
+    expect(retrievedKeys).toEqual(keys);
+    expect(calls.mock.calls.length).toBeGreaterThan(1);
+    for (const [i, [url, init]] of calls.mock.calls.entries()) {
+      expect(String(url)).toBe(endpoint + "/export");
+      expect(init?.method).toBe("POST");
+      expect(dagCborDecode(init!.body as Uint8Array)).toEqual(
+        i === 0 ? {} : expect.objectContaining({ cursor: expect.anything() }),
       );
     }
 
-    // Export
-    const retrievedKeys = new Set<string>();
-    const iterator = storageBuckets.export(
-      storageBucketEndpoint,
-      storageBucketToken,
-    );
-    const originalFetch = globalThis.fetch;
-    const requests: { url: string; method?: string; body: unknown }[] = [];
-    globalThis.fetch = async (input, init) => {
-      if (String(input).includes("/export")) requests.push({
-        url: String(input), method: init?.method,
-        body: dagCborDecode(init!.body as Uint8Array),
-      });
-      return originalFetch(input, init);
-    };
-    try {
-      for await (const result of iterator) {
-        if (keys.has(result.key)) retrievedKeys.add(result.key);
-      }
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-    expect(requests.length).toBeGreaterThan(1);
-    expect(requests.every((request) => request.url === `${storageBucketEndpoint}/export` && request.method === "POST")).toBe(true);
-    expect(requests[0].body).toEqual({});
-    expect(requests.slice(1).every((request) =>
-      !!request.body && typeof request.body === "object" && "cursor" in request.body,
-    )).toBe(true);
-    expect(retrievedKeys.size).toEqual(keys.size);
-
-    const unauthorized = await fetch(`${storageBucketEndpoint}/export`, {
+    const unauthorized = await fetch(`${endpoint}/export`, {
       method: "POST",
       headers: { "Content-Type": "application/cbor", Authorization: "Bearer invalid-token" },
       body: dagCborEncode({}).slice(),
@@ -587,11 +481,7 @@ describe("Storage buckets", async () => {
 
     // Delete all the keys
     for (const key of keys) {
-      await storageBuckets.delete(
-        storageBucketEndpoint,
-        key,
-        storageBucketToken,
-      );
+      await remove(key);
     }
   }, 1000000);
 });

@@ -50,25 +50,30 @@ async function setup(gracePeriod = 60_000) {
   return { author: sessions[0], writer: client(), client, store, waitForRetry };
 }
 
+function pauseUpload(writer: Protocol) {
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const put = writer.buckets.put.bind(writer.buckets);
+  vi.spyOn(writer.buckets, "put").mockImplementationOnce(async (...args) => {
+    started.resolve();
+    await gate.promise;
+    await put(...args);
+  });
+  return { started: started.promise, resume: gate.resolve };
+}
+
 test("the default client saves locally and starts delivery without a grace period", async () => {
   const author = sessions[0];
   const client = new Protocol({ defaultInboxEndpoints: [shared] });
   const store = await OutboxStore.open();
-  const gate = Promise.withResolvers<void>();
-  const upload = client.buckets.put.bind(client.buckets);
-  const put = vi
-    .spyOn(client.buckets, "put")
-    .mockImplementationOnce(async (...args) => {
-      await gate.promise;
-      await upload(...args);
-    });
+  const upload = pauseUpload(client);
   const object = await client.post(draft(), author);
   try {
     expect((await store.get(object.url))?.due).toBeLessThanOrEqual(Date.now());
-    await vi.waitFor(() => expect(put).toHaveBeenCalledOnce());
+    await upload.started;
     expect(await createGraffiti().get(object, {}, author)).toEqual(object);
   } finally {
-    gate.resolve();
+    upload.resume();
     await client.flush(object.url, author);
   }
   expect(await otherDevice().get(object, {}, author)).toEqual(object);
@@ -105,18 +110,16 @@ test.each(["cache unavailable", "locks unavailable", "storage denied"])(
 
 test("losing the outbox alone expires only cursors that depend on a local change", async () => {
   const { writer, author } = await setup();
-  const unrelated = await writer.discover([crypto.randomUUID()], {}).next();
+  const unrelated = await collectDiscovery(writer.discover([crypto.randomUUID()], {}));
   const post = await writer.post(draft(), author);
-  const stream = writer.discover(post.channels, {});
-  expect((await stream.next()).value).toEqual({ object: post });
-  const related = await stream.next();
-  if (!unrelated.done || !related.done) throw new Error("Expected cursors");
+  const related = await collectDiscovery(writer.discover(post.channels, {}));
+  expect(related.entries).toEqual([{ object: post }]);
 
   // Keep the inbox's own history, which a continuation independently needs.
   const other = otherDevice();
-  expect((await other.continueDiscover(unrelated.value.cursor).next()).done).toBe(true);
+  expect((await other.continueDiscover(unrelated.cursor).next()).done).toBe(true);
   await expect(
-    other.continueDiscover(related.value.cursor).next(),
+    other.continueDiscover(related.cursor).next(),
   ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
   await writer.delete(post, author);
 });
@@ -125,16 +128,14 @@ test("after losing all browser storage, a fresh discovery recovers published pos
   const { writer, author } = await setup();
   const post = await writer.post(draft(), author);
   await writer.flush(post.url, author);
-  const stream = writer.discover(post.channels, {});
-  expect((await stream.next()).value).toEqual({ object: post });
-  const end = await stream.next();
-  if (!end.done) throw new Error("Expected a cursor");
+  const { entries, cursor } = await collectDiscovery(writer.discover(post.channels, {}));
+  expect(entries).toEqual([{ object: post }]);
 
   vi.stubGlobal("caches", undefined);
   const other = createGraffiti();
   // This device has no pending work for the URL.
   await other.flush(post.url, author);
-  await expect(other.continueDiscover(end.value.cursor).next()).rejects.toBeInstanceOf(
+  await expect(other.continueDiscover(cursor).next()).rejects.toBeInstanceOf(
     GraffitiErrorCursorExpired,
   );
   expect(await Array.fromAsync(other.discover(post.channels, {}))).toEqual([
@@ -212,16 +213,14 @@ test("a local post is visible across tabs and can be cancelled without sending i
   const post = await writer.post(draft(), author);
   const other = client();
   expect(await other.get(post, {}, author)).toEqual(post);
-  const stream = writer.discover(post.channels, {}, author);
-  expect(await stream.next()).toMatchObject({ value: { object: post } });
-  const end = await stream.next();
-  if (!end.done) throw new Error("Expected a cursor");
+  const initial = await collectDiscovery(writer.discover(post.channels, {}, author));
+  expect(initial.entries).toEqual([{ object: post }]);
 
   await other.delete(post, author);
   await writer.flush(post.url, author);
   expect(put).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
-  const changes = writer.continueDiscover(end.value.cursor, author);
+  const changes = writer.continueDiscover(initial.cursor, author);
   expect(await Array.fromAsync(changes)).toEqual([{ object: post, tombstone: true }]);
 });
 
@@ -349,20 +348,13 @@ test("if saving upload progress fails, flush rolls back before announcing", asyn
 
 test("a delete in another tab waits for an in-flight post, then removes it", async () => {
   const { writer, author, client } = await setup();
-  const gate = Promise.withResolvers<void>();
-  const started = Promise.withResolvers<void>();
-  const put = writer.buckets.put.bind(writer.buckets);
-  vi.spyOn(writer.buckets, "put").mockImplementationOnce(async (...args) => {
-    started.resolve();
-    await gate.promise;
-    await put(...args);
-  });
+  const upload = pauseUpload(writer);
   const post = await writer.post(draft(), author);
   const other = client();
   const publishing = writer.flush(post.url, author);
-  await started.promise;
+  await upload.started;
   const deleting = other.delete(post, author);
-  gate.resolve();
+  upload.resume();
   await publishing;
   expect(await deleting).toEqual(post);
   await other.flush(post.url, author);
@@ -373,23 +365,16 @@ test("a delete in another tab waits for an in-flight post, then removes it", asy
 
 test("two simultaneous flushes publish once and wait for the bucket", async () => {
   const { author, writer, client } = await setup();
-  const gate = Promise.withResolvers<void>();
-  const started = Promise.withResolvers<void>();
-  const put = writer.buckets.put.bind(writer.buckets);
-  vi.spyOn(writer.buckets, "put").mockImplementationOnce(async (...args) => {
-    started.resolve();
-    await gate.promise;
-    await put(...args);
-  });
+  const upload = pauseUpload(writer);
   const other = client();
   const secondPut = vi.spyOn(other.buckets, "put");
   const send = vi.spyOn(writer.inboxes, "send");
   const post = await writer.post(draft(), author);
   const first = writer.flush(post.url, author);
-  await started.promise;
+  await upload.started;
   const second = other.flush(post.url, author);
   expect(send).not.toHaveBeenCalled();
-  gate.resolve();
+  upload.resume();
   await Promise.all([first, second]);
   expect(secondPut).not.toHaveBeenCalled();
   expect(await createGraffiti().get(post, {}, author)).toEqual(post);
@@ -517,10 +502,8 @@ test("a lost DELETE reply still lets the next tab send a deletion hint", async (
   const reader = otherDevice();
   const post = await reader.post(draft(), author);
   await reader.flush(post.url, author);
-  const feed = reader.discover(post.channels, {});
-  expect(await feed.next()).toMatchObject({ value: { object: { url: post.url } } });
-  const end = await feed.next();
-  if (!end.done) throw new Error("Expected a cursor");
+  const { entries, cursor } = await collectDiscovery(reader.discover(post.channels, {}));
+  expect(entries).toEqual([{ object: post }]);
   const remove = writer.buckets.delete.bind(writer.buckets);
   vi.spyOn(writer.buckets, "delete").mockImplementationOnce(async (...args) => {
     await remove(...args);
@@ -529,7 +512,7 @@ test("a lost DELETE reply still lets the next tab send a deletion hint", async (
   await writer.delete(post, author);
   await waitForRetry(post.url);
   await client().flush(post.url, author);
-  const rows = await Array.fromAsync(reader.continueDiscover(end.value.cursor));
+  const rows = await Array.fromAsync(reader.continueDiscover(cursor));
   expect(rows).toContainEqual({ object: post, tombstone: true });
 });
 
@@ -579,20 +562,17 @@ test("a failed retry leaves a delivered post in discovery", async () => {
   });
   const post = await writer.post(draft(), author);
   await started.promise;
-  const unrelated = await writer.discover([crypto.randomUUID()], {}).next();
-  const feed = writer.discover(post.channels, {});
-  expect(await feed.next()).toMatchObject({ value: { object: post } });
-  const end = await feed.next();
+  const unrelated = await collectDiscovery(writer.discover([crypto.randomUUID()], {}));
+  const feed = await collectDiscovery(writer.discover(post.channels, {}));
   gate.resolve();
-  if (!end.done || !unrelated.done) throw new Error("Expected cursors");
+  expect(feed.entries).toEqual([{ object: post }]);
+  expect(unrelated.entries).toEqual([]);
   await waitForRetry(post.url);
   const next = client();
   vi.spyOn(next.inboxes, "send").mockRejectedValueOnce(new Error("Offline"));
   await expect(next.flush(post.url, author)).rejects.toThrow("Offline");
-  expect(await Array.fromAsync(writer.continueDiscover(end.value.cursor))).toEqual([]);
-  expect((await writer.continueDiscover(unrelated.value.cursor).next()).done).toBe(
-    true,
-  );
+  expect(await Array.fromAsync(writer.continueDiscover(feed.cursor))).toEqual([]);
+  expect(await Array.fromAsync(writer.continueDiscover(unrelated.cursor))).toEqual([]);
   expect(
     await createGraffiti().get(post, {}, { refresh: true, session: author }),
   ).toEqual(post);

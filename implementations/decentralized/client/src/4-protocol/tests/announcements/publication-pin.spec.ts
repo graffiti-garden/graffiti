@@ -14,21 +14,10 @@ const personal = "https://example.test/personal";
 const shared = "https://example.test/shared";
 const bucket = "https://example.test/bucket";
 
-class PublicationGraffiti extends GraffitiDecentralized {
-  get services() {
-    return {
-      inboxes: this.inboxes,
-      buckets: this.buckets,
-      sessions: this.sessions,
-      dids: this.dids,
-    };
-  }
-}
-
 function setup(endpoints = [shared]) {
-  const graffiti = new PublicationGraffiti({ defaultInboxEndpoints: [] });
+  const graffiti = new GraffitiDecentralized({ defaultInboxEndpoints: [] });
   const service = { token: "token" };
-  vi.spyOn(graffiti.services.sessions, "resolveSession").mockReturnValue({
+  vi.spyOn(graffiti.sessions, "resolveSession").mockReturnValue({
     actor,
     personalInbox: { ...service, serviceEndpoint: personal },
     sharedInboxes: endpoints.map((serviceEndpoint) => ({
@@ -43,8 +32,8 @@ function setup(endpoints = [shared]) {
     .mockImplementation(async (endpoint) => endpoint);
   const pin = vi.spyOn(inboxes, "pin").mockResolvedValue();
   const unpin = vi.spyOn(inboxes, "unpin").mockResolvedValue();
-  const put = vi.spyOn(graffiti.services.buckets, "put").mockResolvedValue();
-  const remove = vi.spyOn(graffiti.services.buckets, "delete").mockResolvedValue();
+  const put = vi.spyOn(graffiti.buckets, "put").mockResolvedValue();
+  const remove = vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
   return { graffiti, send, pin, unpin, put, remove };
 }
 
@@ -167,7 +156,7 @@ describe("Publication pins", () => {
   test("without persistent storage, flush can retry missed sends in the same tab", async () => {
     const other = "https://example.test/other";
     const { graffiti, send, pin, put, remove } = setup([shared, other]);
-    vi.spyOn(graffiti.services.buckets, "has").mockResolvedValue(true);
+    vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
     send.mockResolvedValueOnce("personal").mockRejectedValue(new Error("Offline"));
     const post = await graffiti.post({ value: {}, channels: [] }, { actor });
     expect(pin.mock.calls).toEqual([[personal, "personal", "token"]]);
@@ -223,7 +212,7 @@ describe("Publication pins", () => {
     const { graffiti, send, pin } = setup();
     const recipient = "did:web:recipient.test";
     const inbox = "https://recipient.test/inbox";
-    vi.spyOn(graffiti.services.dids, "resolve").mockResolvedValue({
+    vi.spyOn(graffiti.dids, "resolve").mockResolvedValue({
       id: recipient,
       service: [
         {

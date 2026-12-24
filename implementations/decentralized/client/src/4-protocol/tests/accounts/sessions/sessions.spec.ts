@@ -93,17 +93,24 @@ describe("Sessions", () => {
     vi.unstubAllGlobals();
   });
 
+  function observeLogins(sessionEvents: EventTarget) {
+    const events: GraffitiLoginEvent["detail"][] = [];
+    sessionEvents.addEventListener("login", (event) =>
+      events.push((event as GraffitiLoginEvent).detail),
+    );
+    const ready = new Promise<GraffitiSessionInitializedEvent["detail"]>((resolve) =>
+      sessionEvents.addEventListener(
+        "initialized",
+        (event) => resolve((event as GraffitiSessionInitializedEvent).detail),
+        { once: true },
+      ),
+    );
+    return { events, ready };
+  }
+
   class Probe extends GraffitiDecentralized {
+    readonly logins = observeLogins(this.sessionEvents);
     shown: { attempt: LoginAttempt; handle?: string }[] = [];
-    get manager() {
-      return this.sessions;
-    }
-    get didService() {
-      return this.dids;
-    }
-    get bucketService() {
-      return this.buckets;
-    }
     constructor() {
       super();
       this.loginUI.prompt = async (attempt, handle) => {
@@ -114,24 +121,15 @@ describe("Sessions", () => {
 
   it("rejects an overlapping login without replacing the first attempt", async () => {
     const graffiti = new Probe();
-    let release!: () => void;
-    const waiting = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    vi.spyOn(graffiti.handles, "actorToHandle").mockImplementation(async () => {
-      await waiting;
-      return "alice";
-    });
-    const events: GraffitiLoginEvent["detail"][] = [];
-    graffiti.sessionEvents.addEventListener("login", (event) =>
-      events.push((event as GraffitiLoginEvent).detail),
-    );
+    const handle = Promise.withResolvers<string>();
+    vi.spyOn(graffiti.handles, "actorToHandle").mockReturnValue(handle.promise);
+    const { events } = graffiti.logins;
     const first = graffiti.login({
       actor: "did:example:alice",
       state: "first",
     });
     await graffiti.login({ state: "second" });
-    release();
+    handle.resolve("alice");
     await first;
     expect(events).toEqual([{ error: expect.any(Error), state: "second" }]);
     expect(graffiti.shown.map(({ attempt }) => attempt.state)).toEqual(["first"]);
@@ -145,14 +143,11 @@ describe("Sessions", () => {
   it("keeps the request through a recoverable failure and does not close on restoration", async () => {
     const graffiti = new Probe();
     vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
-    vi.spyOn(graffiti.didService, "resolve").mockRejectedValue(new Error("Try again"));
+    vi.spyOn(graffiti.dids, "resolve").mockRejectedValue(new Error("Try again"));
     await graffiti.login({ state: "retry" });
-    const attempt = graffiti.manager.loginAttempts.current!;
-    const events: GraffitiLoginEvent["detail"][] = [];
-    graffiti.sessionEvents.addEventListener("login", (event) =>
-      events.push((event as GraffitiLoginEvent).detail),
-    );
-    await graffiti.manager.login("did:example:alice", attempt);
+    const attempt = graffiti.sessions.loginAttempts.current!;
+    const { events } = graffiti.logins;
+    await graffiti.sessions.login("did:example:alice", attempt);
     await vi.waitFor(() => expect(graffiti.shown).toHaveLength(2));
     expect(graffiti.shown[1].attempt).toBe(attempt);
     expect(events).toEqual([]);
@@ -162,7 +157,7 @@ describe("Sessions", () => {
       }),
     );
     expect(mocks.close).not.toHaveBeenCalled();
-    graffiti.manager.loginAttempts.finish(attempt, {
+    graffiti.sessions.loginAttempts.finish(attempt, {
       session: { actor: "did:example:alice" },
     });
     expect(events.at(-1)).toEqual({
@@ -174,20 +169,14 @@ describe("Sessions", () => {
 
   it("does not reopen a cancelled attempt after actor resolution finishes", async () => {
     const graffiti = new Probe();
-    let release!: () => void;
-    const waiting = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    vi.spyOn(graffiti.handles, "actorToHandle").mockImplementation(async () => {
-      await waiting;
-      return "alice";
-    });
+    const handle = Promise.withResolvers<string>();
+    vi.spyOn(graffiti.handles, "actorToHandle").mockReturnValue(handle.promise);
     const login = graffiti.login({
       actor: "did:example:alice",
       state: "cancel",
     });
     mocks.cancel!();
-    release();
+    handle.resolve("alice");
     await login;
     expect(graffiti.shown).toEqual([]);
   });
@@ -254,25 +243,12 @@ describe("Sessions", () => {
       },
       inboxes,
     });
-    const events: GraffitiLoginEvent["detail"][] = [];
-    sessions.sessionEvents.addEventListener("login", (event) =>
-      events.push((event as GraffitiLoginEvent).detail),
-    );
-    const ready = new Promise<GraffitiSessionInitializedEvent["detail"]>((resolve) =>
-      sessions.sessionEvents.addEventListener(
-        "initialized",
-        (event) => resolve((event as GraffitiSessionInitializedEvent).detail),
-        { once: true },
-      ),
-    );
+    const { events, ready } = observeLogins(sessions.sessionEvents);
     return { sessions, authorizationIssuers, accountProviders, events, ready };
   }
 
   it("restores sessions when redirect storage is unavailable", async () => {
-    const first = sessionFixture();
-    await first.ready;
-    const attempt = first.sessions.loginAttempts.begin("login");
-    await first.sessions.login("did:example:alice", attempt);
+    await savedLogin();
     // Ordinary restoration must not depend on either pending-login store.
     for (const name of ["sessionStorage", "localStorage"]) {
       Object.defineProperty(window, name, {
@@ -284,17 +260,10 @@ describe("Sessions", () => {
     }
     const graffiti = new Probe();
     vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
-    const events: GraffitiLoginEvent["detail"][] = [];
-    graffiti.sessionEvents.addEventListener("login", (event) =>
-      events.push((event as GraffitiLoginEvent).detail),
-    );
-    await new Promise<void>((resolve) =>
-      graffiti.sessionEvents.addEventListener("initialized", () => resolve(), {
-        once: true,
-      }),
-    );
+    const { events } = graffiti.logins;
+    await graffiti.logins.ready;
     expect(events).toEqual([{ session: { actor: "did:example:alice" } }]);
-    expect(graffiti.manager.loginAttempts.current).toBeUndefined();
+    expect(graffiti.sessions.loginAttempts.current).toBeUndefined();
     expect(window.history.replaceState).not.toHaveBeenCalled();
   });
 
@@ -427,13 +396,9 @@ describe("Sessions", () => {
     await savedLogin();
     const graffiti = new Probe();
     vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
-    await new Promise<void>((resolve) =>
-      graffiti.sessionEvents.addEventListener("initialized", () => resolve(), {
-        once: true,
-      }),
-    );
+    await graffiti.logins.ready;
     const put = vi
-      .spyOn(graffiti.bucketService, "put")
+      .spyOn(graffiti.buckets, "put")
       .mockRejectedValue(new Error("Should not reach the server"));
     const logout = vi.fn();
     graffiti.sessionEvents.addEventListener("logout", logout);
@@ -509,16 +474,12 @@ describe("Sessions", () => {
       mocks.cookies.clear();
       const graffiti = new Probe();
       vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
-      await new Promise<void>((resolve) =>
-        graffiti.sessionEvents.addEventListener("initialized", () => resolve(), {
-          once: true,
-        }),
-      );
+      await graffiti.logins.ready;
       const failure = unauthorized
         ? new GraffitiErrorUnauthorized("Revoked")
         : new Error("Offline");
-      vi.spyOn(graffiti.bucketService, "put").mockRejectedValue(failure);
-      vi.spyOn(graffiti.bucketService, "delete").mockResolvedValue();
+      vi.spyOn(graffiti.buckets, "put").mockRejectedValue(failure);
+      vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
       const revoke = vi.spyOn(graffiti.authorizationIssuers, "revoke");
       const logout = vi.fn();
       graffiti.sessionEvents.addEventListener("logout", logout);
@@ -546,11 +507,7 @@ describe("Sessions", () => {
       await savedLogin();
       const graffiti = new Probe();
       vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
-      await new Promise<void>((resolve) =>
-        graffiti.sessionEvents.addEventListener("initialized", () => resolve(), {
-          once: true,
-        }),
-      );
+      await graffiti.logins.ready;
       const failure = new GraffitiErrorUnauthorized("Expired token");
       vi.spyOn(graffiti.inboxes, "query").mockImplementation(() => {
         throw failure;
@@ -577,11 +534,7 @@ describe("Sessions", () => {
     await savedLogin();
     const graffiti = new Probe();
     vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
-    await new Promise<void>((resolve) =>
-      graffiti.sessionEvents.addEventListener("initialized", () => resolve(), {
-        once: true,
-      }),
-    );
+    await graffiti.logins.ready;
     const failure = new GraffitiErrorUnauthorized("Expired token");
     vi.spyOn(graffiti.inboxes, "query").mockImplementation(() => {
       throw failure;
@@ -655,7 +608,7 @@ describe("Sessions", () => {
     expect(restored.events).toEqual([{ session: { actor: "did:example:alice" } }]);
   });
 
-  it("resumes the second issuer with the first issuer's grant intact", async () => {
+  async function loginWithTwoIssuers() {
     const first = sessionFixture(undefined, "oauth2:https://inboxes.example");
     await first.ready;
     first.authorizationIssuers.authorize
@@ -664,8 +617,14 @@ describe("Sessions", () => {
         redirect: new URL("https://inboxes.example/authorize"),
         requestId: "inbox-return",
       });
+    const attempt = first.sessions.loginAttempts.begin("two-grants");
+    await first.sessions.login("did:example:alice", attempt);
+    return { ...first, attempt };
+  }
+
+  it("resumes the second issuer with the first issuer's grant intact", async () => {
     const actor = "did:example:alice";
-    await first.sessions.login(actor, first.sessions.loginAttempts.begin("two-grants"));
+    const first = await loginWithTwoIssuers();
     const [bucket, inboxes] = first.authorizationIssuers.authorize.mock.calls;
     expect(bucket).toEqual([
       "oauth2:https://provider.example",
@@ -686,7 +645,7 @@ describe("Sessions", () => {
     expect(resumed.authorizationIssuers.revoke).not.toHaveBeenCalled();
 
     // Going back to the original tab cannot revoke the completed session.
-    first.sessions.loginAttempts.finish(first.sessions.loginAttempts.current!, {
+    first.sessions.loginAttempts.finish(first.attempt, {
       error: new Error("Cancelled"),
     });
     expect(first.authorizationIssuers.revoke).not.toHaveBeenCalled();
@@ -695,19 +654,10 @@ describe("Sessions", () => {
   it.each(["cancel", "denied", "retry"])(
     "revokes the first grant when the second authorization fails (%s)",
     async (action) => {
-      const first = sessionFixture(undefined, "oauth2:https://inboxes.example");
-      await first.ready;
-      first.authorizationIssuers.authorize
-        .mockResolvedValueOnce({ token: "bucket-token" })
-        .mockResolvedValueOnce({
-          redirect: new URL("https://inboxes.example/authorize"),
-          requestId: "inbox-return",
-        });
-      const attempt = first.sessions.loginAttempts.begin("two-grants");
-      await first.sessions.login("did:example:alice", attempt);
+      const first = await loginWithTwoIssuers();
       const error = new Error("Cancelled");
       if (action === "cancel") {
-        first.sessions.loginAttempts.finish(attempt, { error });
+        first.sessions.loginAttempts.finish(first.attempt, { error });
         expect(first.authorizationIssuers.revoke).toHaveBeenCalledExactlyOnceWith(
           "oauth2:https://provider.example",
           "bucket-token",

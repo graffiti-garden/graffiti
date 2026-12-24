@@ -228,63 +228,29 @@ describe("record preparation and announcement verification", async () => {
     );
   });
 
-  test("incorrect bytes", async () => {
-    const wrongRecordBytes = randomBytes();
-    const correctContentAddress = objectUrls.decode(object.url).contentAddress;
-    const correctContentAddressBytes = await strings.decode(correctContentAddress);
-    const contentAddresses = new ContentAddresses();
-    const contentAddressMethod = await contentAddresses.getMethod(
-      correctContentAddressBytes,
+  test.each([
+    ["invalid bytes", () => randomBytes()],
+    [
+      "an inbox payload instead of a storage record",
+      () => inboxPayloads.encode(encodingMethods.inboxPayload, {
+        objectUrl: object.url,
+        storageReference,
+      }),
+    ],
+  ] as const)("rejects %s with a valid content address", async (_, encode) => {
+    const bytes = encode();
+    const address = await new ContentAddresses().register(
+      primitiveMethods.contentAddress,
+      bytes,
     );
-    const wrongContentAddressBytes = await contentAddresses.register(
-      contentAddressMethod,
-      wrongRecordBytes,
+    const objectUrl = objectUrls.encode(
+      actor,
+      await strings.encode(encodingMethods.string, address),
     );
-    const wrongContentAddress = await strings.encode(
-      encodingMethods.string,
-      wrongContentAddressBytes,
-    );
-    const wrongObjectUrl = objectUrls.encode(actor, wrongContentAddress);
-
     await expect(
       verify(
-        {
-          objectUrl: wrongObjectUrl,
-          storageReference: { ...storageReference, size: wrongRecordBytes.byteLength },
-        },
-        wrongRecordBytes,
-      ),
-    ).rejects.toBeInstanceOf(InvalidAnnouncement);
-  });
-
-  test("incorrect format", async () => {
-    // These bytes have a valid encoding and address, but do not describe a storage record.
-    const wrongRecordBytes = inboxPayloads.encode(encodingMethods.inboxPayload, {
-      objectUrl: object.url,
-      storageReference,
-    });
-    const correctContentAddress = objectUrls.decode(object.url).contentAddress;
-    const correctContentAddressBytes = await strings.decode(correctContentAddress);
-    const contentAddresses = new ContentAddresses();
-    const contentAddressMethod = await contentAddresses.getMethod(
-      correctContentAddressBytes,
-    );
-    const wrongContentAddressBytes = await contentAddresses.register(
-      contentAddressMethod,
-      wrongRecordBytes,
-    );
-    const wrongContentAddress = await strings.encode(
-      encodingMethods.string,
-      wrongContentAddressBytes,
-    );
-    const wrongObjectUrl = objectUrls.encode(actor, wrongContentAddress);
-    await expect(
-      verify(
-        {
-          objectUrl: wrongObjectUrl,
-          storageReference: { ...storageReference, size: wrongRecordBytes.byteLength },
-        },
-        wrongRecordBytes,
+        { objectUrl, storageReference: { ...storageReference, size: bytes.length } },
+        bytes,
       ),
     ).rejects.toBeInstanceOf(InvalidAnnouncement);
   });

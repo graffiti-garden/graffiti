@@ -94,9 +94,7 @@ test("get needs the inbox to supply a usable announcement even when it knows the
     if (key === "other") return recordBytes;
     throw new GraffitiErrorNotFound();
   });
-  graffiti.inboxes.query.mockReturnValueOnce(
-    inboxStream([{ ...message, messageId: "duplicate" }, other]),
-  );
+  graffiti.nextPage([{ ...message, messageId: "duplicate" }, other]);
   // If the old key disappears first and its bytes aren't cached, we
   // cannot reconstruct a tombstone. A restart must find the replacement.
   let moved: typeof initial;
@@ -178,7 +176,7 @@ test.each([false, true])(
         size: recordBytes.length,
       }),
     };
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([replacement]));
+    graffiti.nextPage([replacement]);
     const moved = await collectDiscovery(
       graffiti.continueDiscover(first.cursor, large),
     );
@@ -190,7 +188,7 @@ test.each([false, true])(
     const has = vi
       .spyOn(graffiti.buckets, "has")
       .mockImplementation(async (_, key) => key === "new");
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
+    graffiti.nextPage([hint]);
     const next = await collectDiscovery(graffiti.continueDiscover(moved.cursor, large));
     expect(next.entries).toEqual([]);
     expect(has).toHaveBeenCalledExactlyOnceWith(bucketEndpoint, "new");
@@ -240,7 +238,7 @@ test("a repeated announcement cannot restore a missing record from cached bytes"
 test("a false deletion hint needs no download of a large value", async () => {
   const { graffiti, hint, read } = await setup();
   const initial = await collectDiscovery(graffiti.discover([channel], {}, large));
-  graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
+  graffiti.nextPage([hint]);
   const has = vi.spyOn(graffiti.buckets, "has").mockResolvedValue(true);
   read.mockClear();
   const next = await collectDiscovery(graffiti.continueDiscover(initial.cursor, large));
@@ -277,7 +275,7 @@ test.each(["available", "evicted", "replaced"])(
     const initial = await collectDiscovery(graffiti.discover([channel], {}, large));
     const visible = { ...object, channels: [channel] };
     expect(initial.entries).toEqual([{ object: visible }]);
-    graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
+    graffiti.nextPage([hint]);
     read.mockImplementation(async (_, __, options) => {
       if (options?.refresh === false) {
         if (status === "available") return recordBytes;
@@ -303,7 +301,7 @@ test.each(["available", "evicted", "replaced"])(
 test("a deletion can retract a large object delivered earlier in the same scan", async () => {
   const { graffiti, object, recordBytes, message, hint, read } = await setup();
   await collectDiscovery(graffiti.discover([channel], {}, large));
-  graffiti.inboxes.query.mockReturnValueOnce(inboxStream([message, hint]));
+  graffiti.nextPage([message, hint]);
   vi.spyOn(graffiti.buckets, "has").mockResolvedValue(false);
   read.mockResolvedValue(recordBytes);
   const { entries } = await collectDiscovery(graffiti.discover([channel], {}, large));
@@ -331,7 +329,7 @@ test("independent bucket reads work without caching or request sharing", async (
   expect(ordinary).toEqual({ ...object, channels: [] });
   expect(refreshed).toEqual(ordinary);
   live = false;
-  graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
+  graffiti.nextPage([hint]);
   await expect(
     collectDiscovery(graffiti.continueDiscover(initial.cursor, large)),
   ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
@@ -341,7 +339,7 @@ test("eviction alone does not expire discovery on a false hint or an outage", as
   const { graffiti, recordBytes, hint, read } = await setup();
   const initial = await collectDiscovery(graffiti.discover([channel], {}, large));
   const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
-  graffiti.inboxes.query.mockReturnValueOnce(inboxStream([hint]));
+  graffiti.nextPage([hint]);
   read.mockRejectedValue(new TypeError("Offline"));
   const waiting = await collectDiscovery(
     graffiti.continueDiscover(initial.cursor, large),

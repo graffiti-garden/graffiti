@@ -12,6 +12,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { mockCacheStorage } from "./cache/mock-cache-storage.js";
 import {
   ValidationGraffiti,
+  publishedPost,
   actor,
   bucketEndpoint,
   channel,
@@ -40,7 +41,7 @@ async function referenceOnlyInbox(size?: number) {
     }),
   };
   serveMessages(graffiti, [message]);
-  const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(bytes);
+  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
   return { graffiti, object, bytes, read };
 }
 
@@ -59,7 +60,7 @@ test("uses the payload URL and verified bucket value even when the inbox indexes
   };
   const second = { ...stale, messageId: "second-announcement" };
   serveMessages(graffiti, [stale, second]);
-  const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(bytes);
+  const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
   const schema = {
     properties: { value: { properties: { text: { const: "original" } } } },
   } as const;
@@ -69,7 +70,7 @@ test("uses the payload URL and verified bucket value even when the inbox indexes
 
   // A change to the discarded index value does not invalidate the cached reference.
   stale.index.value = { text: "another stale value" };
-  graffiti.inboxes.query.mockReturnValueOnce(inboxStream([stale]));
+  graffiti.nextPage([stale]);
   expect((await discover()).entries).toEqual([{ object }]);
   await expect(graffiti.get<{}>(object.url, {})).resolves.toEqual({
     ...object,
@@ -83,10 +84,9 @@ test("get searches the current inboxes by URL and can reuse the verified bucket 
   const graffiti = new ValidationGraffiti();
   const { object, message, bytes } = await graffiti.announcement("shared");
   const viewer = { actor: "did:web:bob.test" };
-  mockSession(graffiti);
-  const session = graffiti.sessions.resolveSession(viewer);
   const shared = "https://example.test/shared";
-  session.sharedInboxes.push({ ...session.personalInbox, serviceEndpoint: shared });
+  mockSession(graffiti, [shared]);
+  const session = graffiti.sessions.resolveSession(viewer);
   serveMessages(graffiti, []);
   graffiti.inboxes.query.mockImplementation((endpoint) =>
     inboxStream(endpoint === shared ? [message] : []),
@@ -138,11 +138,8 @@ test("get searches the current inboxes by URL and can reuse the verified bucket 
 });
 
 test("the public API keeps the reader of a cached get when the caller mutates its session", async () => {
-  const graffiti = new ValidationGraffiti();
-  const { object, message, bytes } = await graffiti.announcement("post");
+  const { graffiti, object } = await publishedPost("post");
   mockSession(graffiti);
-  serveMessages(graffiti, [message]);
-  mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
   const viewer = { actor: "did:web:bob.test" };
   const client = new GraffitiRuntimeTypes(graffiti);
   await client.get(object.url, {}, viewer);
@@ -212,16 +209,8 @@ test.each(["get", "delete"])("%s when the next inbox page fails", async (operati
 });
 
 test("an available shared copy cannot hide a revoked session on refresh", async () => {
-  const graffiti = new ValidationGraffiti();
-  const { object, message, bytes } = await graffiti.announcement("public");
-  const forget = mockSession(graffiti);
-  const session = graffiti.sessions.resolveSession({ actor });
-  session.sharedInboxes.push({
-    ...session.personalInbox,
-    serviceEndpoint: "https://example.test/shared",
-  });
-  serveMessages(graffiti, [message]);
-  mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
+  const { graffiti, object } = await publishedPost("public");
+  const forget = mockSession(graffiti, ["https://example.test/shared"]);
   const expired = new GraffitiErrorUnauthorized("Expired token");
   graffiti.inboxes.query.mockImplementationOnce(() => {
     throw expired;
@@ -317,12 +306,7 @@ test.each([false, true])(
       "party",
     ]);
     serveMessages(graffiti, [message]);
-    mockSession(graffiti);
-    const session = graffiti.sessions.resolveSession({ actor });
-    session.sharedInboxes.push({
-      ...session.personalInbox,
-      serviceEndpoint: "https://example.test/shared",
-    });
+    mockSession(graffiti, ["https://example.test/shared"]);
     const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     if (cached) await graffiti.get(object.url, {}, { actor });
     // The inbox service deduplicates requests across get and discovery.
@@ -373,12 +357,7 @@ test.each(["shared first", "personal first", "shared only", "complete shared onl
       ),
     };
     serveMessages(graffiti, []);
-    mockSession(graffiti);
-    const session = graffiti.sessions.resolveSession({ actor });
-    session.sharedInboxes.push({
-      ...session.personalInbox,
-      serviceEndpoint: "https://example.test/shared",
-    });
+    mockSession(graffiti, ["https://example.test/shared"]);
     mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     const faster = Promise.withResolvers<void>();
     graffiti.inboxes.query.mockImplementation(async function* (endpoint) {
@@ -537,7 +516,7 @@ test("accepts channel matches in a different order with duplicates removed", asy
     size: bytes.byteLength,
   });
   serveMessages(graffiti, [message]);
-  mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(bytes);
+  mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
   vi.spyOn(ChannelAttestations.prototype, "match").mockImplementation(
     async (_mask, _actor, candidates) => ({
       channels: attested.filter((channel) => candidates.includes(channel)),
@@ -796,11 +775,9 @@ test("a partial copy alone cannot produce a partial author tombstone", async () 
   expect(initial.entries).toEqual([
     { error: expect.any(Error), origin: inboxEndpoint },
   ]);
-  graffiti.inboxes.query.mockReturnValueOnce(
-    inboxStream([
-      { messageId: "hint", pinnedByMe: false, payload: inboxPayload(object) },
-    ]),
-  );
+  graffiti.nextPage([
+    { messageId: "hint", pinnedByMe: false, payload: inboxPayload(object) },
+  ]);
   read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
   const next = await collectDiscovery(
     graffiti.continueDiscover(initial.cursor, { actor }),

@@ -14,6 +14,7 @@ import {
 import {
   inboxPayload,
   ValidationGraffiti,
+  publishedPost,
   serveMessages,
   inboxStream,
   collectDiscovery,
@@ -153,16 +154,13 @@ describe("Deleted announcement cleanup", () => {
   });
 
   test("a stalled shared lookup cannot delay deletion or prevent cleanup elsewhere", async () => {
-    const graffiti = new ValidationGraffiti();
-    const { object, message, bytes } = await graffiti.announcement("post");
+    const { graffiti, object, message } = await publishedPost("post");
     mockSession(graffiti);
     const owner = graffiti.sessions.resolveSession({ actor });
     const slow = "https://example.test/slow";
     const other = "https://example.test/other";
     for (const serviceEndpoint of [slow, other])
       owner.sharedInboxes.push({ ...owner.personalInbox, serviceEndpoint });
-    serveMessages(graffiti, [message]);
-    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     vi.spyOn(graffiti.buckets, "delete").mockResolvedValue();
     const send = vi.spyOn(graffiti.inboxes, "send").mockResolvedValue("hint");
     const wait = Promise.withResolvers<void>();
@@ -198,7 +196,7 @@ describe("Deleted announcement cleanup", () => {
     original.message.pinnedByMe = true;
     serveMessages(graffiti, [original.message]);
     mockSession(graffiti);
-    const read = mockBucketDownloads(graffiti.services.buckets).mockRejectedValue(
+    const read = mockBucketDownloads(graffiti.buckets).mockRejectedValue(
       new GraffitiErrorNotFound("Gone"),
     );
     const missing = await collectDiscovery(graffiti.discover([channel], {}, { actor }));
@@ -231,10 +229,10 @@ describe("Deleted announcement cleanup", () => {
       if (mode === "invalid") original.bytes[original.bytes.length - 1] ^= 1;
       serveMessages(graffiti, [original.message]);
       if (mode !== "anonymous") mockSession(graffiti);
-      const read = mockBucketDownloads(graffiti.services.buckets);
+      const read = mockBucketDownloads(graffiti.buckets);
       if (mode === "invalid") read.mockResolvedValue(original.bytes);
       else read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
-      const unpin = vi.spyOn(graffiti.inboxService, "unpin").mockResolvedValue();
+      const unpin = vi.spyOn(graffiti.inboxes, "unpin").mockResolvedValue();
       const result = await collectDiscovery(
         graffiti.discover([channel], {}, mode === "anonymous" ? undefined : { actor }),
       );
@@ -247,13 +245,8 @@ describe("Deleted announcement cleanup", () => {
 
   test("delivers deletion despite a failed unpin without scheduling cleanup retries", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
-    const graffiti = new ValidationGraffiti();
-    const original = await graffiti.announcement("original");
-    serveMessages(graffiti, [original.message]);
+    const { graffiti, object, message, read } = await publishedPost("original");
     mockSession(graffiti);
-    const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(
-      original.bytes,
-    );
     const unpin = graffiti.inboxes.unpin.mockImplementation(
       InboxService.prototype.unpin,
     );
@@ -261,24 +254,22 @@ describe("Deleted announcement cleanup", () => {
       new Error("Could not record cleanup"),
     );
     const first = await collectDiscovery(graffiti.discover([channel], {}, { actor }));
-    graffiti.inboxes.query.mockReturnValueOnce(
-      inboxStream([
-        {
-          messageId: "hint",
-          pinnedByMe: false,
-          payload: inboxPayload(original.object),
-        },
-      ]),
-    );
+    graffiti.nextPage([
+      {
+        messageId: "hint",
+        pinnedByMe: false,
+        payload: inboxPayload(object),
+      },
+    ]);
     read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
     const deleted = await collectDiscovery(
       graffiti.continueDiscover(first.cursor, { actor }),
     );
-    expect(deleted.entries).toEqual([{ tombstone: true, object: original.object }]);
+    expect(deleted.entries).toEqual([{ tombstone: true, object }]);
     expect(JSON.parse(deleted.cursor).deletionHints).toEqual([]);
     expect(unpin).toHaveBeenCalledWith(
       inboxEndpoint,
-      original.message.messageId,
+      message.messageId,
       "session-token",
     );
     clock.mockReturnValue(Date.now() + 1000);
@@ -301,17 +292,14 @@ describe("Deleted announcement cleanup", () => {
     for (const args of unpin.mock.calls)
       expect(args).toEqual([
         inboxEndpoint,
-        original.message.messageId,
+        message.messageId,
         "session-token",
       ]);
   });
 
   test("get keeps the personal message pinned if the inbox refresh finds a replacement key", async () => {
-    const graffiti = new ValidationGraffiti();
-    const { object, message, bytes } = await graffiti.announcement("original");
+    const { graffiti, object, bytes } = await publishedPost("original");
     mockSession(graffiti);
-    serveMessages(graffiti, [message]);
-    mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
     const session = { actor };
     await graffiti.get(object.url, {}, session);
 
@@ -335,8 +323,7 @@ describe("Deleted announcement cleanup", () => {
   test.each(["originals", "hint only"])(
     "a refreshed get releases only the saved personal message after key rotation (%s)",
     async (mode) => {
-      const graffiti = new ValidationGraffiti();
-      const { object, message, bytes } = await graffiti.announcement("original");
+      const { graffiti, object, message, bytes, read } = await publishedPost("original");
       // The same object has copies under several keys.
       const copies = Array.from({ length: 12 }, (_, i) => ({
         ...message,
@@ -346,18 +333,14 @@ describe("Deleted announcement cleanup", () => {
           size: bytes.length,
         }),
       }));
-      serveMessages(graffiti, [message]);
       mockSession(graffiti);
-      const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(bytes);
       await collectDiscovery(graffiti.discover([channel], {}, { actor }));
       graffiti.inboxes.query.mockImplementation(() => inboxStream(copies));
       await collectDiscovery(graffiti.discover([channel], {}, { actor }));
       if (mode === "hint only") {
-        graffiti.inboxes.query.mockReturnValueOnce(
-          inboxStream([
-            { ...message, messageId: "hint", payload: inboxPayload(object) },
-          ]),
-        );
+        graffiti.nextPage([
+          { ...message, messageId: "hint", payload: inboxPayload(object) },
+        ]);
       }
       read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
       const refresh = () =>
@@ -372,22 +355,17 @@ describe("Deleted announcement cleanup", () => {
   );
 
   test("cleans up when a refreshed get first observes a verified deletion", async () => {
-    const graffiti = new ValidationGraffiti();
-    const original = await graffiti.announcement("original");
-    serveMessages(graffiti, [original.message]);
+    const { graffiti, object, message, read } = await publishedPost("original");
     mockSession(graffiti);
-    const read = mockBucketDownloads(graffiti.services.buckets).mockResolvedValue(
-      original.bytes,
-    );
-    const unpin = vi.spyOn(graffiti.inboxService, "unpin").mockResolvedValue();
+    const unpin = vi.spyOn(graffiti.inboxes, "unpin").mockResolvedValue();
     await collectDiscovery(graffiti.discover([channel], {}, { actor }));
     read.mockRejectedValue(new GraffitiErrorNotFound("Gone"));
     await expect(
-      graffiti.get(original.object.url, {}, { session: { actor }, refresh: true }),
+      graffiti.get(object.url, {}, { session: { actor }, refresh: true }),
     ).rejects.toBeInstanceOf(GraffitiErrorNotFound);
     expect(unpin).toHaveBeenCalledWith(
       inboxEndpoint,
-      original.message.messageId,
+      message.messageId,
       "session-token",
     );
   });
