@@ -107,25 +107,35 @@ export class PendingChanges<T> {
           throw error;
         return store.read();
       });
-      sequence = local.sequence;
-      for (const entry of local.entries) {
-        if (
-          !entry.object.channels.some((channel) => query.channels.includes(channel)) ||
-          !isActorAllowedGraffitiObject(entry.object, session)
-        )
-          continue;
-        const object = maskGraffitiObject(entry.object, query.channels, session?.actor);
+      for (const { object: original, state } of local.entries) {
+        if ("channels" in original) {
+          if (!original.channels.some((channel) => query.channels.includes(channel)))
+            continue;
+          // Checking who can read a post only needs its author and allowed list.
+          const post = "value" in original ? original : { ...original, value: {} };
+          if (!isActorAllowedGraffitiObject(post, session)) continue;
+        } else if (states.get(original.url) !== "pending") continue;
+
+        // Without the value we can't check the schema or return a tombstone.
+        // If this happened during the initial search, leave the cursor before
+        // this change so we can expire it on continuation.
+        if (!("value" in original)) {
+          if (!previous) return;
+          throw new GraffitiErrorCursorExpired("Missing deleted object");
+        }
+        const object = maskGraffitiObject(original, query.channels, session?.actor);
         if (!validate(object)) continue;
         if (!(await fitsMaxSize(object, maxSize))) {
           states.delete(object.url);
           continue;
         }
-        const deleted = isDeleted(entry.state);
-        const accepted = accept(object.url, entry.state);
+        const deleted = isDeleted(state);
+        const accepted = accept(object.url, state);
         // Initial discovery hides queued deletions without announcing tombstones.
         if (accepted && !(since === undefined && deleted))
           yield deleted ? { object, tombstone: true as const } : { object };
       }
+      sequence = local.sequence;
     }
     yield* localChanges(store, sequence);
 

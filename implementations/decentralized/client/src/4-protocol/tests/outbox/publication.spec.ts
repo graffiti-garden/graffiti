@@ -225,6 +225,78 @@ test("a local post is visible across tabs and can be cancelled without sending i
   expect(await Array.fromAsync(changes)).toEqual([{ object: post, tombstone: true }]);
 });
 
+test("cancelling a large post expires only cursors that showed it", async () => {
+  const { writer, author, store } = await setup();
+  const other = await writer.post(draft(), author);
+  const photo = await writer.post(
+    { ...draft(), value: { image: new Blob([new Uint8Array(64 * 1024)]) } },
+    author,
+  );
+  const options = { maxSize: Infinity, refresh: false };
+  const seen = writer.discover(photo.channels, {}, options);
+  expect((await seen.next()).value).toMatchObject({ object: { url: photo.url } });
+  const unrelated = await collectDiscovery(writer.discover(other.channels, {}, options));
+  expect(unrelated.entries).toEqual([{ object: other }]);
+
+  // Cancel after discovery returned the photo but before it returned its cursor.
+  const { sequence } = await store.read();
+  await writer.delete(photo, author);
+  const { entries } = await store.read(sequence);
+  expect(entries.map(({ object }) => object)).toEqual([{ url: photo.url }]);
+  const end = await seen.next();
+  if (!end.done) throw new Error("Expected a cursor");
+  await expect(
+    collectDiscovery(writer.continueDiscover(end.value.cursor, options)),
+  ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+  const next = await collectDiscovery(writer.continueDiscover(unrelated.cursor, options));
+  expect(next.entries).toEqual([]);
+
+  await writer.delete(other, author);
+  const cancelled = await collectDiscovery(writer.continueDiscover(next.cursor, options));
+  expect(cancelled.entries).toEqual([{ object: other, tombstone: true }]);
+});
+
+test("a large deletion expires only searches that could have shown the post", async () => {
+  const { writer, author, store } = await setup();
+  const photo = await writer.post(
+    {
+      ...draft(),
+      value: { image: new Blob([new Uint8Array(64 * 1024)]) },
+      allowed: [],
+    },
+    author,
+  );
+  await writer.flush(photo.url, author);
+
+  const options = { session: author, maxSize: Infinity, refresh: false };
+  const seen = await collectDiscovery(writer.discover(photo.channels, {}, options));
+  const unrelated = await collectDiscovery(
+    writer.discover([crypto.randomUUID()], {}, options),
+  );
+  const guest = await collectDiscovery(
+    writer.discover(photo.channels, {}, { maxSize: Infinity }),
+  );
+  expect(seen.entries).toHaveLength(1);
+  expect(guest.entries).toEqual([]);
+
+  const { sequence } = await store.read();
+  await writer.delete(photo, author);
+  await writer.flush(photo.url, author);
+  const { entries } = await store.read(sequence);
+  const { value, ...metadata } = photo;
+  expect(entries.map(({ object }) => object)).toEqual([metadata]);
+
+  await expect(
+    collectDiscovery(writer.continueDiscover(seen.cursor, options)),
+  ).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+  const other = await collectDiscovery(writer.continueDiscover(unrelated.cursor, options));
+  expect(other.entries).toEqual([]);
+  const anonymous = await collectDiscovery(
+    writer.continueDiscover(guest.cursor, { maxSize: Infinity, refresh: false }),
+  );
+  expect(anonymous.entries).toEqual([]);
+});
+
 test("the grace period delays new posts but lets deletions through", async () => {
   const { writer, author } = await setup(60_000);
   const reader = otherDevice();

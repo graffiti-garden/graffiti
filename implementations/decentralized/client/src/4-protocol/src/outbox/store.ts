@@ -4,8 +4,13 @@ import {
   GraffitiErrorNotFound,
   GraffitiErrorTooLarge,
   type GraffitiObjectBase,
+  type GraffitiObjectUrl,
 } from "@graffiti-garden/api";
-import { byteArraysToBlobs, graffitiToCBOR } from "@graffiti-garden/api/utilities";
+import {
+  byteArraysToBlobs,
+  fitsMaxSize,
+  graffitiToCBOR,
+} from "@graffiti-garden/api/utilities";
 import { decode } from "@ipld/dag-cbor";
 import { cacheBatch, createCache } from "../../../0-shared/cache.js";
 import type { Write } from "./types.js";
@@ -31,18 +36,38 @@ export type Pending<T> = Write<T> & {
 // information to report the error when the author calls flush.
 type Failure = { actor: string; failure: "tooLarge" | "deleted" };
 
-type Change = {
-  object: GraffitiObjectBase;
-  state: "pending" | "deleting" | "deleted";
-};
+type Change =
+  | { object: GraffitiObjectBase; state: "pending" }
+  | {
+      object: GraffitiObjectBase | Omit<GraffitiObjectBase, "value"> | GraffitiObjectUrl;
+      state: "deleting" | "deleted";
+    };
 
 // The outbox already has each pending post. Keep its URL in the log so
-// a continuation can find it only while it is still pending. A tombstone
-// needs the original object even after the write has gone away.
-type JournalEntry = (Change | { url: string }) & { sequence: number };
+// a continuation can find it only while it is still pending.
+type JournalEntry = (Change | GraffitiObjectUrl) & { sequence: number };
 
 function localChange(write: Write<unknown>): Change {
   return { object: write.object, state: write.tombstone ? "deleting" : "pending" };
+}
+
+/** Keep the original object for a tombstone up to the default discovery limit. */
+async function deletionChange(
+  object: GraffitiObjectBase,
+  reason: "cancelled" | "deleting" | "deleted",
+): Promise<Change> {
+  const cancelled = reason === "cancelled";
+  const state = cancelled ? "deleted" : reason;
+  if (await fitsMaxSize(object)) return { object, state };
+
+  // For larger objects, keep just enough to tell which cursors to expire.
+  // A cursor remembers the URLs of pending posts it showed.
+  if (cancelled) return { object: { url: object.url }, state };
+
+  // Once a post reaches an inbox, the cursor no longer remembers its URL.
+  // Keep the channels, author and allowed list to tell who could have seen it.
+  const { value, ...metadata } = object;
+  return { object: metadata, state };
 }
 
 // Readers outside the most recent changes can restart discovery.
@@ -141,7 +166,10 @@ export class OutboxStore<T> {
   }
 
   async put(write: Write<T>, gracePeriod: number) {
-    return this.change(localChange(write), async (sequence) => {
+    const change = write.tombstone
+      ? await deletionChange(write.object, "deleting")
+      : localChange(write);
+    return this.change(change, async (sequence) => {
       const record = {
         ...write,
         sequence,
@@ -166,7 +194,12 @@ export class OutboxStore<T> {
 
   /** Retract a cancelled or permanently failed post from local discovery. */
   async cancel({ object }: Write<T>, failure?: Failure["failure"]) {
-    await this.change({ object, state: "deleted" }, () =>
+    // An upload deleted before we finished sending may have reached some inboxes.
+    const change = await deletionChange(
+      object,
+      failure === "deleted" ? "deleted" : "cancelled",
+    );
+    await this.change(change, () =>
       failure
         ? this.writes.set(object.url, { actor: object.actor, failure })
         : this.writes.delete(object.url),
@@ -211,7 +244,9 @@ export class OutboxStore<T> {
     for (const entry of entries) {
       if (entry) latest.set(entry.object.url, entry);
     }
-    for (const entry of latest.values()) restoreValue(entry.object);
+    for (const entry of latest.values()) {
+      if ("value" in entry.object) restoreValue(entry.object);
+    }
     return { sequence, entries: [...latest.values()] };
   }
 
