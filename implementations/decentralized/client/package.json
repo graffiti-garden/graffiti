@@ -60,7 +60,7 @@
     "@graffiti-garden/wrapper-runtime-types": "^0.4.0",
     "@ipld/dag-cbor": "^10.0.1",
     "@noble/ed25519": "^3.1.0",
-    "@noble/hashes": "2.4",
+    "@noble/hashes": "2.5",
     "did-resolver": "^5.0.1",
     "js-cookie": "^3.0.8",
     "openid-client": "^6.8.4",
