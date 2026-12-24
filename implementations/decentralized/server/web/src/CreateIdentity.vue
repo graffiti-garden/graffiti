@@ -156,39 +156,27 @@ async function registerAccount(localName: string) {
     const fetchForNewAccount = (path: string, options?: RequestInit) =>
         fetchFromSelf(path, options, false);
 
-    let optionsJSON: any;
-    try {
-        optionsJSON = await fetchForNewAccount("/app/webauthn/register/challenge", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ localName }),
-        });
-    } catch (error: any) {
-        alert(`Failed to register passkey. ${error.message}`);
-        return false;
-    }
+    const optionsJSON = await fetchForNewAccount("/app/webauthn/register/challenge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ localName }),
+    });
 
     let response;
     try {
         response = await startRegistration({ optionsJSON });
     } catch (error) {
-        // Cancelling the prompt leaves the handle field editable.
-        console.error(error);
-        return false;
+        throw new Error(
+            "Could not create a passkey. Select Continue to try again, or start signup in another browser.",
+            { cause: error },
+        );
     }
 
-    let accountId: number;
-    try {
-        const result = await fetchForNewAccount("/app/webauthn/register/verify", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(response),
-        });
-        accountId = result.accountId;
-    } catch (error: any) {
-        alert(`Failed to register passkey. ${error.message}`);
-        return false;
-    }
+    const { accountId } = await fetchForNewAccount("/app/webauthn/register/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(response),
+    });
 
     // The account exists now, even if reloading the account list fails.
     selectAccount(accountId);
@@ -294,7 +282,6 @@ async function createActor() {
             errorString.value = error.message;
             throw error;
         });
-
 }
 </script>
 

@@ -14,14 +14,8 @@ export type { GraffitiLocalOptions };
  * although using it with a remote server will not be secure.
  */
 export class GraffitiLocal extends GraffitiRuntimeTypes {
-  readonly preparePost: GraffitiLocalObjects["preparePost"];
-  readonly postPrepared: GraffitiLocalObjects["postPrepared"];
-
   constructor(options?: GraffitiLocalOptions) {
-    const graffiti = new GraffitiLocal_(options);
-    super(graffiti);
-    this.preparePost = graffiti.preparePost;
-    this.postPrepared = graffiti.postPrepared;
+    super(new GraffitiLocal_(options));
   }
 }
 
@@ -39,8 +33,6 @@ class GraffitiLocal_ implements Graffiti {
 
   protected graffitiLocalObjects: GraffitiLocalObjects;
   post: Graffiti["post"];
-  preparePost: GraffitiLocalObjects["preparePost"];
-  postPrepared: GraffitiLocalObjects["postPrepared"];
   get: Graffiti["get"];
   delete: Graffiti["delete"];
   /** Local writes have reached their storage before their promises resolve. */
@@ -57,12 +49,6 @@ class GraffitiLocal_ implements Graffiti {
   constructor(options?: GraffitiLocalOptions) {
     this.graffitiLocalObjects = new GraffitiLocalObjects(options);
     this.post = this.graffitiLocalObjects.post.bind(this.graffitiLocalObjects);
-    this.preparePost = this.graffitiLocalObjects.preparePost.bind(
-      this.graffitiLocalObjects,
-    );
-    this.postPrepared = this.graffitiLocalObjects.postPrepared.bind(
-      this.graffitiLocalObjects,
-    );
     this.get = this.graffitiLocalObjects.get.bind(this.graffitiLocalObjects);
     this.delete = this.graffitiLocalObjects.delete.bind(
       this.graffitiLocalObjects,
