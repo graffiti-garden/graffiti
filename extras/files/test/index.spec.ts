@@ -136,7 +136,39 @@ test("postFile leaves flushing to the caller", async () => {
   expect(flush).not.toHaveBeenCalled();
 });
 
+const earlyElement = document.createElement("graffiti-file");
+earlyElement.session = alice;
 defineGraffitiFile(graffiti);
+
+test("clearing a session set before registration removes the private file", async () => {
+  const element = earlyElement;
+  element.url = await postFile(graffiti, { file: new Blob(["private"]), allowed: [] }, alice);
+  document.body.append(element);
+  await vi.waitUntil(() => element.querySelector("a"));
+
+  const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
+  element.session = null;
+  expect(element.firstElementChild).toBeNull();
+  await expect(error).resolves.toMatchObject({ detail: expect.any(GraffitiErrorNotFound) });
+  element.remove();
+});
+
+test("an empty accept attribute and an empty list both accept any file", async () => {
+  const element = document.createElement("graffiti-file");
+  element.url = await postFile(graffiti, { file: new Blob(["untyped"]) }, alice);
+  element.setAttribute("accept", "");
+  expect(element.accept).toEqual([]);
+  document.body.append(element);
+  await vi.waitUntil(() => element.querySelector("a"));
+
+  const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
+  element.accept = ["image/png/extra"];
+  await expect(error).resolves.toMatchObject({ detail: expect.any(GraffitiErrorNotAcceptable) });
+
+  element.accept = [];
+  await vi.waitUntil(() => element.querySelector("a"));
+  element.remove();
+});
 
 test("the element reads again when its size limit changes", async () => {
   const element = document.createElement("graffiti-file");
@@ -163,27 +195,33 @@ test("the element forwards attributes and updates a private image in place", asy
   element.maxSize = 1_000_000;
   element.session = bob;
   element.refresh = true;
+  element.id = "photo";
+  element.setAttribute("onclick", "");
+  element.setAttribute("src", "data:,other");
   element.setAttribute("alt", "A tiny square");
   element.setAttribute("width", "100");
   element.setAttribute("fetchpriority", "high");
   element.dataset.credit = "Alice";
   document.body.append(element);
   const image = await vi.waitUntil(() => element.querySelector("img"));
+  expect(image.src).toMatch(/^blob:/);
   await image.decode();
   expect(image.alt).toBe("A tiny square");
   expect(image.width).toBe(100);
   expect(image.getAttribute("fetchpriority")).toBe("high");
   expect(image.dataset.credit).toBe("Alice");
-  for (const name of ["url", "accept", "max-size", "refresh"]) {
+  for (const name of ["url", "accept", "max-size", "refresh", "id", "onclick"]) {
     expect(image.hasAttribute(name)).toBe(false);
   }
 
   const src = image.src;
+  element.setAttribute("srcset", "data:,other");
   element.setAttribute("alt", "");
   element.dataset.credit = "Bob";
   element.removeAttribute("fetchpriority");
   element.setAttribute("aria-details", "description");
   await Promise.resolve();
+  expect(image.hasAttribute("srcset")).toBe(false);
   expect(image.alt).toBe("");
   expect(image.dataset.credit).toBe("Bob");
   expect(image.hasAttribute("fetchpriority")).toBe(false);
@@ -201,10 +239,12 @@ test("an HTML file honors iframe attributes and changing accept removes rejected
   const element = document.createElement("graffiti-file");
   element.url = await postFile(graffiti, { file }, alice);
   element.setAttribute("accept", "image/*, text/html, audio/*");
+  element.setAttribute("srcdoc", "Other content");
   element.setAttribute("title", "Greeting");
   element.setAttribute("sandbox", "allow-scripts");
   document.body.append(element);
   const frame = await vi.waitUntil(() => element.querySelector("iframe"));
+  expect(frame.hasAttribute("srcdoc")).toBe(false);
   expect(frame.title).toBe("Greeting");
   expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
   element.removeAttribute("sandbox");
@@ -216,8 +256,5 @@ test("an HTML file honors iframe attributes and changing accept removes rejected
   expect(await error).toMatchObject({ detail: expect.any(GraffitiErrorNotAcceptable) });
   expect(element.firstElementChild).toBeNull();
 
-  element.accept = [];
-  expect(element.accept).toEqual([]);
-  await vi.waitUntil(() => element.querySelector("iframe"));
   element.remove();
 });

@@ -16,6 +16,8 @@ declare global {
 }
 
 const readAttributes = ["url", "accept", "max-size", "refresh"];
+// The file determines the native element's source and MIME type.
+const fileAttributes = ["src", "srcset", "srcdoc", "href", "data", "type"];
 
 function setAttribute(element: Element, name: string, value?: string | null) {
   if (value == null) element.removeAttribute(name);
@@ -26,7 +28,9 @@ function forwardAttributes(host: HTMLElement, child: HTMLElement) {
   // Removing an override restores the native element's initial value.
   const defaults = new Map(Array.from(child.attributes, attr => [attr.name, attr.value]));
   function forward(name: string) {
-    if (readAttributes.includes(name)) return;
+    if (readAttributes.includes(name) || fileAttributes.includes(name)) return;
+    // Keep IDs unique and avoid handling a bubbling event twice.
+    if (name === "id" || name.startsWith("on")) return;
     const value = host.getAttribute(name) ?? defaults.get(name);
     setAttribute(child, name, value);
     // The muted attribute alone only sets the initial playback state.
@@ -108,7 +112,8 @@ export function defineGraffitiFile(graffiti: Graffiti) {
     }
 
     get accept(): string[] {
-      return this.getAttribute("accept")?.split(",").map(type => type.trim()) ?? [];
+      const accept = this.getAttribute("accept")?.trim();
+      return accept ? accept.split(",").map(type => type.trim()) : [];
     }
     set accept(accept: readonly string[] | string | undefined) {
       if (typeof accept === "string") {
@@ -116,10 +121,22 @@ export function defineGraffitiFile(graffiti: Graffiti) {
         return;
       }
       // MIME parameters don't participate in matching and may contain commas.
-      setAttribute(this, "accept", accept?.length ? accept.map(mimeType).join(",") : undefined);
+      // An invalid pattern mustn't become an empty attribute, which accepts any file.
+      const types = accept?.map(type => mimeType(type) || "invalid");
+      setAttribute(this, "accept", types?.join(",") || undefined);
     }
 
-    connectedCallback() { this.#update(); }
+    connectedCallback() {
+      // Properties set before registration hide the setters above. Reassign
+      // them through the setters so later changes also update the file.
+      for (const name of ["url", "accept", "session", "maxSize", "refresh"] as const) {
+        if (!Object.hasOwn(this, name)) continue;
+        const value = this[name];
+        Reflect.deleteProperty(this, name);
+        Reflect.set(this, name, value);
+      }
+      this.#update();
+    }
     disconnectedCallback() { this.#update(); }
 
     attributeChangedCallback(_name: string, previous: string | null, value: string | null) {

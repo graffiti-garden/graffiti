@@ -75,9 +75,16 @@ Use the URL returned by `postFile` in place of `…`.
 
 The element renders images, audio, video, HTML and PDFs, with a download link
 for other types. It uses `url`, `accept`, `max-size` and `refresh` to read the
-file. All other attributes pass through to the native element. Use `alt=""`
-for a decorative image. HTML files open in an iframe with `sandbox=""` by
-default. Set `sandbox` on `<graffiti-file>` to choose the permissions.
+file. Omit `accept` or use `accept=""` to accept any file.
+
+Other attributes pass through to the native element, with two exceptions.
+The ID and inline event handlers stay on `<graffiti-file>`. The file itself
+determines the source and MIME type, so `src`, `srcset`, `srcdoc`, `href`,
+`data` and `type` stay on `<graffiti-file>` too.
+
+Use `alt=""` for a decorative image. HTML files open in an iframe with
+`sandbox=""` by default. Set `sandbox` on `<graffiti-file>` to choose the
+permissions.
 
 In JavaScript, set `element.url` and, for private files, `element.session`.
 `element.accept` takes the same list of MIME types as `getFile` or a
