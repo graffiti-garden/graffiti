@@ -6,11 +6,7 @@ import {
   type JSONSchema,
 } from "@graffiti-garden/api";
 import { isGraffitiByteString } from "@graffiti-garden/api/utilities";
-import {
-  GraffitiErrorNotAcceptable,
-  isMediaAcceptable,
-  type GraffitiFileAccept,
-} from "./accept.js";
+import { GraffitiErrorNotAcceptable, isMediaAcceptable } from "./accept.js";
 
 export interface GraffitiPostFile {
   file: Blob;
@@ -62,13 +58,14 @@ export async function sizeOfFile(
 export async function getFile(
   graffiti: Graffiti,
   url: string,
-  { types }: GraffitiFileAccept,
+  /** MIME types such as "image/png" or "image/*". Omit or pass [] to accept any file. */
+  types?: readonly string[],
   options?: GraffitiReadOptions | GraffitiSession | null,
 ): Promise<GraffitiFile> {
   const { value, actor, allowed } = await graffiti.get(url, fileSchema, options);
   // Blob normalizes the type, so check the file the caller will actually receive.
   const file = value.file.slice(0, value.file.size, value.type);
-  if (types && !isMediaAcceptable(file.type, types)) {
+  if (!isMediaAcceptable(file.type, types)) {
     throw new GraffitiErrorNotAcceptable(`Unacceptable media type, ${file.type}`);
   }
   return { file, actor, allowed };

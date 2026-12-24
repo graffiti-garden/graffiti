@@ -1,13 +1,13 @@
 import type { Graffiti, GraffitiSession } from "@graffiti-garden/api";
-import { mimeType, type GraffitiFileAccept } from "./accept.js";
+import { mimeType } from "./accept.js";
 import { getFile, type GraffitiFile } from "./files.js";
 
 declare global {
   interface HTMLElementTagNameMap {
     "graffiti-file": HTMLElement & {
       url: string;
-      get accept(): GraffitiFileAccept;
-      set accept(value: GraffitiFileAccept | string);
+      get accept(): string[];
+      set accept(value: readonly string[] | string | undefined);
       session?: GraffitiSession | null;
       maxSize?: number;
       refresh: boolean;
@@ -107,16 +107,16 @@ export function defineGraffitiFile(graffiti: Graffiti) {
       if (this.isConnected) this.#update();
     }
 
-    get accept(): GraffitiFileAccept {
-      return { types: this.getAttribute("accept")?.split(",").map(type => type.trim()) };
+    get accept(): string[] {
+      return this.getAttribute("accept")?.split(",").map(type => type.trim()) ?? [];
     }
-    set accept(accept: GraffitiFileAccept | string) {
+    set accept(accept: readonly string[] | string | undefined) {
       if (typeof accept === "string") {
         this.setAttribute("accept", accept);
         return;
       }
       // MIME parameters don't participate in matching and may contain commas.
-      setAttribute(this, "accept", accept?.types?.map(mimeType).join(","));
+      setAttribute(this, "accept", accept?.length ? accept.map(mimeType).join(",") : undefined);
     }
 
     connectedCallback() { this.#update(); }

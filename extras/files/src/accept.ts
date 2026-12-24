@@ -1,8 +1,3 @@
-export interface GraffitiFileAccept {
-  /** MIME types such as "image/png" or "image/*". Omit to accept any type. */
-  types?: string[];
-}
-
 export class GraffitiErrorNotAcceptable extends Error {
   name = "GraffitiErrorNotAcceptable";
 }
@@ -14,7 +9,8 @@ export function mimeType(type: string) {
   return /^[^/\s,]+\/[^/\s,]+$/.test(name) ? name : "";
 }
 
-export function isMediaAcceptable(type: string, types: string[]): boolean {
+export function isMediaAcceptable(type: string, types: readonly string[] = []): boolean {
+  if (types.length === 0) return true;
   const [group, subtype] = mimeType(type).split("/");
   if (!group) return false;
   return types.some(pattern => {
