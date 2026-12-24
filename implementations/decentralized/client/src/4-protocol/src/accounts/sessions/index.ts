@@ -288,20 +288,28 @@ export class Sessions {
     this.store.forget(actor);
   }
 
-  /** An issuer can revoke a credential between login and an authenticated operation. */
-  forgetIfUnauthorized(error: unknown, session?: GraffitiSession | null) {
-    if (error instanceof GraffitiErrorUnauthorized && session)
-      this.forget(session.actor);
+  /**
+   * Only sign out the login that started the request. The same actor
+   * may have signed in again before we learned their token was revoked.
+   */
+  onUnauthorized(session?: GraffitiSession | null) {
+    const actor = session?.actor;
+    const login = actor && this.store.localLogin(actor);
+    return (error: unknown) => {
+      if (!(error instanceof GraffitiErrorUnauthorized) || !actor) return;
+      if (this.store.localLogin(actor) === login) this.forget(actor);
+    };
   }
 
   async withSessionErrors<T>(
     session: GraffitiSession | null | undefined,
     work: () => Promise<T>,
   ): Promise<T> {
+    const onUnauthorized = this.onUnauthorized(session);
     try {
       return await work();
     } catch (error) {
-      this.forgetIfUnauthorized(error, session);
+      onUnauthorized(error);
       throw error;
     }
   }

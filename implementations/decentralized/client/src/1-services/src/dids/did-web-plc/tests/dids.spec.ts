@@ -118,6 +118,14 @@ describe("DecentralizedIdentifiers", () => {
     expect(lookup).toHaveBeenCalledTimes(3);
   });
 
+  test("releases expired documents even when we never see the author again", async () => {
+    vi.spyOn(Resolver.prototype, "resolve").mockResolvedValue(found);
+    const dids = new DecentralizedIdentifiers();
+    await dids.resolve(did);
+    vi.runAllTimers();
+    expect(dids["resolutions"].size).toBe(0);
+  });
+
   test("a failed refresh never falls back to the expired document", async () => {
     const replacement = {
       id: did,

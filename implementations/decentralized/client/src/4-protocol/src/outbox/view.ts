@@ -97,7 +97,7 @@ export class PendingChanges<T> {
     }
     let sequence = previous?.sequence;
     async function* localChanges(store: OutboxStore<T>, since?: number) {
-      const local = await store.read(since).catch((error) => {
+      const local = await store.read(since, query.channels).catch((error) => {
         // Only readers still waiting for an acknowledgement depend on the
         // local change log. Others can read the current pending writes.
         if (
@@ -105,7 +105,7 @@ export class PendingChanges<T> {
           [...states.values()].some(isPending)
         )
           throw error;
-        return store.read();
+        return store.read(undefined, query.channels);
       });
       for (const { object: original, state } of local.entries) {
         if ("channels" in original) {

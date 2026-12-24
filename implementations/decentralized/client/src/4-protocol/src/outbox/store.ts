@@ -75,6 +75,15 @@ const HISTORY = 1024;
 // Each entry can include a large object. Limit simultaneous reads.
 const BATCH_SIZE = 8;
 
+// Keep a small list of channels with the write so discovery can skip unrelated
+// uploads without decoding their bytes. The header and body are saved together.
+// For long lists we can always check the object itself.
+function writeHeaders(write: Pending<unknown> | Failure) {
+  if ("failure" in write || write.remainingDestinations) return { "X-Channels": "[]" };
+  const channels = encodeURIComponent(JSON.stringify(write.object.channels));
+  if (channels.length <= 4096) return { "X-Channels": channels };
+}
+
 // Restore blobs only in the object. All other data stays opaque.
 function restoreValue(object: GraffitiObjectBase) {
   object.value = byteArraysToBlobs(object.value);
@@ -100,7 +109,10 @@ export class OutboxStore<T> {
     const name = `graffiti-decentralized-outbox-v${OUTBOX_VERSION}`;
     const codec = { encode: graffitiToCBOR, decode };
     const [writes, changes] = await Promise.all([
-      createCache<Pending<T> | Failure>(`${name}:writes`, codec),
+      createCache<Pending<T> | Failure>(`${name}:writes`, {
+        ...codec,
+        headers: writeHeaders,
+      }),
       createCache<JournalEntry | number>(`${name}:changes`, codec),
     ]);
     return new OutboxStore<T>(writes, changes);
@@ -126,11 +138,14 @@ export class OutboxStore<T> {
     return new Set(await this.writes.keys());
   }
 
-  private async mapWrites<R>(select: (write: Pending<T>) => R | undefined) {
+  private async mapWrites<R>(
+    select: (write: Pending<T>) => R | undefined,
+    include?: (headers: Headers) => boolean,
+  ) {
     const values = await cacheBatch(
       await this.writes.keys(),
       async (key) => {
-        const write = await this.writes.get(key);
+        const write = await this.writes.get(key, include);
         if (write && "object" in write) return select(write);
       },
       BATCH_SIZE,
@@ -206,7 +221,13 @@ export class OutboxStore<T> {
     );
   }
 
-  async read(since?: number) {
+  async read(since?: number, channels?: string[]) {
+    const include = (headers: Headers) => {
+      const saved = headers.get("X-Channels");
+      if (!saved || !channels) return true;
+      const indexed: string[] = JSON.parse(decodeURIComponent(saved));
+      return indexed.some((channel) => channels.includes(channel));
+    };
     const changes = this.changes;
     const sequence = await changes.lock(
       async () => ((await changes.get("clock")) as number | undefined) ?? 0,
@@ -219,7 +240,7 @@ export class OutboxStore<T> {
         if (write.remainingDestinations || write.sequence > sequence) return;
         restoreValue(write.object);
         return localChange(write);
-      });
+      }, include);
       return { sequence, entries };
     }
     if (since > sequence || sequence - since > HISTORY)
@@ -233,7 +254,7 @@ export class OutboxStore<T> {
         if ("object" in change) return change;
         // Once the post was delivered, read it from the inbox. A different
         // device may already have deleted it.
-        const write = await this.writes.get(change.url);
+        const write = await this.writes.get(change.url, include);
         if (!write || "failure" in write) return;
         if (write.sequence === version && !write.remainingDestinations)
           return localChange(write);

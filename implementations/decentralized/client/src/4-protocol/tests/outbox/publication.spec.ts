@@ -8,7 +8,7 @@ import {
 import { mockCacheStorage } from "../../../0-shared/tests/mock-cache-storage.js";
 import { decentralizedSharedInbox as shared } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
 import { Protocol } from "../../index.js";
-import { OutboxStore } from "../../src/outbox/store.js";
+import { OUTBOX_VERSION, OutboxStore } from "../../src/outbox/store.js";
 import { collectDiscovery } from "../announcements/discovery-fixture.js";
 import { createGraffiti, useProtocolTestEnvironment } from "../environment.js";
 
@@ -222,6 +222,25 @@ test("a local post is visible across tabs and can be cancelled without sending i
   expect(send).not.toHaveBeenCalled();
   const changes = writer.continueDiscover(initial.cursor, author);
   expect(await Array.fromAsync(changes)).toEqual([{ object: post, tombstone: true }]);
+});
+
+test("discovery skips unrelated uploads without reading their bodies", async () => {
+  const caches = mockCacheStorage();
+  const { writer, author } = await setup();
+  const { match } = caches(`graffiti-decentralized-outbox-v${OUTBOX_VERSION}:writes`);
+  const post = await writer.post(
+    { channels: ["📷\n%"], value: { file: new Blob([new Uint8Array(100_000)]) } },
+    author,
+  );
+  match.mockClear();
+  expect(await Array.fromAsync(writer.discover(["other"], {}))).toEqual([]);
+  expect(match).toHaveBeenCalled();
+  for (const response of await Promise.all(match.mock.results.map((r) => r.value)))
+    expect(response?.bodyUsed).toBe(false);
+
+  const stream = writer.discover(post.channels, {}, { maxSize: Infinity });
+  expect(await Array.fromAsync(stream)).toMatchObject([{ object: { url: post.url } }]);
+  await writer.delete(post, author);
 });
 
 test("cancelling a large post expires only cursors that showed it", async () => {

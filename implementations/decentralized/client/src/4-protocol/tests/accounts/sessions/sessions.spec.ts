@@ -247,6 +247,22 @@ describe("Sessions", () => {
     return { sessions, authorizationIssuers, accountProviders, events, ready };
   }
 
+  it("a delayed failure from an earlier login leaves the new session intact", async () => {
+    const { sessions, ready, authorizationIssuers } = sessionFixture();
+    await ready;
+    const account = { actor: "did:example:alice" };
+    await sessions.login(account.actor);
+    const pending = Promise.withResolvers<void>();
+    const work = sessions.withSessionErrors(account, () => pending.promise);
+    await sessions.logout(account.actor);
+    authorizationIssuers.authorize.mockResolvedValue({ token: "replacement" });
+    await sessions.login(account.actor);
+    expect(sessions.resolveSession(account).storageBucket.token).toBe("replacement");
+    pending.reject(new GraffitiErrorUnauthorized("Old token expired"));
+    await expect(work).rejects.toBeInstanceOf(GraffitiErrorUnauthorized);
+    expect(sessions.resolveSession(account).storageBucket.token).toBe("replacement");
+  });
+
   it("restores sessions when redirect storage is unavailable", async () => {
     await savedLogin();
     // Ordinary restoration must not depend on either pending-login store.

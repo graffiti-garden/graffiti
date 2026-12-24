@@ -107,6 +107,12 @@ export class SessionStore {
     return this.loggedInSessions.find((session) => session.actor === actor);
   }
 
+  // The credentials this instance used, even if another tab has since
+  // written a different token to the shared cookie.
+  localLogin(actor: string) {
+    return (this.browserSessions ?? this.loggedInSessions).find((s) => s.actor === actor);
+  }
+
   private updateSession(session: StoredSession, remove = false) {
     const update = (sessions: StoredSession[]) =>
       remove
@@ -137,11 +143,7 @@ export class SessionStore {
 
   /** Forget a rejected credential locally; the server already considers it invalid. */
   forget(actor: string) {
-    // The rejected request used this instance's credentials, not a newer copy
-    // that another tab may have written in the meantime.
-    const session = (this.browserSessions ?? this.loggedInSessions).find(
-      (s) => s.actor === actor,
-    );
+    const session = this.localLogin(actor);
     if (session) this.remove(session);
     const logoutEvent: GraffitiLogoutEvent = new CustomEvent("logout", {
       detail: { actor },

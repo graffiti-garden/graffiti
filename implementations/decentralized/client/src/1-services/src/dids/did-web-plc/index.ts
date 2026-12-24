@@ -44,18 +44,19 @@ export class DecentralizedIdentifiers implements DIDs {
     // Share the outstanding request. Both lifetimes start when it settles.
     const entry = { result: this.lookup(did), expiresAt: Infinity };
     this.resolutions.set(did, entry);
+    // A burst of messages from an unavailable author needs only one lookup.
+    let ttl = DID_FAILURE_TTL_MS;
     try {
       const document = await entry.result;
-      entry.expiresAt = Date.now() + DID_CACHE_TTL_MS;
+      ttl = DID_CACHE_TTL_MS;
       return document;
-    } catch (error) {
-      // A burst of messages from an unavailable author needs only one lookup.
-      entry.expiresAt = Date.now() + DID_FAILURE_TTL_MS;
-      // Release errors even for DIDs that are never requested again.
+    } finally {
+      // Release entries even for authors we never look up again. If the tab
+      // was asleep, a new lookup may have already replaced this one.
+      entry.expiresAt = Date.now() + ttl;
       setTimeout(() => {
         if (this.resolutions.get(did) === entry) this.resolutions.delete(did);
-      }, DID_FAILURE_TTL_MS).unref?.();
-      throw error;
+      }, ttl).unref?.();
     }
   }
 }

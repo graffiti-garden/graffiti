@@ -176,6 +176,7 @@ export async function createMessageStore() {
         }
       });
     },
+    // Used by tests to simulate eviction of an individual message.
     deleteMessage: (scope: string, messageId: string) =>
       messages.lock(() => messages.delete(messageCacheKey(scope, messageId))),
     getQuery: (key: string) => queries.get(key),

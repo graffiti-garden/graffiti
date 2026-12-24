@@ -7,6 +7,7 @@ export async function createCache<T>(
   codec: {
     encode(value: T): Uint8Array | Promise<Uint8Array>;
     decode(bytes: ArrayBuffer): T;
+    headers?(value: T): Record<string, string> | undefined;
   } = { encode, decode },
 ) {
   let locks: LockManager | undefined;
@@ -34,10 +35,16 @@ export async function createCache<T>(
     async has(key: string): Promise<boolean> {
       return cache ? (await cache.keys(url(key))).length > 0 : memory.has(key);
     },
-    async get(key: string): Promise<T | undefined> {
+    // An optional header check can skip decoding a persisted value. The
+    // in-memory fallback has no headers, so callers still filter the result.
+    async get(
+      key: string,
+      include?: (headers: Headers) => boolean,
+    ): Promise<T | undefined> {
       if (!cache) return structuredClone(memory.get(key));
       const response = await cache.match(url(key));
-      return response ? codec.decode(await response.arrayBuffer()) : undefined;
+      if (!response || (include && !include(response.headers))) return;
+      return codec.decode(await response.arrayBuffer());
     },
     async set(key: string, value: T): Promise<void> {
       if (!cache) {
@@ -48,7 +55,7 @@ export async function createCache<T>(
       await cache.put(
         url(key),
         new Response(bytes as Uint8Array<ArrayBuffer>, {
-          headers: { "Content-Type": "application/cbor" },
+          headers: { "Content-Type": "application/cbor", ...codec.headers?.(value) },
         }),
       );
     },

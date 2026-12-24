@@ -1074,7 +1074,7 @@ export class Protocol implements Graffiti {
 
       // If we are deleting, throw any error we have - we need
       // to learn all the sources to remove them. But if we are
-      // deleting, we can still get an announcement from one inbox
+      // getting, we can still get an announcement from one inbox
       // even if another errors
       if (deleting && firstError) throw firstError;
 
@@ -1391,10 +1391,11 @@ export class Protocol implements Graffiti {
       (hint) => hint.url,  // how to uniquely identify the retry
     );
 
+    const onUnauthorized = this.sessions.onUnauthorized(session);
     // As errors are encountered within the stream, turn them into events
-    // stamped with the offending origin, so as not to disprupt other valid results
+    // stamped with the offending origin, so as not to disrupt other valid results
     const streamError = (origin: string, cause: unknown) => {
-      this.sessions.forgetIfUnauthorized(cause, session);
+      onUnauthorized(cause);
       return {
         error: cause instanceof Error ? cause : new Error(String(cause)),
         origin,

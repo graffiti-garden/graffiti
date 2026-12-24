@@ -108,21 +108,21 @@ describe("Cloudflare pin batching", () => {
     ]);
   });
 
-  test("keeps changes to one ID in order across a delayed failure", async () => {
+  test("the latest pin request wins even while an earlier one is in flight", async () => {
     const { inbox, fetch, requests } = setup();
+    const service = new InboxService(inbox);
     const delayed = Promise.withResolvers<Response>();
     fetch.mockImplementationOnce(() => delayed.promise);
-    const first = expect(inbox.pin(inboxUrl, "a", "token")).rejects.toBeInstanceOf(GraffitiErrorNotFound);
-    const unpin = inbox.unpin(inboxUrl, "a", "token");
-    const repin = inbox.pin(inboxUrl, "a", "token");
-    await inbox.unpin(inboxUrl, "b", "token");
-    expect(requests().map(request => request.ids)).toEqual([["a"], ["b"]]);
-    delayed.resolve(new Response("Message not found", { status: 404 }));
-    await Promise.all([first, unpin, repin]);
-    expect(requests().slice(2).map(({ url, ids }) => [url, ids])).toEqual([
-      [`${inboxUrl}/unpin`, ["a"]],
-      [`${inboxUrl}/pin`, ["a"]],
-    ]);
+    await service.pin(inboxUrl, "a", "token");
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    await service.unpin(inboxUrl, "a", "token");
+    await service.pin(inboxUrl, "a", "token");
+    delayed.resolve(new Response(null, { status: 204 }));
+    await service.pin(inboxUrl, "b", "token");
+    // Once the next batch has gone out, only the final state of "a" matters.
+    await vi.waitFor(() => expect(requests().some((req) => req.ids.includes("b"))).toBe(true));
+    const last = requests().findLast((req) => req.ids.includes("a"));
+    expect(last?.url).toBe(inboxUrl + "/pin");
   });
 
   test("splits by encoded body size and isolates invalid IDs", async () => {

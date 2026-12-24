@@ -75,7 +75,7 @@ export class InboxHistory {
     private readonly openStore: () => Promise<MessageStore> = createMessageStore,
   ) {}
 
-  protected get store() {
+  private get store() {
     this.store_ ??= this.openStore();
     return this.store_;
   }
@@ -89,7 +89,7 @@ export class InboxHistory {
     return (await this.store).getMessage(scope, messageId);
   }
 
-  protected async withQueryLock<T>(
+  private async withQueryLock<T>(
     key: string,
     useLock: boolean,
     work: () => Promise<T>,

@@ -9,7 +9,7 @@ const MAX_BODY_BYTES = 32 * 1024;
 const ENVELOPE_BYTES = encode({ ids: [] }).byteLength;
 
 type Operation = "pin" | "unpin";
-type Request = { resolve: () => void; reject: (reason: unknown) => void };
+type Request = PromiseWithResolvers<void>;
 type Batch = {
   requests: Map<string, Request>;
   bytes: number;
@@ -18,7 +18,6 @@ type Batch = {
 
 export class PinBatches {
   private readonly batches = new Map<string, Batch>();
-  private readonly last = new Map<string, { operation: Operation; promise: Promise<void> }>();
 
   constructor(private readonly timeoutMs: number) {}
 
@@ -26,27 +25,15 @@ export class PinBatches {
     verifyHTTPSEndpoint(endpoint);
     if (typeof id !== "string" || !id) throw new TypeError("An inbox message ID is required");
 
-    // Share repeated requests, but keep pin → unpin → pin in order even if
-    // the first request has already left. Other messages can proceed freely.
-    const key = JSON.stringify([endpoint, token, id]);
-    const previous = this.last.get(key);
-    if (previous?.operation === operation) return previous.promise;
-    const start = () => this.enqueue(operation, endpoint, id, token);
-    const promise = previous ? previous.promise.then(start, start) : start();
-    this.last.set(key, { operation, promise });
-    try {
-      await promise;
-    } finally {
-      if (this.last.get(key)?.promise === promise) this.last.delete(key);
-    }
-  }
-
-  private enqueue(operation: Operation, endpoint: string, id: string, token: string) {
+    // PinQueue serializes changes to the same message. Combine the messages
+    // it gives us into requests of at most 100 IDs and 32 KiB.
     const key = JSON.stringify([endpoint, token, operation]);
     const bytes = encode(id).byteLength;
     if (bytes + ENVELOPE_BYTES > MAX_BODY_BYTES)
       throw new GraffitiErrorTooLarge("Inbox message ID is too large");
     let batch = this.batches.get(key);
+    const repeated = batch?.requests.get(id);
+    if (repeated) return repeated.promise;
     if (batch && batch.bytes + bytes > MAX_BODY_BYTES) {
       void this.flush(key, batch, operation, endpoint, token);
       batch = undefined;
@@ -55,9 +42,8 @@ export class PinBatches {
       batch = { requests: new Map(), bytes: ENVELOPE_BYTES + 1 };
       this.batches.set(key, batch);
     }
-    const pending = new Promise<void>((resolve, reject) => {
-      batch.requests.set(id, { resolve, reject });
-    });
+    const request = Promise.withResolvers<void>();
+    batch.requests.set(id, request);
     batch.bytes += bytes;
     if (batch.requests.size === MAX_IDS || batch.bytes >= MAX_BODY_BYTES) {
       void this.flush(key, batch, operation, endpoint, token);
@@ -66,7 +52,7 @@ export class PinBatches {
       // cross-origin iframes, even for a collection window of just 2 ms.
       batch.timer = setTimeout(() => this.flush(key, batch, operation, endpoint, token), 0);
     }
-    return pending;
+    return request.promise;
   }
 
   private async flush(key: string, batch: Batch, operation: Operation, endpoint: string, token: string) {
