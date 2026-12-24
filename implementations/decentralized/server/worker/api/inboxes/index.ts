@@ -148,6 +148,13 @@ inbox.openapi(sendRoute, async (c) => {
   } catch (e) {
     throw new HTTPException(400, { message: "Invalid message format" });
   }
+  // Older Graffiti clients send an unversioned CBOR map (major type 5).
+  // Only inboxes that served those clients need to reject this prefix.
+  const payload = message.m.m;
+  if (c.env.REJECT_LEGACY_ANNOUNCEMENTS && (payload[0] & 0xe0) === 0xa0) {
+    throw new HTTPException(409, { message: "Update the Graffiti client before posting." });
+  }
+
   // TODO: allow users to assign message IDs in their own inbox for portability.
   const { messageId, created } = await sendMessage(c, inboxId, message.m);
   const output = { id: messageId };

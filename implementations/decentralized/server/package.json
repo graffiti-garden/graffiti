@@ -13,15 +13,15 @@
   },
   "scripts": {
     "dev:web": "vite --config web/vite.config.mts",
-    "dev:api": "mkdir -p web/dist && wrangler dev --config wrangler.toml",
+    "dev:api": "mkdir -p web/dist && wrangler dev --config wrangler.toml --config wrangler.storage.toml",
     "dev": "concurrently --kill-others \"npm run dev:web\" \"npm run dev:api\"",
     "check:web": "vue-tsc --noEmit -p web/tsconfig.json",
     "check:worker": "tsc --noEmit -p worker/tsconfig.json",
     "check": "npm run check:web && npm run check:worker",
     "build:web": "vite build --config web/vite.config.mts",
-    "build:worker": "wrangler deploy --dry-run --config wrangler.toml",
+    "build:worker": "wrangler deploy --dry-run --config wrangler.storage.toml && wrangler deploy --dry-run --config wrangler.toml",
     "build": "npm run build:web && npm run build:worker",
-    "deploy": "npm run build:web && wrangler deploy --config wrangler.toml"
+    "deploy": "npm run build:web && wrangler deploy --config wrangler.storage.toml && wrangler deploy --config wrangler.toml"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",

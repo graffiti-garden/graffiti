@@ -5,5 +5,5 @@
     "skipLibCheck": true,
     "types": ["@cloudflare/workers-types"],
   },
-  "include": ["index.ts", "env.ts", "app", "api", "../shared/"],
+  "include": ["index.ts", "storage.ts", "env.ts", "app", "api", "../shared/"],
 }
