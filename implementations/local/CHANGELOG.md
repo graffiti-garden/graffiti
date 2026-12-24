@@ -1,5 +1,16 @@
 # @graffiti-garden/implementation-local
 
+## 1.9.0
+
+### Minor Changes
+
+- 2a4cc53: Graffiti Local no longer exposes `preparePost` or `postPrepared`. If you used `@graffiti-garden/wrapper-outbox`, remove the wrapper and call `post` directly. The object is saved locally when `post` resolves.
+
+### Patch Changes
+
+- Updated dependencies [4636ee6]
+  - @graffiti-garden/api@1.10.0
+
 ## 1.8.0
 
 ### Minor Changes

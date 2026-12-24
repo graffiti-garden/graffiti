@@ -1,5 +1,13 @@
 # @graffiti-garden/api
 
+## 1.10.0
+
+### Minor Changes
+
+- 4636ee6: If `flush(url, session)` fails, automatic retries stop. Call `flush` again with the same URL to retry the remaining work. Some recipients may already have seen the change, so posting again could create a duplicate.
+  
+  To cancel a pending post, call `delete`. It cleans up any partially completed work where possible.
+
 ## 1.9.0
 
 ### Minor Changes
