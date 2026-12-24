@@ -227,6 +227,10 @@ test("a local post is visible across tabs and can be cancelled without sending i
 test("discovery skips unrelated uploads without reading their bodies", async () => {
   const caches = mockCacheStorage();
   const { writer, author } = await setup();
+  // Restoring a login also reads pending uploads. Finish that before measuring discovery.
+  await new Promise<void>((resolve) =>
+    writer.sessionEvents.addEventListener("initialized", () => resolve(), { once: true }),
+  );
   const { match } = caches(`graffiti-decentralized-outbox-v${OUTBOX_VERSION}:writes`);
   const post = await writer.post(
     { channels: ["📷\n%"], value: { file: new Blob([new Uint8Array(100_000)]) } },

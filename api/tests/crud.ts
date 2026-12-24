@@ -356,7 +356,7 @@ export const graffitiCRUDTests = (
       });
 
       it("can confirm the same post or deletion again", async () => {
-        const post = await graffiti.post(randomPostObject(), session);
+        const post = await graffiti.post<{}>(randomPostObject(), session);
         await graffiti.flush(post.url, session);
         await graffiti.flush(post.url, session);
 
