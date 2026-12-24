@@ -6,34 +6,49 @@ import {
 import { announcementSchema, streamId, type Announcement } from "./schema.js";
 import { receiveStream, type ReceivedStream } from "./receive.js";
 import { poll } from "./poll.js";
-import { maxObjectSize } from "./common.js";
+import { abortable, maxObjectSize } from "./common.js";
 
-export type DiscoverStreamsOptions = GraffitiReadOptions & { signal?: AbortSignal };
 export type StreamResult<Schema extends JSONSchema = {}> = GraffitiObjectStreamError | {
   error?: undefined;
   id: string;
   object: GraffitiObject<Schema>;
 } & ({ tombstone: true } | {
   tombstone?: undefined;
-  receive(options?: { signal?: AbortSignal }): Promise<ReceivedStream>;
+  receive(): ReceivedStream;
 });
 
 /**
  * Continuously discover logical streams, filtering whole objects just like discover.
  * Renewals and object deletion are internal. A tombstone means a stream's lease expired,
  * not that its underlying objects were necessarily deleted from persistent storage.
- * Breaking iteration stops discovery; receivers already created are independent.
+ * Break the loop or call return() to stop discovery, even during a pending read.
+ * Receivers already created are independent.
  */
-export async function* discoverStreams<Schema extends JSONSchema>(
+export function discoverStreams<Schema extends JSONSchema>(
   graffiti: Graffiti, channels: string[], schema: Schema,
-  options?: DiscoverStreamsOptions | GraffitiSession | null,
+  options?: GraffitiReadOptions | GraffitiSession | null,
 ): AsyncGenerator<StreamResult<Schema>, void> {
-  const signal = options && "signal" in options && options.signal || new AbortController().signal;
-  const readOptions = { maxSize: maxObjectSize, ...normalizeGraffitiReadOptions(options) };
-  const validate = await compileGraffitiObjectSchema(schema);
+  const controller = new AbortController();
+  const iterator = discover(graffiti, channels, schema, normalizeGraffitiReadOptions(options), controller.signal);
+  // A native generator queues return() behind next(). Wake that read first,
+  // even if nobody will ever post to this channel.
+  const finish = iterator.return.bind(iterator);
+  iterator.return = value => {
+    controller.abort();
+    return finish(value);
+  };
+  return iterator;
+}
+
+async function* discover<Schema extends JSONSchema>(
+  graffiti: Graffiti, channels: string[], schema: Schema, options: GraffitiReadOptions, signal: AbortSignal,
+): AsyncGenerator<StreamResult<Schema>, void> {
+  const readOptions = { maxSize: maxObjectSize, ...options };
   const sources = new Map<string, { object: GraffitiObject<Schema>; latest: Announcement }>();
   try {
+    const validate = await abortable(compileGraffitiObjectSchema(schema), signal);
     for await (const entry of poll(graffiti, channels, announcementSchema, readOptions, signal)) {
+      signal.throwIfAborted();
       if (entry?.error) yield entry;
       else if (entry && !entry.tombstone && entry.object.value.liveStream.expires > Date.now() && validate(entry.object)) {
         // Deleting an announcement is routine; only its lease controls presence.
@@ -45,9 +60,7 @@ export async function* discoverStreams<Schema extends JSONSchema>(
         } else {
           const source = { object: object as GraffitiObject<Schema>, latest: object };
           sources.set(id, source);
-          yield { id, object: source.object, receive: receiveOptions => receiveStream(graffiti, source.latest, {
-            ...readOptions, signal: receiveOptions?.signal,
-          }) };
+          yield { id, object: source.object, receive: () => receiveStream(graffiti, source.latest, readOptions) };
         }
       }
       // Apply a renewal before expiring its source, including after a busy frame.

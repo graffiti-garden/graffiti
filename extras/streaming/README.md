@@ -1,28 +1,35 @@
 # Graffiti Streaming
 
-Live audio/video through the Graffiti object API. [MoQ](https://moq.dev/) handles capture, codecs and synchronization. Applications receive ordinary `MediaStream`s, suitable for playback, recording or Web Audio.
+Live audio/video through the Graffiti object API. [MoQ](https://moq.dev/) handles capture, codecs and synchronization. Applications receive ordinary `MediaStream`s for playback, recording or Web Audio.
+
+## Publish
+
+`postStream()` returns immediately. You can stop sharing while the encoders are still starting.
 
 ```ts
 import { postStream } from "@graffiti-garden/streaming";
 
 const input = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-const publication = await postStream(
+const publication = postStream(
   graffiti,
   input,
   { channels: ["my-call"], value: { label: "Camera" } },
   session,
 );
-publication.done.catch(showError);
+// Release the camera and microphone even if setup fails.
+publication.done.catch(showError).finally(() => {
+  input.getTracks().forEach(track => track.stop());
+});
 
-// Later, stop sharing and release the camera/microphone.
-await publication.stop();
-input.getTracks().forEach(track => track.stop());
+stopButton.onclick = () => publication.stop();
 ```
 
-On another device, discover streams continuously. The schema filters the whole object and infers the application metadata's type:
+## Discover and receive
+
+Discovery runs continuously. The schema filters the whole Graffiti object and infers the type of its metadata. Each call to `receive()` immediately gives you a receiver. Await `receiver.stream` for the native media tracks.
 
 ```ts
-import { discoverStreams } from "@graffiti-garden/streaming";
+import { discoverStreams, type ReceivedStream } from "@graffiti-garden/streaming";
 
 const schema = {
   properties: { value: {
@@ -30,37 +37,54 @@ const schema = {
     required: ["label"],
   } },
 } as const;
-const watching = new AbortController();
-leaveButton.onclick = () => watching.abort();
-for await (const result of discoverStreams(graffiti, ["my-call"], schema, { signal: watching.signal })) {
+const discovery = discoverStreams(graffiti, ["my-call"], schema);
+stopDiscoveryButton.onclick = () => discovery.return();
+
+for await (const result of discovery) {
   if (result.error) { showError(result.error); continue; }
   if (result.tombstone) { removeParticipant(result.id); continue; }
 
-  // Each result is a separate stream, including several streams from one actor.
-  const video = addParticipant(result.id, result.object.actor, result.object.value.label);
-  const received = await result.receive({ signal: watching.signal });
-  video.srcObject = received.stream;
-  video.controls = true;
-  video.playsInline = true;
-  video.muted = true; // Let the viewer enable sound using native controls.
-  await video.play();
-  received.done.catch(showError);
-  // To stop receiving early: await received.stop().
+  const { video, stopButton } = addParticipant(result.id, result.object.actor, result.object.value.label);
+  const receiver = result.receive();
+  stopButton.onclick = () => receiver.stop();
+  void play(video, receiver); // Keep discovering while this receiver starts.
+}
+
+async function play(video: HTMLVideoElement, receiver: ReceivedStream) {
+  try {
+    video.autoplay = true;
+    video.controls = true;
+    video.playsInline = true;
+    video.muted = true; // Let the viewer enable sound using native controls.
+    video.srcObject = await receiver.stream;
+    await receiver.done;
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "AbortError")) showError(error);
+  } finally {
+    video.srcObject = null;
+  }
 }
 ```
 
+## API
+
 | API | Behavior |
 | --- | --- |
-| `postStream(graffiti, input, { channels, value, allowed?, signal? }, session)` | Starts encoding and returns `{ id, done, stop }`. Uses the first audio track and first video track, whichever are present. The application owns the input tracks. |
-| `discoverStreams(graffiti, channels, schema, options?)` | Continuously yields live sources, tombstones and `{ error, origin }` results. The schema filters whole Graffiti objects, including `actor` and application `value` fields. Options accept the usual Graffiti read options plus `signal`. Public discovery needs no session. |
-| Live source | `{ id, object, receive }`. `object` is the first matching announcement; `id` stays stable across renewals and includes the actor. Treat `id` as opaque: it is not an object URL. |
-| `source.receive({ signal? }?)` | Returns `{ stream, done, stop }` after native tracks are set up. Media may still be arriving. Playback controls belong to the application. |
+| `postStream(graffiti, input, { channels, value, allowed? }, session)` | Accepts a Graffiti post object and immediately returns `{ id, done, stop }`. Setup and publishing errors reject `done`. Uses the first audio track and first video track, whichever are present. The application owns the input tracks. |
+| `discoverStreams(graffiti, channels, schema, options?)` | Yields live sources, tombstones and `{ error, origin }` results. Pass the usual Graffiti read options (`session`, `refresh`, `maxSize`), a session directly, or omit the argument for public streams. |
+| Live source | `{ id, object, receive }`. `object` is the first matching announcement. The opaque `id` stays stable across renewals and distinguishes multiple streams from one actor. Each announcement has its own object URL. |
+| `source.receive()` | Returns `{ stream, done, stop }` immediately. The `stream` promise resolves to a native `MediaStream` once its tracks are ready. The application controls playback. |
 | Tombstone | `{ id, object, tombstone: true }`. The source has stopped announcing. Ordinary announcement deletion and renewal do not produce application events. |
-| `done` / `stop()` | `done` resolves after stop or source expiry, and rejects on failure. `stop()` awaits cleanup. Stopping a receiver does not stop the publisher, discovery or other receivers. Breaking discovery does not stop existing receivers. |
+| `discovery.return()` | Stops discovery even while waiting for the next result. Breaking out of the loop also closes discovery. Existing receivers keep running. |
+| `stop()` / `done` | Each publisher and receiver has its own lifetime. `stop()` waits for cleanup. `done` resolves after stopping or source expiry and rejects on failure. |
+
+If you stop a receiver before its tracks are ready, the pending `stream` promise rejects with `AbortError` and `done` resolves normally. A setup failure rejects both promises. Once the stream is ready, later failures reject only `done`.
+
+## Stream lifetime and delivery
 
 Application metadata is copied into every announcement. `value.liveStream` is reserved for the wire protocol. Receivers automatically stop after three seconds without a fresh announcement. This also removes abandoned sources after a lost connection or closed tab. A source that returns after expiry can be discovered again under the same ID.
 
-Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Announcements repeat every 500 ms and carry the latest codec catalog, so late viewers need no persistent announcement. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes; publication fails if cleanup falls behind by 1,024 objects.
+Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Announcements repeat every 500 ms and carry the latest codec catalog, so late viewers need no persistent announcement. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes. Publication fails if cleanup falls behind by 1,024 objects.
 
 For live peer delivery, compose the wrappers once:
 

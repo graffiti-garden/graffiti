@@ -7,13 +7,12 @@ import { prepareAudio } from "./audio.js";
 import { abortable, broadcastName, defined, remove, objectLifetimeMs, announceIntervalMs, presenceMs, bufferMs, pause } from "./common.js";
 import { type Catalog, trackNames } from "./schema.js";
 
-export type PostStreamOptions<Schema extends JSONSchema = {}> = GraffitiPostObject<Schema> & { signal?: AbortSignal };
-
 export interface PostedStream {
   /** Stable logical identity, also returned by discoverStreams. It is not an object URL. */
   id: string;
-  /** Resolves after stopping and cleanup; rejects if publication fails. */
+  /** Resolves after cleanup. Rejects if setup or publication fails. */
   done: Promise<void>;
+  /** Stop at any time, including during setup, and wait for cleanup. */
   stop(): Promise<void>;
 }
 
@@ -22,27 +21,39 @@ export interface PostedStream {
  * codecs and framing; each encoded frame is posted as soon as it is available.
  * The caller owns the input MediaStream and remains responsible for stopping it.
  */
-export async function postStream<Schema extends JSONSchema = {}>(
+export function postStream<Schema extends JSONSchema = {}>(
   graffiti: Graffiti,
   stream: MediaStream,
-  options: PostStreamOptions<Schema>,
+  object: GraffitiPostObject<Schema>,
   session: GraffitiSession,
-): Promise<PostedStream> {
-  const { value, channels, allowed } = cloneGraffitiData({ value: options.value, channels: options.channels, allowed: options.allowed });
-  if ("liveStream" in value) throw new TypeError("liveStream is reserved for stream metadata");
-  const description = {
-    format: "moq-hang/2",
-    id: crypto.randomUUID(),
-    audio: !!stream.getAudioTracks().length,
-    video: !!stream.getVideoTracks().length,
-  } as const;
-  const id = JSON.stringify([session.actor, description.id]);
+): PostedStream {
+  const id = crypto.randomUUID();
   const controller = new AbortController();
-  const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
-  signal.throwIfAborted();
+  const done = publish(graffiti, stream, object, session, id, controller);
+  void done.catch(() => {});
+  return {
+    id: JSON.stringify([session.actor, id]),
+    done,
+    stop() { controller.abort(); return done; },
+  };
+}
+
+async function publish(
+  graffiti: Graffiti, stream: MediaStream, object: GraffitiPostObject<{}>, session: GraffitiSession,
+  id: string, controller: AbortController,
+) {
+  const { signal } = controller;
+  const { value, channels, allowed } = cloneGraffitiData(object);
+  if ("liveStream" in value) throw new TypeError("liveStream is reserved for stream metadata");
   const videoTrack = stream.getVideoTracks()[0];
   const audioTrack = stream.getAudioTracks()[0];
   if (!videoTrack && !audioTrack) throw new TypeError("The stream has no audio or video tracks");
+  const description = {
+    format: "moq-hang/2",
+    id,
+    audio: !!audioTrack,
+    video: !!videoTrack,
+  } as const;
 
   const resources: { close(): void }[] = [];
   const close = () => { while (resources.length) resources.pop()!.close(); };
@@ -64,6 +75,7 @@ export async function postStream<Schema extends JSONSchema = {}>(
     if (audio) {
       resources.push(audio);
       await abortable(prepareAudio(), signal);
+      signal.throwIfAborted();
     }
     broadcast = new Publish.Broadcast({
       origin, name: broadcastName, display: video?.out.display, maxAge: Time.Milli(bufferMs), announce: false,
@@ -72,6 +84,7 @@ export async function postStream<Schema extends JSONSchema = {}>(
     // Broadcast's default catalogs retain every revision. Serve just the latest
     // through its public catalog API; Graffiti handles the announcement itself.
     const net = await defined(broadcast.net, signal);
+    signal.throwIfAborted();
     const catalog = new Effect();
     resources.push(catalog);
     broadcast.catalog.serve(net.createTrack("catalog.json", { maxAge: Time.Milli(0) }), catalog);
@@ -97,6 +110,7 @@ export async function postStream<Schema extends JSONSchema = {}>(
     signal.throwIfAborted();
   } catch (error) {
     close();
+    if (signal.aborted && error === signal.reason) return;
     throw error;
   }
   // Stop capture/encoding promptly even if an accepted Graffiti write is still
@@ -153,13 +167,9 @@ export async function postStream<Schema extends JSONSchema = {}>(
   const tasks = [...trackNames(description).map(forward), announce()].map(task => task.catch(error => {
     if (!signal.aborted) fail(error);
   }));
-  const done = (async () => {
-    await Promise.all(tasks);
-    signal.removeEventListener("abort", close);
-    close();
-    await Promise.all(pendingDeletes);
-    if (failure) throw failure;
-  })();
-  void done.catch(() => {});
-  return { id, done, async stop() { controller.abort(); await done; } };
+  await Promise.all(tasks);
+  signal.removeEventListener("abort", close);
+  close();
+  await Promise.all(pendingDeletes);
+  if (failure) throw failure;
 }

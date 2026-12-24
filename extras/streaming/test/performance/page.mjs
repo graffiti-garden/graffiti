@@ -76,8 +76,7 @@ function traceCache() {
   };
 }
 
-let storage, graffiti, session, publishing, playing, input, interval, audio, monitorContext, video;
-const watching = new AbortController();
+let storage, graffiti, session, publishing, discovery, playing, input, interval, audio, monitorContext, video;
 const channel = "performance";
 const cacheName = "graffiti-performance-outbox-v1";
 const seen = new Set();
@@ -212,21 +211,23 @@ globalThis.lab = {
       }, 1000 / 15);
       input.addTrack(canvas.captureStream(15).getVideoTracks()[0]);
     }
-    publishing = await postStream(graffiti, input, { channels: [channel], value: {} }, session);
+    publishing = postStream(graffiti, input, { channels: [channel], value: {} }, session);
     void publishing.done.catch(error => samples.errors.push(String(error)));
     return publishing.id;
   },
   async play(id) {
     // Public discovery, including source setup, is part of the measured startup.
-    for await (const source of discoverStreams(graffiti, [channel], {}, { signal: watching.signal })) {
+    discovery = discoverStreams(graffiti, [channel], {});
+    for await (const source of discovery) {
       if (source.error) { samples.errors.push(String(source.error)); continue; }
       if (source.tombstone || source.id !== id) continue;
-      playing = await source.receive();
+      playing = source.receive();
       break;
     }
+    if (!playing) return;
     void playing.done.catch(error => samples.errors.push(String(error)));
     video = document.createElement("video");
-    video.muted = true; video.playsInline = true; video.srcObject = playing.stream;
+    video.muted = true; video.playsInline = true; video.srcObject = await playing.stream;
     document.body.append(video);
     await video.play();
     interval = setInterval(() => samples.renders.push({ at: now(), videoFrames: video.getVideoPlaybackQuality().totalVideoFrames }), 50);
@@ -236,7 +237,7 @@ globalThis.lab = {
     monitorContext = new AudioContext();
     await monitorContext.resume();
     await monitorContext.audioWorklet.addModule("/monitor.mjs");
-    const source = monitorContext.createMediaStreamSource(playing.stream);
+    const source = monitorContext.createMediaStreamSource(await playing.stream);
     const monitor = new AudioWorkletNode(monitorContext, "continuity-monitor");
     monitor.port.onmessage = event => samples.playout.push({ at: now(), ...event.data });
     source.connect(monitor); monitor.connect(monitorContext.destination);
@@ -248,8 +249,8 @@ globalThis.lab = {
   resetSamples() { for (const [name, values] of Object.entries(samples)) if (name !== "errors") values.length = 0; },
   snapshot() { return { samples, scans, timeOrigin: performance.timeOrigin, at: now(), visibility: document.visibilityState }; },
   async stop() {
-    watching.abort();
     clearInterval(interval);
+    await discovery?.return();
     await playing?.stop();
     await publishing?.stop();
     input?.getTracks().forEach(track => track.stop());
