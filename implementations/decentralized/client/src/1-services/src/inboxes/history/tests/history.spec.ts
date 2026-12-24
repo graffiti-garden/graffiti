@@ -8,14 +8,14 @@ import {
   decentralizedSharedInbox,
   decentralizedTestUsers,
   useCloudflareTestEnvironment,
-} from "../../../common/custom-cloudflare/tests/environment.js";
-import { Inboxes as Transport } from "../../custom-cloudflare/index.js";
+} from "../../../common/custom/tests/environment.js";
+import { Inboxes as Transport } from "../../custom/index.js";
 import {
   inboxUrl,
   message,
   cborResponse,
   queryPage,
-} from "../../custom-cloudflare/tests/inbox-page.js";
+} from "../../custom/tests/inbox-page.js";
 import { Inboxes } from "../../index.js";
 import { InboxHistory } from "../index.js";
 import { createMessageStore } from "../message-store.js";

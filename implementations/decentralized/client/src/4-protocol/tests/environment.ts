@@ -15,7 +15,7 @@ import {
   DecentralizedTestEnvironment,
   decentralizedSharedInbox,
   decentralizedTestUsers,
-} from "../../1-services/src/common/custom-cloudflare/tests/environment.js";
+} from "../../1-services/src/common/custom/tests/environment.js";
 import { GraffitiDecentralized } from "../../index.js";
 import { Handles } from "../src/accounts/handles.js";
 import { Sessions } from "../src/accounts/sessions/index.js";

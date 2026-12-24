@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { mockCacheStorage } from "../../../0-shared/tests/mock-cache-storage.js";
-import { decentralizedSharedInbox as shared } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
-import { Inboxes as Transport } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
+import { decentralizedSharedInbox as shared } from "../../../1-services/src/common/custom/tests/environment.js";
+import { Inboxes as Transport } from "../../../1-services/src/inboxes/custom/index.js";
 import { PinQueue } from "../../../1-services/src/inboxes/pins.js";
 import { Protocol } from "../../index.js";
 import { createGraffiti, useProtocolTestEnvironment } from "../environment.js";

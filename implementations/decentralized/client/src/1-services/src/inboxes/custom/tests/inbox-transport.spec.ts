@@ -1,4 +1,4 @@
-import { useCloudflareTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
+import { useCloudflareTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom/tests/environment.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { randomBytes } from "@noble/hashes/utils.js";

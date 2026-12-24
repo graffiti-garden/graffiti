@@ -1,6 +1,6 @@
 import { encode as dagCborEncode } from "@ipld/dag-cbor";
 import { Inboxes } from "../index.js";
-import { decentralizedTestUsers, useCloudflareTestEnvironment } from "../../../common/custom-cloudflare/tests/environment.js";
+import { decentralizedTestUsers, useCloudflareTestEnvironment } from "../../../common/custom/tests/environment.js";
 
 export function usePinFixture() {
   const environment = useCloudflareTestEnvironment();

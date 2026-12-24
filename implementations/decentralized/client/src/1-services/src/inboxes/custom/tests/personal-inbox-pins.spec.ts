@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { Inboxes } from "../index.js";
 import { Inboxes as InboxService } from "../../index.js";
 import { personalInboxTests } from "../../../../tests/index.js";
-import { decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
+import { decentralizedTestUsers } from "../../../common/custom/tests/environment.js";
 import { usePinFixture } from "./pin-fixture.js";
 
 describe("Personal inbox pins", () => {

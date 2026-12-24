@@ -3,7 +3,7 @@ import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { Inboxes } from "../index.js";
 import { Inboxes as InboxService } from "../../index.js";
 import { sharedInboxTests } from "../../../../tests/index.js";
-import { decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
+import { decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom/tests/environment.js";
 import { usePinFixture } from "./pin-fixture.js";
 
 describe("Shared inbox pins", () => {

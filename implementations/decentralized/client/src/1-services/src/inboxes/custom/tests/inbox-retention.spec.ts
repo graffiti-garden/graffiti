@@ -7,7 +7,7 @@ import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor
 import { looseObject, number, literal } from "zod/mini";
 import { Inboxes, MessageResultSchema } from "../index.js";
 import { compactMessage } from "../compact.js";
-import { useCloudflareTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
+import { useCloudflareTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom/tests/environment.js";
 
 const Cursor = looseObject({ version: literal(2), createdAt: number(), sinceSeq: number() });
 const decodeCursor = (cursor: string) => Cursor.parse(dagCborDecode(Buffer.from(cursor, "base64url")));

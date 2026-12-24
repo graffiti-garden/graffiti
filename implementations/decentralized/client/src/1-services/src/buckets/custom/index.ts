@@ -5,7 +5,7 @@ import {
   writeWithRetry,
   getAuthorizationEndpoint,
   verifyHTTPSEndpoint,
-} from "../../common/custom-cloudflare/http.js";
+} from "../../common/custom/http.js";
 import { string, array, object, optional, nullable } from "zod/mini";
 import { encode as dagCborEncode, decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";

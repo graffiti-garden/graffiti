@@ -6,7 +6,7 @@ import {
   GraffitiErrorTooLarge,
 } from "@graffiti-garden/api";
 import { mockCacheStorage } from "../../../0-shared/tests/mock-cache-storage.js";
-import { decentralizedSharedInbox as shared } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+import { decentralizedSharedInbox as shared } from "../../../1-services/src/common/custom/tests/environment.js";
 import { Protocol } from "../../index.js";
 import { OUTBOX_VERSION, OutboxStore } from "../../src/outbox/store.js";
 import { collectDiscovery } from "../announcements/discovery-fixture.js";

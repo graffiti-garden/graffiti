@@ -21,7 +21,7 @@ import {
   fetchWithErrorHandling,
   writeWithRetry,
   verifyHTTPSEndpoint,
-} from "../../common/custom-cloudflare/http.js";
+} from "../../common/custom/http.js";
 import { array, boolean, number, strictObject, string } from "zod/mini";
 
 // Keep the deadline active through the response body. Query history and locks

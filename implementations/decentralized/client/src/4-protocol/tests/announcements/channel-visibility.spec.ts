@@ -6,7 +6,7 @@ import {
   personalChannel,
 } from "./discovery-fixture.js";
 import { Inboxes } from "../../../1-services/src/index.js";
-import { decentralizedTestUsers } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+import { decentralizedTestUsers } from "../../../1-services/src/common/custom/tests/environment.js";
 
 const { sessions } = useProtocolTestEnvironment();
 

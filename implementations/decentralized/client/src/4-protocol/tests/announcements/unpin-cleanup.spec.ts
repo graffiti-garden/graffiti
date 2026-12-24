@@ -4,13 +4,13 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { InboxPayloadEncoder } from "../../../3-encodings/src/index.js";
 import { decode as dagCborDecode } from "@ipld/dag-cbor";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
-import { Inboxes } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
+import { Inboxes } from "../../../1-services/src/inboxes/custom/index.js";
 import { Inboxes as InboxService } from "../../../1-services/src/index.js";
 import { PinQueue } from "../../../1-services/src/inboxes/pins.js";
 import {
   decentralizedSharedInbox,
   decentralizedTestUsers,
-} from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+} from "../../../1-services/src/common/custom/tests/environment.js";
 import {
   inboxPayload,
   ValidationGraffiti,

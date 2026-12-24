@@ -1,4 +1,4 @@
-import { useCloudflareTestEnvironment, decentralizedTestUsers } from "../../../common/custom-cloudflare/tests/environment.js";
+import { useCloudflareTestEnvironment, decentralizedTestUsers } from "../../../common/custom/tests/environment.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { storageBucketsTests } from "../../../../tests/index.js";
 import { StorageBuckets } from "../index.js";

@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { PinQueue } from "./pins.js";
 import type { Inboxes as InboxService } from "../../index.js";
-import { Inboxes as CloudflareInboxes } from "./custom-cloudflare/index.js";
+import { Inboxes as CloudflareInboxes } from "./custom/index.js";
 import { InboxHistory } from "./history/index.js";
 
 // A provider can supply direct lookups. Otherwise history alone serves them.

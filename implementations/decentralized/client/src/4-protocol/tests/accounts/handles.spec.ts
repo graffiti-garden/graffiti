@@ -1,7 +1,7 @@
 import {
   decentralizedTestUsers,
   useCloudflareTestEnvironment,
-} from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+} from "../../../1-services/src/common/custom/tests/environment.js";
 import { describe, expect, test } from "vitest";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { Handles } from "../../src/accounts/handles.js";

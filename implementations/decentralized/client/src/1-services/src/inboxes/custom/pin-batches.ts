@@ -1,6 +1,6 @@
 import { GraffitiErrorNotFound, GraffitiErrorTooLarge } from "@graffiti-garden/api";
 import { encode } from "@ipld/dag-cbor";
-import { fetchWithErrorHandling, verifyHTTPSEndpoint } from "../../common/custom-cloudflare/http.js";
+import { fetchWithErrorHandling, verifyHTTPSEndpoint } from "../../common/custom/http.js";
 
 const MAX_IDS = 100;
 const MAX_BODY_BYTES = 32 * 1024;

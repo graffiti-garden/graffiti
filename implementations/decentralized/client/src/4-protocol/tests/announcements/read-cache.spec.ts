@@ -7,9 +7,9 @@ import {
   type GraffitiObjectStream,
 } from "@graffiti-garden/api";
 import { mockCacheStorage } from "./cache/mock-cache-storage.js";
-import { StorageBuckets } from "../../../1-services/src/buckets/custom-cloudflare/index.js";
-import { Inboxes } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
-import { decentralizedSharedInbox } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+import { StorageBuckets } from "../../../1-services/src/buckets/custom/index.js";
+import { Inboxes } from "../../../1-services/src/inboxes/custom/index.js";
+import { decentralizedSharedInbox } from "../../../1-services/src/common/custom/tests/environment.js";
 
 // The test worker already records fetch calls. Ignore pins from earlier
 // reads or writes that finish in the background.

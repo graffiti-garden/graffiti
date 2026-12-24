@@ -4,7 +4,7 @@ import { GraffitiDecentralized, Protocol } from "../../index.js";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { GraffitiErrorForbidden, GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { Inboxes, StorageBuckets } from "../../../1-services/src/index.js";
-import { decentralizedSharedInbox } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+import { decentralizedSharedInbox } from "../../../1-services/src/common/custom/tests/environment.js";
 import { encodingMethods } from "../../src/methods.js";
 import { InboxPayloadEncoder } from "../../../3-encodings/src/index.js";
 

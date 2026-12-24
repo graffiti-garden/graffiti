@@ -1,8 +1,8 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { encode } from "@ipld/dag-cbor";
 import { GraffitiErrorForbidden, GraffitiErrorTooLarge } from "@graffiti-garden/api";
-import { StorageBuckets } from "../../../buckets/custom-cloudflare/index.js";
-import { Inboxes } from "../../../inboxes/custom-cloudflare/index.js";
+import { StorageBuckets } from "../../../buckets/custom/index.js";
+import { Inboxes } from "../../../inboxes/custom/index.js";
 
 const endpoint = "https://example.test";
 const bytes = new Uint8Array([3, 4]);

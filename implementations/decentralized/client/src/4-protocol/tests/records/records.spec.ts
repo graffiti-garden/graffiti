@@ -1,7 +1,7 @@
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 
 import { assert, expect, test, vi } from "vitest";
-import { decentralizedSharedInbox } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+import { decentralizedSharedInbox } from "../../../1-services/src/common/custom/tests/environment.js";
 import { Inboxes } from "../../../1-services/src/index.js";
 import { Protocol as GraffitiDecentralized } from "../../index.js";
 import { InboxPayloadEncoder } from "../../../3-encodings/src/index.js";

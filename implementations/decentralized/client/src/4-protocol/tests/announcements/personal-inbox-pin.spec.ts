@@ -7,7 +7,7 @@ import {
 import { compileGraffitiObjectSchema } from "@graffiti-garden/api/utilities";
 import { Protocol as GraffitiDecentralized } from "../../index.js";
 import type { InboxMessage } from "../../../1-services/index.js";
-import { Inboxes as InboxTransport } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
+import { Inboxes as InboxTransport } from "../../../1-services/src/inboxes/custom/index.js";
 import { collectDiscovery, inboxStream, inboxPayload, testInboxes } from "./discovery-fixture.js";
 import { mockCacheStorage } from "./cache/mock-cache-storage.js";
 

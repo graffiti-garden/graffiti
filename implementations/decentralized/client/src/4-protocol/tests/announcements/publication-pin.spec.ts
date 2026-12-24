@@ -3,11 +3,11 @@ import { createGraffiti, useProtocolTestEnvironment } from "../environment.js";
 import { personalChannel } from "./discovery-fixture.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Protocol as GraffitiDecentralized } from "../../index.js";
-import { Inboxes } from "../../../1-services/src/inboxes/custom-cloudflare/index.js";
+import { Inboxes } from "../../../1-services/src/inboxes/custom/index.js";
 import {
   decentralizedSharedInbox,
   decentralizedTestUsers,
-} from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+} from "../../../1-services/src/common/custom/tests/environment.js";
 
 const actor = "did:web:author.test";
 const personal = "https://example.test/personal";

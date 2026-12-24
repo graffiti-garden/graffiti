@@ -5,7 +5,7 @@ import {
   graffitiMediaTests,
 } from "@graffiti-garden/api/tests";
 import { mockCacheStorage } from "../../../0-shared/tests/mock-cache-storage.js";
-import { decentralizedSharedInbox } from "../../../1-services/src/common/custom-cloudflare/tests/environment.js";
+import { decentralizedSharedInbox } from "../../../1-services/src/common/custom/tests/environment.js";
 import { GraffitiDecentralized } from "../../index.js";
 import { useProtocolTestEnvironment } from "../environment.js";
 
