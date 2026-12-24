@@ -4,17 +4,18 @@ import { getFile, type GraffitiFile } from "./files.js";
 
 declare global {
   interface HTMLElementTagNameMap {
-    "graffiti-get-file": HTMLElement & {
+    "graffiti-file": HTMLElement & {
       url: string;
       get accept(): GraffitiFileAccept;
       set accept(value: GraffitiFileAccept | string);
       session?: GraffitiSession | null;
+      maxSize?: number;
       refresh: boolean;
     };
   }
 }
 
-const readAttributes = ["url", "accept", "max-bytes", "refresh"];
+const readAttributes = ["url", "accept", "max-size", "refresh"];
 
 function setAttribute(element: Element, name: string, value?: string | null) {
   if (value == null) element.removeAttribute(name);
@@ -76,9 +77,9 @@ function render({ file, actor }: GraffitiFile, url: string) {
   return link;
 }
 
-/** Register <graffiti-get-file> once per page. */
-export function defineGraffitiGetFile(graffiti: Graffiti) {
-  class GraffitiGetFile extends HTMLElement {
+/** Register <graffiti-file> once per page. */
+export function defineGraffitiFile(graffiti: Graffiti) {
+  class GraffitiFileElement extends HTMLElement {
     static observedAttributes = readAttributes;
     #session?: GraffitiSession | null;
     #release?: () => void;
@@ -86,6 +87,14 @@ export function defineGraffitiGetFile(graffiti: Graffiti) {
 
     get url() { return this.getAttribute("url") ?? ""; }
     set url(url: string) { this.setAttribute("url", url); }
+
+    get maxSize() {
+      const limit = this.getAttribute("max-size");
+      return limit === null ? undefined : Number(limit);
+    }
+    set maxSize(value: number | undefined) {
+      setAttribute(this, "max-size", value?.toString());
+    }
 
     get refresh() { return this.hasAttribute("refresh"); }
     set refresh(refresh: boolean) { this.toggleAttribute("refresh", refresh); }
@@ -99,9 +108,7 @@ export function defineGraffitiGetFile(graffiti: Graffiti) {
     }
 
     get accept(): GraffitiFileAccept {
-      const types = this.getAttribute("accept")?.split(",").map(type => type.trim());
-      const limit = this.getAttribute("max-bytes");
-      return { types, maxBytes: limit === null ? undefined : Number(limit) };
+      return { types: this.getAttribute("accept")?.split(",").map(type => type.trim()) };
     }
     set accept(accept: GraffitiFileAccept | string) {
       if (typeof accept === "string") {
@@ -110,7 +117,6 @@ export function defineGraffitiGetFile(graffiti: Graffiti) {
       }
       // MIME parameters don't participate in matching and may contain commas.
       setAttribute(this, "accept", accept?.types?.map(mimeType).join(","));
-      setAttribute(this, "max-bytes", accept?.maxBytes?.toString());
     }
 
     connectedCallback() { this.#update(); }
@@ -134,7 +140,9 @@ export function defineGraffitiGetFile(graffiti: Graffiti) {
       if (version !== this.#version) return;
       try {
         const result = await getFile(graffiti, url, this.accept, {
-          session: this.session, refresh: this.refresh,
+          session: this.session,
+          refresh: this.refresh,
+          maxSize: this.maxSize,
         });
         if (version !== this.#version) return;
         const objectUrl = URL.createObjectURL(result.file);
@@ -153,5 +161,5 @@ export function defineGraffitiGetFile(graffiti: Graffiti) {
     }
   }
 
-  customElements.define("graffiti-get-file", GraffitiGetFile);
+  customElements.define("graffiti-file", GraffitiFileElement);
 }

@@ -8,7 +8,6 @@ import {
 import { isGraffitiByteString } from "@graffiti-garden/api/utilities";
 import {
   GraffitiErrorNotAcceptable,
-  GraffitiErrorTooLarge,
   isMediaAcceptable,
   type GraffitiFileAccept,
 } from "./accept.js";
@@ -32,50 +31,45 @@ const fileSchema = {
   },
 } as const satisfies JSONSchema;
 
-/** Store a file by URL, ready to reference from another post. */
+function fileObject({ file, allowed }: GraffitiPostFile) {
+  if (!isGraffitiByteString(file)) throw new TypeError("Expected a Blob or File");
+  return { value: { file, type: file.type }, channels: [], allowed };
+}
+
+/** Post a file as an ordinary Graffiti object and return its URL. */
 export async function postFile(
   graffiti: Graffiti,
-  { file, allowed }: GraffitiPostFile,
+  input: GraffitiPostFile,
   session: GraffitiSession,
 ): Promise<string> {
-  if (!isGraffitiByteString(file)) throw new TypeError("Expected a Blob or File");
-  const { url } = await graffiti.post<typeof fileSchema>(
-    { value: { file, type: file.type }, channels: [], allowed },
-    session,
-  );
-  await graffiti.flush(url, session);
+  const { url } = await graffiti.post<typeof fileSchema>(fileObject(input), session);
   return url;
 }
 
-/** Read a file by URL and check its MIME type and size. */
+/**
+ * Return an upper bound on the size in bytes of the object postFile would post.
+ * Pass the posting session for a tighter bound, as with graffiti.sizeOf.
+ */
+export async function sizeOfFile(
+  graffiti: Graffiti,
+  input: GraffitiPostFile,
+  session?: GraffitiSession,
+): Promise<number> {
+  return graffiti.sizeOf(fileObject(input), session);
+}
+
+/** Read a file by URL and check its MIME type. */
 export async function getFile(
   graffiti: Graffiti,
   url: string,
-  { types, maxBytes }: GraffitiFileAccept,
+  { types }: GraffitiFileAccept,
   options?: GraffitiReadOptions | GraffitiSession | null,
 ): Promise<GraffitiFile> {
-  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
-    throw new TypeError("maxBytes must be a non-negative integer");
-  }
   const { value, actor, allowed } = await graffiti.get(url, fileSchema, options);
-  if (maxBytes !== undefined && value.file.size > maxBytes) {
-    throw new GraffitiErrorTooLarge("File size exceeds limit");
-  }
   // Blob normalizes the type, so check the file the caller will actually receive.
   const file = value.file.slice(0, value.file.size, value.type);
   if (types && !isMediaAcceptable(file.type, types)) {
     throw new GraffitiErrorNotAcceptable(`Unacceptable media type, ${file.type}`);
   }
   return { file, actor, allowed };
-}
-
-export async function deleteFile(
-  graffiti: Graffiti,
-  url: string,
-  session: GraffitiSession,
-): Promise<void> {
-  // A file URL is just an object URL. Check the shape before deleting it.
-  await graffiti.get(url, fileSchema, { session });
-  await graffiti.delete(url, session);
-  await graffiti.flush(url, session);
 }

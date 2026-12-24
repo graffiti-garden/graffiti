@@ -1,16 +1,10 @@
 export interface GraffitiFileAccept {
   /** MIME types such as "image/png" or "image/*". Omit to accept any type. */
   types?: string[];
-  /** Maximum file size in bytes, excluding the surrounding Graffiti object. */
-  maxBytes?: number;
 }
 
 export class GraffitiErrorNotAcceptable extends Error {
   name = "GraffitiErrorNotAcceptable";
-}
-
-export class GraffitiErrorTooLarge extends Error {
-  name = "GraffitiErrorTooLarge";
 }
 
 /** Ignore parameters for matching and display, but keep them on the returned Blob. */

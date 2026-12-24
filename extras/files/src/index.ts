@@ -1,9 +1,9 @@
 export {
-  postFile, getFile, deleteFile,
+  postFile, getFile, sizeOfFile,
   type GraffitiPostFile, type GraffitiFile,
 } from "./files.js";
 export {
-  GraffitiErrorNotAcceptable, GraffitiErrorTooLarge,
+  GraffitiErrorNotAcceptable,
   isMediaAcceptable, type GraffitiFileAccept,
 } from "./accept.js";
-export { defineGraffitiGetFile } from "./get-file.js";
+export { defineGraffitiFile } from "./graffiti-file.js";

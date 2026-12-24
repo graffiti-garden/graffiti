@@ -1,71 +1,83 @@
 # Graffiti Files
 
-Store a Blob as an ordinary Graffiti object and share its URL.
+Store files as ordinary Graffiti objects.
 
 ```ts
-import { postFile, getFile, deleteFile } from "@graffiti-garden/files";
+import { postFile, getFile, sizeOfFile } from "@graffiti-garden/files";
 
-const url = await postFile(graffiti, { file: photo }, session);
-const { file, actor, allowed } = await getFile(graffiti, url, {
-  types: ["image/*"],
-  maxBytes: 24_000,
-});
+const input = { file: photo };
+const maxSize = await sizeOfFile(graffiti, input, session);
+const url = await postFile(graffiti, input, session);
+const { file, actor, allowed } = await getFile(
+  graffiti, url, { types: ["image/*"] }, { session, maxSize },
+);
 
 // Later, when the file is no longer needed
-await deleteFile(graffiti, url, session);
+await graffiti.delete(url, session);
 ```
-
-To migrate from `postMedia`, `getMedia` and `deleteMedia`, pass `graffiti` first
-and rename `data` to `file` on input and output. Existing media URLs still need
-the original API.
 
 | Call | Result |
 | --- | --- |
-| `postFile(graffiti, { file, allowed? }, session)` | A URL you can immediately include in another post. Accepts a `Blob` or `File`. |
+| `postFile(graffiti, { file, allowed? }, session)` | A URL you can include in another post. Accepts a `Blob` or `File`. |
 | `getFile(graffiti, url, accept, options?)` | `{ file: Blob, actor, allowed }`. Pass `{}` to accept any file. The final argument accepts `{ session?, refresh?, maxSize? }` or a session directly. |
-| `deleteFile(graffiti, url, session)` | Checks the file schema before deleting the object. Resolves to `void`. |
+| `sizeOfFile(graffiti, { file, allowed? }, session?)` | An upper bound in bytes on the size of the object `postFile` would post. Pass the posting session for a tighter bound. |
 
 Each file is one object with `{ value: { file, type: file.type }, channels: [], allowed }`.
 `File` extends `Blob`, so you can pass a file straight from a file picker.
 `getFile` returns a `Blob` with the original MIME type. File names and modification
-times stay local. Both writes await `graffiti.flush`.
+times stay local.
 
-`GraffitiFileAccept` supports `types` and `maxBytes`. The byte limit checks the
-file after reading it. Use `options.maxSize` to limit the entire Graffiti object,
-including metadata. Import `GraffitiErrorNotAcceptable` and `GraffitiErrorTooLarge`
-from `@graffiti-garden/files` when checking these errors with `instanceof`.
+Use `types` to specify the MIME types you accept. If none match, `getFile`
+throws `GraffitiErrorNotAcceptable` from `@graffiti-garden/files`.
 
-**Current limit** — Decentralized caps the encoded object at 32 KiB, including
-metadata. Larger files work with Local.
+`sizeOfFile` calls `graffiti.sizeOf` before posting. Without a session the
+bound may be `Infinity`. As with `graffiti.get`, `maxSize` limits the whole
+object visible to the reader, including metadata. If the object exceeds
+the limit, `getFile` throws `GraffitiErrorNotFound` from `@graffiti-garden/api`.
+
+## Flushing
+
+`postFile` and `graffiti.delete` do not flush automatically. To wait for storage
+to confirm either write, call `await graffiti.flush(url, session)` afterward.
+
+For example, to make sure a file is available before sharing its URL,
+flush the file before posting the link.
+
+```ts
+const url = await postFile(graffiti, { file: photo }, session);
+await graffiti.flush(url, session);
+await graffiti.post({ value: { photo: url }, channels: ["photos"] }, session);
+```
 
 ## Display a file
 
 Register the element once per page.
 
 ```js
-import { defineGraffitiGetFile } from "@graffiti-garden/files";
-defineGraffitiGetFile(graffiti);
+import { defineGraffitiFile } from "@graffiti-garden/files";
+defineGraffitiFile(graffiti);
 ```
 
 Use the URL returned by `postFile` in place of `…`.
 
 ```html
-<graffiti-get-file
+<graffiti-file
   url="…"
   accept="image/*, video/mp4, audio/*"
-  max-bytes="1000000"
+  max-size="1000000"
   alt="A heron in the reeds"
   width="320"
-></graffiti-get-file>
+></graffiti-file>
 ```
 
 The element renders images, audio, video, HTML and PDFs, with a download link
-for other types. It uses `url`, `accept`, `max-bytes` and `refresh` to read the
+for other types. It uses `url`, `accept`, `max-size` and `refresh` to read the
 file. All other attributes pass through to the native element. Use `alt=""`
 for a decorative image. HTML files open in an iframe with `sandbox=""` by
-default. Set `sandbox` on `<graffiti-get-file>` to choose the permissions.
+default. Set `sandbox` on `<graffiti-file>` to choose the permissions.
 
 In JavaScript, set `element.url` and, for private files, `element.session`.
-`element.accept` takes the same object as `getFile`. Use the boolean `refresh`
-attribute to request a fresh read. Read failures dispatch an `error` event
-with the exception in `event.detail`.
+`element.accept` takes the same object as `getFile`. Set `element.maxSize`
+to limit the object size in bytes. Use the boolean `refresh` attribute to
+request a fresh read. Read failures dispatch an `error` event with the
+exception in `event.detail`.
