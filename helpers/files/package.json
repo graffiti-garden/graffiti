@@ -1,6 +1,6 @@
 {
   "name": "@graffiti-garden/helper-files",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Store and display files using ordinary Graffiti objects",
   "type": "module",
   "types": "./dist/index.d.ts",
