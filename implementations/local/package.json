@@ -66,6 +66,7 @@
     "build:types": "tsc --declaration --emitDeclarationOnly",
     "build:js": "tsx esbuild.config.mts",
     "build": "rm -rf dist && npm run build:types && npm run build:js",
+    "postbuild": "node --input-type=module -e \"import { GraffitiLocal } from '@graffiti-garden/implementation-local'\"",
     "prepublishOnly": "npm test && npm run build"
   },
   "files": [
