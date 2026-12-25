@@ -7,7 +7,7 @@ export default defineConfig({
   resolve: { alias: {
     "@graffiti-garden/implementation-local": fileURLToPath(new URL("../../implementations/local/dist/browser/index.js", import.meta.url)),
     "@graffiti-garden/implementation-decentralized": fileURLToPath(new URL("../../implementations/decentralized/client/dist/browser/index.js", import.meta.url)),
-    "@graffiti-garden/streaming": fileURLToPath(new URL("./dist/browser/index.js", import.meta.url)),
+    "@graffiti-garden/helper-streams": fileURLToPath(new URL("./dist/browser/index.js", import.meta.url)),
   } },
   test: {
     include: ["test/**/*.spec.ts"],

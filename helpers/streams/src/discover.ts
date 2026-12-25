@@ -39,6 +39,8 @@ export function discoverStreams<Schema extends JSONSchema>(
 
   async function watch() {
     const sources = new Map<string, { object: GraffitiObject<Schema>; lease: Lease }>();
+    // A cursor restart can replay saved announcements even after a tombstone.
+    const ended = new Map<string, number>();
     const validate = await lifetime.race(compileGraffitiObjectSchema(schema));
     if (!validate) return;
     for await (const entry of poll(graffiti, channels, announcementSchema, readOptions, lifetime)) {
@@ -49,7 +51,8 @@ export function discoverStreams<Schema extends JSONSchema>(
         const source = sources.get(id);
         if (source) {
           source.lease = source.lease.renew(object);
-        } else {
+        } else if (object.value.liveStream.expires > (ended.get(id) ?? -Infinity)) {
+          ended.delete(id);
           const current = { object, lease: new Lease(object) };
           sources.set(id, current);
           pending.set(id, { id, object, receive: () => receiveStream(graffiti, current.lease, readOptions) });
@@ -58,6 +61,8 @@ export function discoverStreams<Schema extends JSONSchema>(
       for (const [id, source] of sources) {
         if (!source.lease.expired()) continue;
         sources.delete(id);
+        ended.set(id, source.lease.announcement.value.liveStream.expires);
+        if (ended.size > 1024) ended.delete(ended.keys().next().value!);
         // If the caller never saw this source, drop its queued arrival too.
         if (!pending.delete(id)) {
           pending.set(`end:${id}`, { id, object: source.object, tombstone: true });

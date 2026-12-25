@@ -2,8 +2,8 @@ import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { GraffitiDecentralized } from "@graffiti-garden/implementation-decentralized";
 import type { Protocol } from "../../../implementations/decentralized/client/dist/4-protocol/index.js";
-import { postStream, discoverStreams } from "@graffiti-garden/streaming";
-import type { Graffiti } from "@graffiti-garden/api";
+import { postStream, discoverStreams } from "@graffiti-garden/helper-streams";
+import { GraffitiErrorCursorExpired, type Graffiti, type GraffitiReadOptions } from "@graffiti-garden/api";
 
 const alice = { actor: "did:example:alice" };
 const bob = { actor: "did:example:bob" };
@@ -71,8 +71,8 @@ async function expectAudio(stream: MediaStream) {
   }, { timeout: 10_000 });
 }
 
-async function source(graffiti: Graffiti, channel: string, session: typeof alice | null = alice) {
-  const discovery = discoverStreams(graffiti, [channel], {}, session);
+async function source(graffiti: Graffiti, channel: string, options: GraffitiReadOptions | typeof alice | null = alice) {
+  const discovery = discoverStreams(graffiti, [channel], {}, options);
   onTestFinished(async () => { await discovery.return(); });
   const next = await discovery.next();
   if (next.done || next.value.error || next.value.tombstone) throw new Error("Expected a live stream");
@@ -228,7 +228,7 @@ test("one announcement starts reception and expires early without a renewal", as
   expect(stream.active).toBe(false);
 }, 6000);
 
-test("a burst produces one result and only newer announcements extend its lifetime", async () => {
+test("only newer announcements renew or revive a source, even after cursor expiry", async () => {
   const graffiti = local(), channel = crypto.randomUUID();
   const expires = Date.now() + 60_000;
   const announce = (n: number) => graffiti.post({ channels: [channel], value: { liveStream: {
@@ -247,6 +247,16 @@ test("a burst produces one result and only newer announcements extend its lifeti
     // An out-of-order arrival and duplicate both look fresh on a wall clock.
     await announce(1); await announce(2);
     expect(await Promise.race([next, sleep(1800)])).toMatchObject({ value: { tombstone: true } });
+    // A full read after cursor expiry still contains all the saved announcements.
+    const restart = vi.spyOn(graffiti, "discover");
+    vi.spyOn(graffiti, "continueDiscover").mockImplementationOnce(async function* () {
+      throw new GraffitiErrorCursorExpired();
+    });
+    const resumed = discovery.next();
+    await vi.waitFor(() => expect(restart).toHaveBeenCalled());
+    expect(await Promise.race([resumed, sleep(200)])).toBeUndefined();
+    const fresh = await announce(3);
+    expect((await resumed).value).toMatchObject({ object: { url: fresh.url } });
   } finally { await discovery.return(); }
 }, 6000);
 
@@ -310,6 +320,42 @@ test("video-only receivers can stop independently of discovery and each other", 
   const before = video.getVideoPlaybackQuality().totalVideoFrames;
   await vi.waitFor(() => expect(video.getVideoPlaybackQuality().totalVideoFrames).toBeGreaterThan(before + 5));
 });
+
+test.each([2048, 5 * 1024 * 1024])("receivers preserve maxSize = %i for all reads", async maxSize => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  publish(graffiti, await input(true), channel);
+  const { discovery, result } = await source(graffiti, channel, { maxSize });
+  await discovery.return();
+  const reads = vi.spyOn(graffiti, "discover"), pages = vi.spyOn(graffiti, "continueDiscover");
+  const receiver = stopAfterTest(result.receive());
+  await receiver.stream;
+  await vi.waitFor(() => expect(pages).toHaveBeenCalled());
+  expect(reads.mock.calls[0][2]).toMatchObject({ maxSize });
+  expect(pages.mock.calls[0][1]).toMatchObject({ maxSize });
+});
+
+test("late viewers see the last draw on a stationary canvas", async () => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d")!;
+  const input = canvas.captureStream(); // Capture both draws even if the first announcement is fast.
+  onTestFinished(() => input.getTracks().forEach(track => track.stop()));
+  publish(graffiti, input, channel);
+  context.fillStyle = "red";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  await source(graffiti, channel);
+  context.fillStyle = "lime";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  await sleep(800); // The last real frame has been deleted. Do not draw again.
+  const { result } = await source(graffiti, channel);
+  const receiver = stopAfterTest(result.receive());
+  const video = await play(await receiver.stream);
+  const sample = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+  await vi.waitFor(() => {
+    sample.drawImage(video, 0, 0, 1, 1);
+    expect(sample.getImageData(0, 0, 1, 1).data[1]).toBeGreaterThan(180);
+  }, { timeout: 2500 });
+}, 6000);
 
 test("Decentralized with a one-second grace period cancels frames and announcements before upload", async () => {
   const graffiti = new GraffitiDecentralized({ gracePeriod: 1000 });
@@ -391,6 +437,17 @@ test("done reports setup and publishing failures, including a storage AbortError
   expect(capture.getTracks().every(track => track.readyState === "live")).toBe(true);
   expect(await remaining(graffiti, channel)).toEqual([]);
 });
+
+test("unsupported video encoding rejects done and never announces", async () => {
+  const graffiti = local(), capture = await input(true);
+  const video = new MediaStream(capture.getVideoTracks());
+  const post = vi.spyOn(graffiti, "post");
+  vi.spyOn(VideoEncoder, "isConfigSupported").mockResolvedValue({ supported: false });
+  const publication = postStream(graffiti, video, { channels: ["unsupported"], value: {} }, alice);
+  await expect(publication.done).rejects.toThrow("encoders did not start");
+  expect(post).not.toHaveBeenCalled();
+  expect(video.active).toBe(true);
+}, 8000);
 
 test("an already-ended input fails setup and ending a video-only input closes the publication", async () => {
   const graffiti = local(), capture = await input(true), channel = crypto.randomUUID();

@@ -10,6 +10,8 @@ import {
 import { publicationExpiry } from "./presence.js";
 import { type Catalog, trackNames } from "./schema.js";
 
+const keyframeMs = 500;
+
 export interface PostedStream {
   /** Stable logical identity, also returned by discoverStreams. It is not an object URL. */
   id: string;
@@ -38,6 +40,34 @@ export function postStream<Schema extends JSONSchema = {}>(
   };
 }
 
+// A still canvas or screen can stop producing frames. Keep one frame so the
+// encoder can make a fresh keyframe for late viewers even during a pause.
+async function captureVideo(track: MediaStreamTrack, resources: Resources, lifetime: Effect) {
+  const input = resources.use(new Publish.Video.Capture({ source: track as Publish.Video.StreamTrack }));
+  const source = await defined(input.out.frames, lifetime);
+  if (!source || lifetime.abort.aborted) return;
+  let last: VideoFrame | undefined;
+  const release = () => { last?.close(); last = undefined; };
+  lifetime.cleanup(release);
+  const frames = source.subscribe(lifetime).pipeThrough(new TransformStream<VideoFrame, VideoFrame>({
+    start(output) {
+      lifetime.interval(() => {
+        const timestamp = Math.round(performance.now() * 1000);
+        if (last && track.enabled && !track.muted && timestamp - last.timestamp >= keyframeMs * 1000) {
+          output.enqueue(new VideoFrame(last, { timestamp }));
+        }
+      }, keyframeMs);
+    },
+    transform(frame, output) {
+      last?.close();
+      last = frame.clone();
+      output.enqueue(frame);
+    },
+    flush: release,
+  }));
+  return resources.use(new Publish.Video.Capture({ source: { frames, frameRate: track.getSettings().frameRate } }));
+}
+
 async function publish(
   graffiti: Graffiti, stream: MediaStream, object: GraffitiPostObject<{}>, session: GraffitiSession,
   id: string, lifetime: Effect,
@@ -48,6 +78,7 @@ async function publish(
   const videoTrack = stream.getVideoTracks().find(track => track.readyState === "live");
   const audioTrack = stream.getAudioTracks().find(track => track.readyState === "live");
   if (!videoTrack && !audioTrack) throw new TypeError("The stream has no live audio or video tracks");
+  if (videoTrack && !globalThis.VideoEncoder) throw new Error("Video publishing requires WebCodecs");
   const tracks = [videoTrack, audioTrack].filter(track => track !== undefined);
   const checkTracks = () => {
     if (tracks.some(track => track.readyState === "ended")) lifetime.close();
@@ -67,9 +98,9 @@ async function publish(
   lifetime.interval(checkTracks, announceIntervalMs);
 
   const origin = resources.use(new Origin.Producer());
-  const video = videoTrack && resources.use(new Publish.Video.Capture({ source: videoTrack as Publish.Video.StreamTrack }));
   // Start capture while still handling the application's gesture.
   const audio = audioTrack && resources.use(new Publish.Audio.Capture({ source: audioTrack as Publish.Audio.StreamTrack, channelCount: 1 }));
+  const video = videoTrack && await captureVideo(videoTrack, resources, lifetime);
   if (audio) await lifetime.race(prepareAudio());
   if (signal.aborted) return;
   const broadcast = resources.use(new Publish.Broadcast({
@@ -83,14 +114,18 @@ async function publish(
   const encoders = [];
   if (video) encoders.push(resources.use(new Publish.Video.Encoder("video", {
     broadcast, capture: video,
-    config: { codec: "avc1.42", maxBitrate: 600_000, keyframeInterval: Time.Milli(500) },
+    config: { codec: "avc1.42", maxBitrate: 600_000, keyframeInterval: Time.Milli(keyframeMs) },
   })));
   if (audio) encoders.push(resources.use(new Publish.Audio.Encoder("audio", {
     broadcast, capture: audio, codec: { mime: "opus", bitrate: 32_000, frameDuration: Time.Milli(20) },
   })));
-  // Subscribing before the encoders install their tracks can stall setup.
-  await Promise.all(encoders.map(encoder => defined(encoder.out.catalog, lifetime)));
+  // MoQ may only log a codec failure. Bound the wait without delaying a ready encoder.
+  const ready = await lifetime.race(
+    Promise.all(encoders.map(encoder => defined(encoder.out.catalog, lifetime))),
+    pause(5000, lifetime),
+  );
   if (signal.aborted) return;
+  if (!ready) throw new Error("Stream encoders did not start within five seconds");
 
   const pendingDeletes = new Set<Promise<void>>();
   let failure: { error: unknown } | undefined;

@@ -3,7 +3,7 @@ import { GraffitiRealtime } from "/realtime/index.js";
 import { postStream, discoverStreams } from "/streaming/index.js";
 
 const $ = id => document.getElementById(id);
-const version = 16;
+const version = 17;
 const run = crypto.randomUUID();
 const entries = [];
 const publications = new Map();
@@ -83,7 +83,21 @@ history.replaceState(null, "", `#${new URLSearchParams({ channel })}`);
 $("channel").value = channel;
 $("login").disabled = false;
 $("identity").textContent = "Viewing public streams. Sign in to share.";
-$("login").onclick = () => (session ? graffiti.logout(session) : graffiti.login()).catch(error => report("Account", error));
+$("login").onclick = async () => {
+  const writer = session;
+  if (!writer) return graffiti.login().catch(error => report("Account", error));
+  $("login").disabled = $("start").disabled = true;
+  try {
+    // Deleting queued frames still requires a valid session. Each done handler reports errors.
+    await Promise.allSettled(Array.from(publications.values(), publication => publication.stop()));
+    await graffiti.logout(writer);
+  } catch (error) {
+    report("Sign-out", error);
+  } finally {
+    $("login").disabled = false;
+    $("start").disabled = !session;
+  }
+};
 graffiti.sessionEvents.addEventListener("login", event => {
   if (event.detail.error) { report("Sign-in", event.detail.error); return; }
   session = event.detail.session;
@@ -124,7 +138,8 @@ function button(parent, label, action) {
 
 $("start").onclick = async () => {
   const writer = session;
-  if (!writer) return;
+  const cancelled = () => writer !== session || $("login").disabled;
+  if (!writer || cancelled()) return;
   $("start").disabled = true;
   $("error").textContent = "";
   const mode = $("mode").value;
@@ -135,10 +150,12 @@ $("start").onclick = async () => {
       : await navigator.mediaDevices.getUserMedia({ audio: mode !== "camera", video: mode === "audio" ? false : {
         width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 15 },
       } });
+    if (cancelled()) return;
     const label = $("label").value.trim() || $("mode").selectedOptions[0].textContent;
     view = card("local", `You — ${label}`);
     view.video.srcObject = input;
     await view.video.play();
+    if (cancelled()) return;
     publication = postStream(graffiti, input, { channels: [channel], value: { label, instance: run } }, writer);
     publications.set(publication.id, publication);
     view.status.textContent = "Sharing · local preview muted";
@@ -151,9 +168,14 @@ $("start").onclick = async () => {
     });
   } catch (error) {
     await publication?.stop().catch(() => {});
-    input?.getTracks().forEach(track => track.stop()); view?.element.remove();
     report("Start sharing", error);
-  } finally { $("start").disabled = !session; }
+  } finally {
+    if (!publication) {
+      input?.getTracks().forEach(track => track.stop());
+      view?.element.remove();
+    }
+    $("start").disabled = !session || $("login").disabled;
+  }
 };
 
 async function receive(source) {

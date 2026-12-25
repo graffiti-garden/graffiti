@@ -274,10 +274,10 @@ then build the actual browser packages used by the fixture:
 npx playwright install chromium firefox
 npm run build --workspace @graffiti-garden/implementation-decentralized
 npm run build --workspace @graffiti-garden/wrapper-realtime
-npm run build --workspace @graffiti-garden/streaming
-PERF_LABEL=chromium npm run test:performance --workspace @graffiti-garden/streaming
-PERF_BROWSER=firefox PERF_FAKE_CAMERA=1 PERF_HISTORY=5000 PERF_FRESH_PAGES=1 PERF_SECONDS=120 PERF_LABEL=firefox-soak npm run test:performance --workspace @graffiti-garden/streaming
-PERF_BROWSER=firefox PERF_SHARED=0 PERF_FAKE_CAMERA=1 PERF_FRESH_PAGES=1 PERF_LABEL=firefox-isolated npm run test:performance --workspace @graffiti-garden/streaming
+npm run build --workspace @graffiti-garden/helper-streams
+PERF_LABEL=chromium npm run test:performance --workspace @graffiti-garden/helper-streams
+PERF_BROWSER=firefox PERF_FAKE_CAMERA=1 PERF_HISTORY=5000 PERF_FRESH_PAGES=1 PERF_SECONDS=120 PERF_LABEL=firefox-soak npm run test:performance --workspace @graffiti-garden/helper-streams
+PERF_BROWSER=firefox PERF_SHARED=0 PERF_FAKE_CAMERA=1 PERF_FRESH_PAGES=1 PERF_LABEL=firefox-isolated npm run test:performance --workspace @graffiti-garden/helper-streams
 ```
 
 Run performance cases sequentially, without other test/build workloads. Shared
@@ -979,7 +979,7 @@ services, 1,500 canceled historical objects, a completed call and reload, then
 30 seconds of generated A/V. Command:
 
 ```sh
-PERF_SECONDS=30 PERF_HISTORY=1500 PERF_SHARED=0 PERF_RELOAD=1 PERF_LABEL=separate-outbox-final npm run test:performance -w @graffiti-garden/streaming
+PERF_SECONDS=30 PERF_HISTORY=1500 PERF_SHARED=0 PERF_RELOAD=1 PERF_LABEL=separate-outbox-final npm run test:performance -w @graffiti-garden/helper-streams
 ```
 
 - Video: 14.93 decoded frames/s; median lag 159 ms, p95 189 ms.
@@ -1031,7 +1031,7 @@ harness; realtime has its own suite. Historical results above describe the old
 API, signaling, retention and measurement methods.
 
 ```sh
-PERF_SECONDS=30 PERF_HISTORY=0 PERF_RELOAD=1 PERF_LABEL=native-streams-final npm run test:performance -w @graffiti-garden/streaming
+PERF_SECONDS=30 PERF_HISTORY=0 PERF_RELOAD=1 PERF_LABEL=native-streams-final npm run test:performance -w @graffiti-garden/helper-streams
 ```
 
 After a completed call and reload, the 30-second Chromium run measured:
@@ -1076,7 +1076,7 @@ establish a fix for those stalls. No buffer increase or relaxed assertion was ad
 The final run, after the catalog simplification, passed:
 
 ```sh
-PERF_SECONDS=30 PERF_HISTORY=0 PERF_RELOAD=1 PERF_LABEL=streaming-review-final npm run test:performance -w @graffiti-garden/streaming
+PERF_SECONDS=30 PERF_HISTORY=0 PERF_RELOAD=1 PERF_LABEL=streaming-review-final npm run test:performance -w @graffiti-garden/helper-streams
 ```
 
 - 449 decoded video frames (14.97/s) and all 1,500 audio packets decoded.
@@ -1101,7 +1101,7 @@ In this run, discovery waited for an advancing renewal before reporting a source
 Receivers and discovery measured the three-second timeout on their own monotonic clocks.
 
 ```sh
-PERF_SECONDS=30 PERF_HISTORY=1500 PERF_RELOAD=1 PERF_LABEL=pr130-merged-reload npm run test:performance --workspace @graffiti-garden/streaming
+PERF_SECONDS=30 PERF_HISTORY=1500 PERF_RELOAD=1 PERF_LABEL=pr130-merged-reload npm run test:performance --workspace @graffiti-garden/helper-streams
 ```
 
 After 1,500 post/delete pairs and a completed call, the reloaded Chromium pages

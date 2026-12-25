@@ -56,7 +56,7 @@ The repository also contains three relatively simple example apps that demonstra
                       └──────────┘ └──────────┘ └──────────┘
 ```
 
-[Extras](./extras/) provide additional capabilities alongside the Graffiti API. [Streaming](./extras/streaming/) publishes and plays live audio/video through ordinary Graffiti objects, over any implementation. It is independent of the realtime wrapper and frontend frameworks.
+[Helpers](./helpers/) build on the Graffiti API. The [streams helper](./helpers/streams/) publishes and plays live audio and video through ordinary Graffiti objects. It needs an implementation that delivers objects before they are deleted, typically within 250 ms. With Local, use `new GraffitiLocal({ continueBuffer: 0 })`.
 
 ## Development
 

@@ -2,7 +2,7 @@ import type { Graffiti, GraffitiReadOptions } from "@graffiti-garden/api";
 import { Group, Origin, Time, type Track } from "@moq/net";
 import type { Effect } from "@moq/signals";
 import { prepareAudio } from "./audio.js";
-import { broadcastName, bufferMs, maxObjectSize, Resources, start } from "./common.js";
+import { broadcastName, bufferMs, Resources, start } from "./common.js";
 import { frameSchema, sourceSchema, trackNames, type Frame, type FrameObject, type Announcement } from "./schema.js";
 import { poll } from "./poll.js";
 import type { Lease } from "./presence.js";
@@ -60,7 +60,7 @@ async function receive(
     await describe();
     void output.then(stream => { if (!lifetime.abort.aborted) onReady(stream); });
     const schema = { anyOf: [sourceSchema(source), frameSchema(source)] } as const;
-    for await (const entry of poll(graffiti, source.channels, schema, { ...options, maxSize: maxObjectSize }, lifetime)) {
+    for await (const entry of poll(graffiti, source.channels, schema, options, lifetime)) {
       if (entry?.error) console.warn("Stream discovery:", entry.error);
       else if (entry && !entry.tombstone) {
         // Both forms are validated by the combined wire schema above.

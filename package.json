@@ -19,7 +19,7 @@
     "implementations/local",
     "implementations/decentralized/client",
     "wrappers/realtime",
-    "extras/streaming",
+    "helpers/streams",
     "wrappers/synchronize",
     "wrappers/iframe-rpc",
     "plugins/vue",

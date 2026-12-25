@@ -9,9 +9,9 @@ function checkExports(streaming) {
 
 // Exercise the package exports before the browser suite aliases the browser bundle.
 test("ESM loads without browser globals", async () => {
-  checkExports(await import("@graffiti-garden/streaming"));
+  checkExports(await import("@graffiti-garden/helper-streams"));
 });
 
 test("CommonJS loads without browser globals", () => {
-  checkExports(createRequire(import.meta.url)("@graffiti-garden/streaming"));
+  checkExports(createRequire(import.meta.url)("@graffiti-garden/helper-streams"));
 });
