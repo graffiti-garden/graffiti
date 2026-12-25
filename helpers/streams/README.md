@@ -72,7 +72,7 @@ try {
 }
 ```
 
-`discoverStreams(graffiti, channels, schema, options?)` returns an async generator. Pass a session or Graffiti read options (`session`, `maxSize`, `refresh`) as the last argument for authenticated reads. Omit it to discover public streams. The default maximum object size is 3 MiB. Smaller limits can exclude video frames.
+`discoverStreams(graffiti, channels, schema, options?)` returns an async generator. Pass a session or Graffiti read options (`session`, `maxSize`, `refresh`) as the last argument for authenticated reads. Omit it to discover public streams. The default maximum object size is 3 MiB. A smaller limit can admit audio and setup data while dropping every video keyframe. If a received stream plays audio but shows no picture, retry with a larger limit.
 
 - The first `next()` starts discovery. The schema matches the whole Graffiti object at a join point. Each matching publication yields `{ id, object, stream }` once its tracks are ready. Use `id` to identify it. The object's URL is temporary.
 - Playback continues between reads. After roughly three seconds without fresh media, discovery stops that stream's tracks and yields `{ id, object, tombstone: true }`. A publication that starts and ends between reads is skipped.

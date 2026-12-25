@@ -69,16 +69,17 @@ export function createPlayer(life: Lifetime, header: Header, ready: (stream: Med
       header.video && life.ready(player.video.source.out.track),
     ]);
     if (life.abort.aborted) return;
-    const stream = new MediaStream();
-    life.cleanup(() => stream.getTracks().forEach(track => track.stop()));
-    if (header.video) stream.addTrack(canvas.captureStream().getVideoTracks()[0]);
+    // The application can change membership of the returned MediaStream.
+    const tracks: MediaStreamTrack[] = [];
+    life.cleanup(() => tracks.forEach(track => track.stop()));
+    if (header.video) tracks.push(canvas.captureStream().getVideoTracks()[0]);
     if (audio) {
       const destination = (audio.context as AudioContext).createMediaStreamDestination();
       audio.connect(destination);
       life.cleanup(() => audio.disconnect(destination));
-      stream.addTrack(destination.stream.getAudioTracks()[0]);
+      tracks.push(destination.stream.getAudioTracks()[0]);
     }
-    ready(stream);
+    ready(new MediaStream(tracks));
   }
   void timeout(ms(5000), output()).catch(life.fail);
 
@@ -87,7 +88,7 @@ export function createPlayer(life: Lifetime, header: Header, ready: (stream: Med
     const write = media[frame.track];
     if (!write) return false;
     const update = frame.header && frame.header.version > version ? frame.header : undefined;
-    // stop() can close a group while a Blob is being read.
+    // return() can close a group while a Blob is being read.
     const bytes = await life.wait(Promise.all([frame.payload.arrayBuffer(), update?.catalog.arrayBuffer()]));
     if (!bytes || life.abort.aborted) return false;
     if (update && bytes[1]) {

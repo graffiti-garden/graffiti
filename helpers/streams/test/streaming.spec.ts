@@ -537,11 +537,34 @@ test("a late delete error rejects both stop and done", async () => {
   await expect(post.done).rejects.toBe(failure);
 });
 
-test("return can interrupt a video frame read without writing to closed MoQ tracks", async () => {
+test("cleanup owns the original output tracks even if the application changes the stream", async () => {
   const graffiti = local(), channel = crypto.randomUUID();
+  publish(graffiti, await input(true), channel);
+  const { discovery, stream } = await firstStream(graffiti, channel);
+  const original = stream.getTracks();
+  const added = (await input()).getAudioTracks()[0];
+  for (const track of original) stream.removeTrack(track);
+  stream.addTrack(added);
+  await discovery.return();
+  expect(added.readyState).toBe("live");
+  expect(original.every(track => track.readyState === "ended")).toBe(true);
+});
+
+test("local references resolve against the application's schema", async () => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  const schema = {
+    definitions: { author: { const: alice.actor } },
+    properties: { actor: { $ref: "#/definitions/author" } },
+  } as const;
+  const pub = publish(graffiti, await input(), channel);
+  const discovery = closeAfterTest(discoverStreams(graffiti, [channel], schema));
+  expect(await next(discovery)).toMatchObject({ id: pub.id, stream: expect.any(MediaStream) });
+});
+
+function stallVideoRead(graffiti: Graffiti) {
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const read = graffiti.continueDiscover.bind(graffiti);
-  let block = false;
+  let block = true;
   spy(graffiti, "continueDiscover").mockImplementation((...args) => {
     const iterator = read<{}>(...args);
     const next = iterator.next.bind(iterator);
@@ -559,16 +582,31 @@ test("return can interrupt a video frame read without writing to closed MoQ trac
     };
     return iterator;
   });
+  onTestFinished(() => release.resolve());
+  return entered.promise;
+}
+
+test("return can interrupt a video frame read without writing to closed MoQ tracks", async () => {
+  const graffiti = local(), channel = crypto.randomUUID();
   publish(graffiti, await input(true), channel);
   const { discovery, stream } = await firstStream(graffiti, channel);
-  block = true;
-  try {
-    await entered.promise;
-    await discovery.return();
-    expect(stream.active).toBe(false);
-  } finally { release.resolve(); }
+  await stallVideoRead(graffiti);
+  await discovery.return();
+  expect(stream.active).toBe(false);
   expect((await discovery.next()).done).toBe(true);
 }, 5500);
+
+test("a stalled video payload cannot expire an unrelated audio publication", async () => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  publish(graffiti, await input(), channel);
+  const { discovery, stream } = await firstStream(graffiti, channel);
+  const camera = publish(graffiti, await input(true), channel);
+  expect(await next(discovery)).toMatchObject({ id: camera.id });
+  await stallVideoRead(graffiti);
+  await sleep(3500);
+  expect(stream.active).toBe(true);
+  await expectAudio(stream);
+});
 
 test("an invalid schema rejects the first next before playback", async () => {
   const discovery = discoverStreams(local(), ["room"], { type: "invalid" } as never);

@@ -5,7 +5,7 @@ import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import { Lifetime, lifetimeMs, ms } from "./common.js";
 import { poll } from "./poll.js";
 import { createPlayer } from "./receive.js";
-import { frameSchema, streamId, type FrameObject, type Header } from "./schema.js";
+import { frameSchema, streamId, type Frame, type FrameObject, type Header } from "./schema.js";
 
 export type StreamResult<Schema extends JSONSchema = {}> =
   | { error: Error; id?: string; origin?: string }
@@ -18,7 +18,7 @@ type Source = {
   life: Lifetime;
   last: number;
   timestamp: number;
-  feed?: ReturnType<typeof createPlayer>;
+  writer?: WritableStreamDefaultWriter<Frame>;
 };
 
 /**
@@ -76,13 +76,20 @@ export function discoverStreams<const Schema extends JSONSchema>(
 
       // Keep a failed source until expiry so later frames cannot restart it.
       life.cleanup(() => {
-        source.feed = undefined;
+        void source.writer?.abort();
+        source.writer = undefined;
         if (life.error == null || watch.abort.aborted) return;
         const error = life.error instanceof Error ? life.error : new Error(String(life.error));
         emit(`failure:${id}`, { id, error });
       });
-      try { source.feed = createPlayer(life, header, ready); }
-      catch (error) { life.fail(error); }
+      try {
+        // Serialize Blob reads within one publication. A slow read must not
+        // block unrelated players or leave an unbounded backlog.
+        const feed = createPlayer(life, header, ready);
+        source.writer = new WritableStream<Frame>({
+          async write(frame) { if (await feed(frame)) source.last = performance.now(); },
+        }, { highWaterMark: 64 }).getWriter();
+      } catch (error) { life.fail(error); }
       return source;
     }
 
@@ -99,8 +106,11 @@ export function discoverStreams<const Schema extends JSONSchema>(
       }
       const newer = frame.timestamp > source.timestamp;
       if (newer) source.timestamp = frame.timestamp;
-      const progressed = source.feed ? await source.feed(frame).catch(source.life.fail) : newer;
-      if (progressed) source.last = performance.now();
+      if (!source.writer) {
+        if (newer) source.last = performance.now();
+      } else if (source.writer.desiredSize) {
+        void source.writer.write(frame).catch(source.life.fail);
+      }
     }
   }
 

@@ -102,8 +102,4 @@ increased the gzip size of the standalone browser bundle from 159 KB to
 | `PERF_STORAGE_DETAILS=1` | Record individual cache operations. |
 | `PERF_FAKE_CAMERA=1` | Use the browser's simulated camera in Chromium or Firefox. |
 
-The standalone scripts in this directory isolate browser storage behavior.
-`cache-lifecycle.mjs` compares temporary and persistent WebKit contexts,
-`cache-reload.mjs` checks reused keys across reloads, and `cache-scale.mjs`
-measures lookup and enumeration costs as history grows. Run them with Node.
 For camera, screen sharing and sign-out checks, see the [device demo](../../demo/README.md).

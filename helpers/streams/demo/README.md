@@ -1,10 +1,10 @@
 # Device demo
 
-Build the dependencies and run the demo from the monorepo root.
+From the monorepo root, install the dependencies once and build the workspaces the demo uses.
 
 ```sh
-npm run build --workspace @graffiti-garden/implementation-decentralized
-npm run build --workspace @graffiti-garden/wrapper-realtime
+npm ci
+npm run build -w api -w wrappers/runtime-types -w implementations/utils/modal -w implementations/decentralized/client -w wrappers/realtime
 npm run demo --workspace @graffiti-garden/helper-streams
 ```
 

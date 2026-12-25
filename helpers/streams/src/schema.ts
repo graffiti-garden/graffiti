@@ -30,10 +30,12 @@ const packet = {
 // Only join points carry application metadata. Other frames can feed an
 // already matched player, but can never create one.
 export function frameSchema(match: JSONSchema) {
+  // Keep local $refs relative to the application schema when nesting it.
+  const scoped: JSONSchema = typeof match === "boolean" ? match : { $id: "urn:graffiti:stream-query", ...match };
   return {
     ...packet,
     if: { properties: { value: { properties: { moq: { required: ["header"] } } } } },
-    then: match,
+    then: scoped,
   } as const satisfies JSONSchema;
 }
 
