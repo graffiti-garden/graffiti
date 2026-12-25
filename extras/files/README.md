@@ -84,7 +84,7 @@ determines the source and MIME type, so `src`, `srcset`, `srcdoc`, `href`,
 
 Use `alt=""` for a decorative image. HTML files open in an iframe with
 `sandbox=""` by default. Set `sandbox` on `<graffiti-file>` to choose the
-permissions.
+permissions. Changing them reloads the iframe using the same file.
 
 In JavaScript, set `element.url` and, for private files, `element.session`.
 `element.accept` takes the same list of MIME types as `getFile` or a

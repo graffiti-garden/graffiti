@@ -241,15 +241,18 @@ test("an HTML file honors iframe attributes and changing accept removes rejected
   element.setAttribute("accept", "image/*, text/html, audio/*");
   element.setAttribute("srcdoc", "Other content");
   element.setAttribute("title", "Greeting");
-  element.setAttribute("sandbox", "allow-scripts");
+  element.setAttribute("sandbox", "allow-same-origin");
+  const get = vi.spyOn(graffiti, "get");
   document.body.append(element);
   const frame = await vi.waitUntil(() => element.querySelector("iframe"));
   expect(frame.hasAttribute("srcdoc")).toBe(false);
   expect(frame.title).toBe("Greeting");
-  expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+  // Only a same-origin document is accessible through contentDocument.
+  await vi.waitUntil(() => frame.contentDocument?.body?.textContent === "Hello");
   element.removeAttribute("sandbox");
-  await Promise.resolve();
+  await vi.waitUntil(() => frame.contentDocument === null);
   expect(frame.getAttribute("sandbox")).toBe("");
+  expect(get).toHaveBeenCalledTimes(1);
 
   const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
   element.setAttribute("accept", "image/*");

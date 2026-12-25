@@ -2,9 +2,14 @@ import type { Graffiti, GraffitiSession } from "@graffiti-garden/api";
 import { mimeType } from "./accept.js";
 import { getFile, type GraffitiFile } from "./files.js";
 
+// Node callers can use the file helpers without including DOM types.
+type BrowserHTMLElement = typeof globalThis extends { HTMLElement: { prototype: infer T } }
+  ? T
+  : never;
+
 declare global {
   interface HTMLElementTagNameMap {
-    "graffiti-file": HTMLElement & {
+    "graffiti-file": BrowserHTMLElement & {
       url: string;
       get accept(): string[];
       set accept(value: readonly string[] | string | undefined);
@@ -32,7 +37,13 @@ function forwardAttributes(host: HTMLElement, child: HTMLElement) {
     // Keep IDs unique and avoid handling a bubbling event twice.
     if (name === "id" || name.startsWith("on")) return;
     const value = host.getAttribute(name) ?? defaults.get(name);
+
+    // An iframe applies new sandbox permissions only when it navigates.
+    const reloadFrame = name === "sandbox" && child instanceof HTMLIFrameElement &&
+      child.isConnected && child.getAttribute(name) !== value;
     setAttribute(child, name, value);
+    if (reloadFrame) child.src = child.src;
+
     // The muted attribute alone only sets the initial playback state.
     if (name === "muted" && child instanceof HTMLMediaElement) child.muted = value != null;
   }
