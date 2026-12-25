@@ -8,7 +8,7 @@ import {
   normalizeGraffitiReadOptions,
   isMediaAcceptable,
 } from "@graffiti-garden/api/utilities";
-import { blobToBase64, base64ToBlob } from "./utilities";
+import { blobToBase64, base64ToBlob } from "./utilities.js";
 
 const MEDIA_OBJECT_SCHEMA = {
   properties: {
