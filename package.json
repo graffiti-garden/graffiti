@@ -23,6 +23,7 @@
     "wrappers/iframe-rpc",
     "plugins/vue",
     "helpers/files",
+    "helpers/streams",
     "wrappers/data-guard/client",
     "wrappers/data-guard/host",
     "wrappers/data-guard/example",
