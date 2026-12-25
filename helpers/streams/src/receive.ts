@@ -1,124 +1,99 @@
-import type { Graffiti, GraffitiReadOptions } from "@graffiti-garden/api";
-import { Group, Origin, Time, type Track } from "@moq/net";
-import type { Effect } from "@moq/signals";
-import { prepareAudio } from "./audio.js";
-import { broadcastName, bufferMs, Resources, start } from "./common.js";
-import { frameSchema, sourceSchema, trackNames, type Frame, type FrameObject, type Announcement } from "./schema.js";
-import { poll } from "./poll.js";
-import type { Lease } from "./presence.js";
-import { createOutput } from "./output.js";
+import { timeout } from "@moq/clock";
+import { Origin, Time, type Group, type Track } from "@moq/net";
+import { Player } from "@moq/watch";
+import { lifetimeMs, ms, name, requireAudio, type Lifetime } from "./common.js";
+import type { Frame, Header } from "./schema.js";
 
-export interface ReceivedStream {
-  /** Resolves with native tracks when ready. Stopping before then rejects with AbortError. */
-  stream: Promise<MediaStream>;
-  /** Resolves after stop or source expiry. Rejects if setup or reception fails. */
-  done: Promise<void>;
-  /** Stop at any time, including during setup, and wait for cleanup. */
-  stop(): Promise<void>;
+// Graffiti may reorder, duplicate or skip objects. MoQ needs consecutive
+// frames within a group. A new group supersedes any gaps in the old one.
+function writer(track: Track.Producer) {
+  let group: Group.Producer | undefined;
+  let key = -1, next = 0, size = 0;
+  const pending = new Map<number, Group.Frame>();
+
+  return (frame: Frame, payload: Uint8Array) => {
+    if (frame.group < key) return false;
+    if (frame.group > key) {
+      group?.finish();
+      group = undefined;
+      key = frame.group;
+      next = size = 0;
+      pending.clear();
+    }
+    if (frame.frame < next || pending.has(frame.frame)) return false;
+    size += payload.byteLength;
+    if (size > 8 * 1024 * 1024) throw new Error("Too many buffered stream bytes");
+    pending.set(frame.frame, { timestamp: Time.Timestamp.fromMicros(frame.timestamp), payload });
+    let data = pending.get(next);
+    if (!data) return false;
+    do {
+      // Each audio packet is a complete group. Video can have dependent frames.
+      if (frame.track === "audio") track.writeFrame(data);
+      else if (group) group.writeFrame(data);
+      else group = track.appendGroup(data);
+      size -= data.payload.byteLength;
+      pending.delete(next++);
+      data = pending.get(next);
+    } while (data);
+    return true;
+  };
 }
 
-/** Internal entry point: obtain receivers through discoverStreams results. */
-export function receiveStream(
-  graffiti: Graffiti, lease: Lease, options: GraffitiReadOptions,
-): ReceivedStream {
-  const ready = Promise.withResolvers<MediaStream>();
-  const receiver = start(async lifetime => {
-    await receive(graffiti, lease, options, lifetime, ready.resolve);
-    // Settle a still-pending stream if reception ends during setup.
-    ready.reject(lifetime.abort.reason ?? new Error("The stream ended during setup"));
-  });
-  void receiver.done.catch(ready.reject);
-  void ready.promise.catch(() => {});
-  return { stream: ready.promise, ...receiver };
-}
+/** Feed an in-memory MoQ player. Only Graffiti connects the two devices. */
+export function createPlayer(life: Lifetime, header: Header, ready: (stream: MediaStream) => void) {
+  if (!header.video && !header.audio) throw new Error("Empty stream");
+  if (header.video && !globalThis.VideoDecoder) throw new Error("Video playback requires WebCodecs");
+  if (header.audio) requireAudio();
+  const origin = life.use(new Origin.Producer());
+  const route = life.use(origin.route(name, { hidden: true }));
+  const catalog = life.use(route.broadcast.createTrack("catalog.json", { timescale: Time.Timescale.MILLI })!);
+  const open = (track: string) => writer(life.use(route.broadcast.createTrack(track, {
+    timescale: Time.Timescale.MICRO, maxAge: ms(lifetimeMs),
+  })!));
+  const media = { video: header.video && open("video"), audio: header.audio && open("audio") };
+  route.announce();
 
-async function receive(
-  graffiti: Graffiti, lease: Lease, options: GraffitiReadOptions,
-  lifetime: Effect, onReady: (stream: MediaStream) => void,
-) {
-  const source = lease.announcement;
-  if (lease.expired()) throw new Error("This stream is no longer live");
-  if (source.value.liveStream.audio) await lifetime.race(prepareAudio());
-  if (lifetime.abort.aborted) return;
-  const resources = new Resources();
-  try {
-    const origin = resources.use(new Origin.Producer());
-    const broadcast = resources.use(origin.createBroadcast(broadcastName));
-    const receivers = new Map<string, TrackReceiver>();
-    for (const name of trackNames(source.value.liveStream)) {
-      const track = broadcast.createTrack(name, {
-        timescale: Time.Timescale.MICRO, maxAge: Time.Milli(name === "catalog.json" ? 0 : bufferMs),
-      });
-      receivers.set(name, resources.use(new TrackReceiver(track)));
-    }
-    // Subscribe before feeding the first catalog, or playback can stall until a later revision.
-    broadcast.announce();
-    const output = createOutput(origin, source.value.liveStream, resources);
-    const describe = () => receivers.get("catalog.json")!.receive({
-      ...lease.announcement.value.liveStream.catalog, frame: 0, timestamp: 0,
-    });
-    await describe();
-    void output.then(stream => { if (!lifetime.abort.aborted) onReady(stream); });
-    const schema = { anyOf: [sourceSchema(source), frameSchema(source)] } as const;
-    for await (const entry of poll(graffiti, source.channels, schema, options, lifetime)) {
-      if (entry?.error) console.warn("Stream discovery:", entry.error);
-      else if (entry && !entry.tombstone) {
-        // Both forms are validated by the combined wire schema above.
-        if ("liveStream" in entry.object.value) {
-          const previous = lease;
-          lease = lease.renew(entry.object as Announcement);
-          if (lease !== previous) await describe();
-        } else {
-          const frame = (entry.object as FrameObject).value.moq;
-          if (!lease.expired(frame)) await receivers.get(frame.track)?.receive(frame);
-        }
-      }
-      // A renewal received at the deadline still keeps this receiver alive.
-      if (lease.expired()) return;
-    }
-  } finally {
-    resources.close();
-  }
-}
-
-type Packet = Pick<Frame, "group" | "frame" | "timestamp" | "payload">;
-
-/** Reassemble unordered discovery results without holding up other tracks. */
-class TrackReceiver {
-  private group?: Group.Producer;
-  private next = 0;
-  private pending = new Map<number, Packet>();
-
-  constructor(private track: Track.Producer) {}
-
-  async receive(frame: Packet) {
-    if (this.group && frame.group < this.group.sequence) return;
-    if (!this.group || frame.group > this.group.sequence) {
-      this.group?.close();
-      this.group = new Group.Producer(frame.group);
-      this.track.writeGroup(this.group);
-      this.pending.clear();
-      this.next = 0;
-    }
-    if (frame.frame < this.next) return;
-    if (frame.payload.size > 2 * 1024 * 1024) throw new Error("Stream frame is too large");
-    this.pending.set(frame.frame, frame);
-    // Missing frames wait only within this group; a new keyframe starts afresh.
-    // Bound memory even if an author advertises frames that never arrive.
-    let bytes = 0;
-    for (const pending of this.pending.values()) bytes += pending.payload.size;
-    if (bytes > 8 * 1024 * 1024) throw new Error("Stream group is too large");
-    while (this.pending.has(this.next)) {
-      const ready = this.pending.get(this.next)!;
-      this.group.writeFrame({ payload: new Uint8Array(await ready.payload.arrayBuffer()), timestamp: Time.Timestamp.fromMicros(ready.timestamp) });
-      this.pending.delete(this.next++);
-    }
-    if (this.track.name !== "video" && this.next) this.group.close();
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 1;
+  const player = life.use(new Player({
+    origin, name, delay: ms(120), video: { canvas, visible: "always", backend: "2d" }, audio: { volume: 0 },
+  }));
+  for (const component of [player.broadcast, player.audio, player.video, player.renderer, player.audio.source, player.video.source]) {
+    life.watch(component.out.error, life.fail);
   }
 
-  close() {
-    this.pending.clear();
-    this.group?.close();
-    this.track.close();
+  // The application owns playback. Route audio to the returned track only.
+  async function output() {
+    const [audio] = await Promise.all([
+      header.audio && life.ready(player.audio.out.root),
+      header.video && life.ready(player.video.source.out.track),
+    ]);
+    if (life.abort.aborted) return;
+    const stream = new MediaStream();
+    life.cleanup(() => stream.getTracks().forEach(track => track.stop()));
+    if (header.video) stream.addTrack(canvas.captureStream().getVideoTracks()[0]);
+    if (audio) {
+      const destination = (audio.context as AudioContext).createMediaStreamDestination();
+      audio.connect(destination);
+      life.cleanup(() => audio.disconnect(destination));
+      stream.addTrack(destination.stream.getAudioTracks()[0]);
+    }
+    ready(stream);
   }
+  void timeout(ms(5000), output()).catch(life.fail);
+
+  let version = -1;
+  return async (frame: Frame) => {
+    const write = media[frame.track];
+    if (!write) return false;
+    const update = frame.header && frame.header.version > version ? frame.header : undefined;
+    // stop() can close a group while a Blob is being read.
+    const bytes = await life.wait(Promise.all([frame.payload.arrayBuffer(), update?.catalog.arrayBuffer()]));
+    if (!bytes || life.abort.aborted) return false;
+    if (update && bytes[1]) {
+      version = update.version;
+      catalog.writeFrame({ timestamp: Time.Timestamp.fromMillis(version), payload: new Uint8Array(bytes[1]) });
+    }
+    return write(frame, new Uint8Array(bytes[0]));
+  };
 }

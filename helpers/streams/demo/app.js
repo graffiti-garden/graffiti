@@ -3,13 +3,13 @@ import { GraffitiRealtime } from "/realtime/index.js";
 import { postStream, discoverStreams } from "/streaming/index.js";
 
 const $ = id => document.getElementById(id);
-const version = 17;
+const version = 19;
 const run = crypto.randomUUID();
 const entries = [];
-const publications = new Map();
-const receivers = new Map();
+const publications = new Set();
+const views = new Map();
 const traffic = { frames: 0, bytes: 0, deleted: 0, maxLifetimeMs: 0 };
-const uploads = { audio: 0, video: 0, announcements: 0, other: 0 };
+const uploads = { audio: 0, video: 0, other: 0 };
 const pending = new Map();
 const peers = new Set();
 let session;
@@ -51,7 +51,6 @@ buckets.put = (...args) => {
     const { value } = storageRecordEncoder.decode(args[2]);
     const track = value.moq?.track;
     if (track === "audio" || track === "video") kind = track;
-    else if (value.liveStream) kind = "announcements";
   } catch { /* Other bucket writes may use a different record format. */ }
   uploads[kind]++;
   log("Storage upload attempted", { kind });
@@ -60,10 +59,10 @@ buckets.put = (...args) => {
 const post = graffiti.post.bind(graffiti), remove = graffiti.delete.bind(graffiti);
 graffiti.post = async (...args) => {
   const object = await post(...args);
-  if (object.value.moq || object.value.liveStream) pending.set(object.url, performance.now());
   if (object.value.moq) {
+    pending.set(object.url, performance.now());
     traffic.frames++;
-    traffic.bytes += object.value.moq.payload.size;
+    traffic.bytes += object.value.moq.payload.size + (object.value.moq.header?.catalog.size ?? 0);
   }
   return object;
 };
@@ -83,13 +82,14 @@ history.replaceState(null, "", `#${new URLSearchParams({ channel })}`);
 $("channel").value = channel;
 $("login").disabled = false;
 $("identity").textContent = "Viewing public streams. Sign in to share.";
+// Each publication reports its own errors. Wait for every pending delete before logout.
+const stopSharing = () => Promise.allSettled(Array.from(publications, publication => publication.stop()));
 $("login").onclick = async () => {
   const writer = session;
   if (!writer) return graffiti.login().catch(error => report("Account", error));
   $("login").disabled = $("start").disabled = true;
   try {
-    // Deleting queued frames still requires a valid session. Each done handler reports errors.
-    await Promise.allSettled(Array.from(publications.values(), publication => publication.stop()));
+    await stopSharing();
     await graffiti.logout(writer);
   } catch (error) {
     report("Sign-out", error);
@@ -113,7 +113,7 @@ graffiti.sessionEvents.addEventListener("logout", event => {
   $("identity").textContent = "Signed out. Viewing public streams.";
   $("login").textContent = "Sign in";
   $("start").disabled = true;
-  for (const publication of publications.values()) void publication.stop().catch(error => report("Stop sharing", error));
+  void stopSharing();
 });
 graffiti.sessionEvents.addEventListener("initialized", event => {
   if (event.detail?.error) report("Restore sign-in", event.detail.error);
@@ -157,85 +157,74 @@ $("start").onclick = async () => {
     await view.video.play();
     if (cancelled()) return;
     publication = postStream(graffiti, input, { channels: [channel], value: { label, instance: run } }, writer);
-    publications.set(publication.id, publication);
+    publications.add(publication);
+    $("start").disabled = false;
     view.status.textContent = "Sharing · local preview muted";
     button(view.actions, "Stop sharing", () => publication.stop());
     log("Sharing", { id: publication.id, mode });
-    void publication.done.catch(error => report("Publishing", error)).finally(() => {
-      input.getTracks().forEach(track => track.stop());
-      publications.delete(publication.id); view.element.remove();
-      log("Sharing ended", { id: publication.id });
-    });
+    await publication.done;
   } catch (error) {
-    await publication?.stop().catch(() => {});
-    report("Start sharing", error);
+    report(publication ? "Publishing" : "Start sharing", error);
   } finally {
-    if (!publication) {
-      input?.getTracks().forEach(track => track.stop());
-      view?.element.remove();
+    input?.getTracks().forEach(track => track.stop());
+    view?.element.remove();
+    if (publication) {
+      publications.delete(publication);
+      log("Sharing ended", { id: publication.id });
+    } else if (writer === session) {
+      $("start").disabled = $("login").disabled;
     }
-    $("start").disabled = !session || $("login").disabled;
   }
 };
 
-async function receive(source) {
-  const view = card("remote", `${source.object.value.label || "Live stream"} — ${source.object.actor}`);
-  const receiver = source.receive();
-  const state = { view, receiver };
-  receivers.set(source.id, state);
-  try {
-    const stream = await receiver.stream;
-    view.video.srcObject = stream;
-    view.status.textContent = "Live · use the media controls to enable sound";
-    void view.video.play().catch(() => { view.status.textContent = "Press play to begin"; });
-    button(view.actions, "Enable sound", async () => { view.video.muted = false; await view.video.play(); });
-    log("Receiving", { id: source.id, tracks: stream.getTracks().map(track => track.kind) });
-    await receiver.done;
-  } catch (error) {
-    // A deliberate stop can reject the pending stream before tracks are ready.
-    if (receivers.get(source.id) === state) report("Receiving", error);
-  } finally {
-    view.video.srcObject = null;
-    view.element.remove();
-    if (receivers.get(source.id) === state) receivers.delete(source.id);
-    log("Receiver ended", { id: source.id });
-  }
+// Ignore our own preview before opening a player. Other tabs of the same actor still match.
+const remote = { not: { properties: { value: {
+  properties: { instance: { const: run } }, required: ["instance"],
+} } } };
+
+function removeView(id) {
+  const view = views.get(id);
+  view.video.srcObject = null;
+  view.element.remove();
+  views.delete(id);
+  log("Stream ended", { id });
 }
-function stopReceiving(id) {
-  const state = receivers.get(id);
-  if (!state) return;
-  receivers.delete(id);
-  void state.receiver.stop().catch(error => report("Stop receiving", error));
-}
-async function listen() {
-  const discovery = discoverStreams(graffiti, [channel], {});
+
+async function startWatching() {
+  const discovery = discoverStreams(graffiti, [channel], remote);
   $("listening").textContent = "Listening for public streams and connecting to peers…";
   $("watch").textContent = "Stop watching";
-  $("watch").onclick = () => discovery.return().catch(error => report("Stop discovery", error));
+  $("watch").onclick = () => discovery.return();
   try {
     for await (const result of discovery) {
-      if (result.error) { report("Discovery", result.error); continue; }
-      if (result.tombstone) { stopReceiving(result.id); continue; }
-      if (result.object.value.instance !== run && !receivers.has(result.id)) void receive(result);
+      if (result.error) { report("Watching", result.error); continue; }
+      if (result.tombstone) { removeView(result.id); continue; }
+
+      const { id, object, stream } = result;
+      const view = card("remote", `${object.value.label || "Live stream"} — ${object.actor}`);
+      views.set(id, view);
+      view.video.srcObject = stream;
+      view.status.textContent = "Live · use the media controls to enable sound";
+      void view.video.play().catch(() => { view.status.textContent = "Press play to begin"; });
+      button(view.actions, "Enable sound", async () => { view.video.muted = false; await view.video.play(); });
+      log("Receiving", { id, tracks: stream.getTracks().map(track => track.kind) });
     }
+  } catch (error) {
+    report("Watching", error);
   } finally {
-    // Closing discovery leaves existing receivers independent. This viewer stops them too.
-    for (const id of receivers.keys()) stopReceiving(id);
+    for (const id of views.keys()) removeView(id);
     $("listening").textContent = "Watching stopped. You can still share.";
     $("watch").textContent = "Watch streams";
     $("watch").onclick = startWatching;
   }
-}
-function startWatching() {
-  void listen().catch(error => report("Discovery", error));
 }
 startWatching();
 
 setInterval(() => {
   $("connections").textContent = `WebRTC: ${[...peers].map(peer => peer.connectionState).join(", ") || "no connections yet"}`;
   $("traffic").textContent = `${traffic.frames} frames posted, ${Math.round(traffic.bytes / 1024)} KB, ${pending.size} awaiting deletion; longest lifetime ${traffic.maxLifetimeMs} ms.`;
-  $("persistence").textContent = `Storage attempts: ${uploads.audio} audio, ${uploads.video} video, ${uploads.announcements} announcements, ${uploads.other} other (including peer identity proofs).`;
-  for (const { view } of receivers.values()) {
+  $("persistence").textContent = `Storage attempts: ${uploads.audio} audio, ${uploads.video} video, ${uploads.other} other (including peer identity proofs).`;
+  for (const view of views.values()) {
     if (!view.video.paused) view.status.textContent = `Live · ${view.video.getVideoPlaybackQuality?.().totalVideoFrames ?? "?"} presented frames · ${view.video.muted ? "muted" : "sound on"}`;
   }
 }, 1000);

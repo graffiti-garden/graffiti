@@ -1,22 +1,19 @@
 # Graffiti Streams
 
-Live audio/video through the Graffiti object API. [MoQ](https://moq.dev/) handles capture, codecs and synchronization. Applications receive ordinary `MediaStream`s for playback, recording or Web Audio.
+Publish a native `MediaStream` and watch live audio and video over the Graffiti object API. [MoQ](https://moq.dev/) handles capture, encoding, decoding and playback timing locally. All media and setup bytes travel through Graffiti.
 
 ## Publish
-
-`postStream()` returns immediately. You can stop sharing while the encoders are still starting. If the encoders fail to produce a catalog within five seconds, `done` rejects.
 
 ```ts
 import { postStream } from "@graffiti-garden/helper-streams";
 
 const input = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-const publication = postStream(
-  graffiti,
-  input,
-  { channels: ["my-call"], value: { label: "Camera" } },
-  session,
-);
-// Release the camera and microphone even if setup fails.
+const publication = postStream(graffiti, input, {
+  channels: ["my-call"],
+  value: { label: "Camera" },
+  // allowed: [bob.actor], // Omit for a public stream.
+}, session);
+
 publication.done.catch(showError).finally(() => {
   input.getTracks().forEach(track => track.stop());
 });
@@ -24,12 +21,18 @@ publication.done.catch(showError).finally(() => {
 stopButton.onclick = () => publication.stop();
 ```
 
-## Discover and receive
+`postStream(graffiti, input, object, session)` returns `{ id, done, stop }` immediately. The ID distinguishes publications by the same actor. The helper copies the Graffiti post object and selects the first live track of each kind. Starting without a live track or using the reserved field `value.moq` rejects `done`.
 
-Discovery reports a source as soon as its first announcement matches the schema. The schema filters the whole Graffiti object and infers the type of its metadata. Each call to `receive()` immediately gives you a receiver. Await `receiver.stream` for the native media tracks.
+Call `await publication.stop()` to stop sharing, including during setup. Repeated calls wait for the same shutdown. The `done` promise resolves when outstanding posts and deletes finish and rejects on failure.
+
+The application owns the input tracks. Ending either selected track ends the whole publication. Set `track.enabled = false` to mute temporarily. Start another publication to share another source or change the track layout.
+
+## Discover
+
+**The query selects what plays.** Use `for await` to receive a native `MediaStream` for each matching publication. A tombstone tells you when to remove it.
 
 ```ts
-import { discoverStreams, type ReceivedStream } from "@graffiti-garden/helper-streams";
+import { discoverStreams } from "@graffiti-garden/helper-streams";
 
 const schema = {
   properties: { value: {
@@ -37,62 +40,52 @@ const schema = {
     required: ["label"],
   } },
 } as const;
+
 const discovery = discoverStreams(graffiti, ["my-call"], schema);
-stopDiscoveryButton.onclick = () => discovery.return();
+stopWatchingButton.onclick = () => discovery.return();
 
-for await (const result of discovery) {
-  if (result.error) { showError(result.error); continue; }
-  if (result.tombstone) { removeParticipant(result.id); continue; }
+const videos = new Map<string, HTMLVideoElement>();
+try {
+  for await (const result of discovery) {
+    if (result.error) {
+      showError(result.error);
+      continue;
+    }
+    if (result.tombstone) {
+      videos.get(result.id)?.remove();
+      videos.delete(result.id);
+      continue;
+    }
 
-  const { video, stopButton } = addParticipant(result.id, result.object.actor, result.object.value.label);
-  const receiver = result.receive();
-  stopButton.onclick = () => receiver.stop();
-  void play(video, receiver); // Keep discovering while this receiver starts.
-}
-
-async function play(video: HTMLVideoElement, receiver: ReceivedStream) {
-  try {
-    video.autoplay = true;
-    video.controls = true;
-    video.playsInline = true;
-    video.muted = true; // Let the viewer enable sound using native controls.
-    video.srcObject = await receiver.stream;
-    await receiver.done;
-  } catch (error) {
-    if (!(error instanceof DOMException && error.name === "AbortError")) showError(error);
-  } finally {
-    video.srcObject = null;
+    const video = document.createElement("video");
+    video.title = result.object.value.label; // Inferred as a string from the schema.
+    video.autoplay = video.controls = video.playsInline = true;
+    video.muted = true; // Let the viewer enable sound with the controls.
+    video.srcObject = result.stream;
+    videos.set(result.id, video);
+    document.body.append(video);
   }
+} catch (error) {
+  showError(error);
+} finally {
+  for (const video of videos.values()) video.remove();
 }
 ```
 
-## API
+`discoverStreams(graffiti, channels, schema, options?)` returns an async generator. Pass a session or Graffiti read options (`session`, `maxSize`, `refresh`) as the last argument for authenticated reads. Omit it to discover public streams. The default maximum object size is 3 MiB. Smaller limits can exclude video frames.
 
-| API | Behavior |
-| --- | --- |
-| `postStream(graffiti, input, { channels, value, allowed? }, session)` | Accepts a Graffiti post object and immediately returns `{ id, done, stop }`. Setup and publishing errors reject `done`. Uses the first live track of each kind. If none are live, `done` rejects. The application owns the input tracks. |
-| `discoverStreams(graffiti, channels, schema, options?)` | Yields live sources, tombstones and `{ error, origin }` results. Pass Graffiti read options (`session`, `refresh`, `maxSize`), a session directly, or omit the argument for public streams. Receivers use the same options. The default `maxSize` is 3 MiB per object. A smaller limit can exclude video frames. |
-| Live source | `{ id, object, receive }`. `object` is the first matching announcement. The opaque `id` stays stable across renewals and distinguishes multiple streams from one actor. Each announcement has its own object URL. |
-| `source.receive()` | Returns `{ stream, done, stop }` immediately. The `stream` promise resolves to a native `MediaStream` once its tracks are ready. The application controls playback. |
-| Tombstone | `{ id, object, tombstone: true }`. The source has stopped announcing. Ordinary announcement deletion and renewal do not produce application events. |
-| `discovery.return()` | Stops discovery even while waiting for the next result. Breaking out of the loop also closes discovery. Existing receivers keep running. |
-| `stop()` / `done` | Each publisher and receiver has its own lifetime. `stop()` waits for cleanup. `done` resolves after stopping or source expiry and rejects on failure. |
+- The first `next()` starts discovery. The schema matches the whole Graffiti object at a join point. Each matching publication yields `{ id, object, stream }` once its tracks are ready. Use `id` to identify it. The object's URL is temporary.
+- Playback continues between reads. After roughly three seconds without fresh media, discovery stops that stream's tracks and yields `{ id, object, tombstone: true }`. A publication that starts and ends between reads is skipped.
+- A failed source yields `{ id, error }`. A recoverable Graffiti error yields `{ origin, error }`. Other streams continue playing. A fatal read error closes all players and rejects the current or next read.
+- **Keep the iterator open for as long as you want playback.** A `break`, an exception in the loop or `await discovery.return()` stops every output track belonging to this query, even with a pending `next()`. The loop ends without individual tombstones on shutdown. Use `finally` for remaining UI cleanup. Other queries and publishers continue independently.
 
-If you stop a receiver before its tracks are ready, the pending `stream` promise rejects with `AbortError` and `done` resolves normally. A setup failure rejects both promises. Once the stream is ready, later failures reject only `done`.
+For a small call, give everyone the same channel. Filter out your own preview using an instance ID in `value`, as in the [demo](demo/app.js). For a large call, list participants with ordinary Graffiti objects and advertise a separate channel for each publication. Discover just the channels you want. A schema prevents unwanted decoders from starting. An implementation such as Realtime may still deliver other objects on a subscribed channel. Use `allowed` to restrict access.
 
-## Stream lifetime and delivery
+## Delivery and storage
 
-Ending any selected track ends the whole publication. For example, `videoTrack.stop()` stops transmission of both video and audio. The microphone can still be live in your local `MediaStream`. Set `videoTrack.enabled = false` to turn off video temporarily and keep sharing audio. The application owns the input tracks and should release them when finished. To change the set of tracks, start a new publication.
+The helper uses only `post`, `delete`, `discover` and `continueDiscover`. Publishers and viewers must use the same frame format (currently `moq-hang/3`). Each frame is a short-lived object containing a Blob. Video group starts and periodic audio frames carry the MoQ catalog and application metadata so viewers can start on the first matching frame with setup data. MoQ targets a 120 ms playback delay. The helper schedules each deletion independently after about 250 ms and never flushes. Delivery must be fast enough to see the frames before deletion.
 
-Application metadata is copied into every announcement. `value.liveStream` is reserved for the wire protocol. Each announcement includes the codec catalog so a viewer can start playback without waiting for the next one. A saved announcement can briefly show a participant who has already left. Discovery keeps processing renewals while the loop body runs. Close the iterator with `return()` when you finish consuming it manually.
-
-The first announcement expires after 1.5 seconds without a renewal. Each newer announcement resets the timeout to three seconds. Discovery and each receiver measure elapsed time locally, so the sender and viewer can have different wall clocks. After expiry the receiver stops and discovery reports a tombstone. Discovery remembers the last 1,024 expired IDs so a cursor restart can skip old announcements. A newer announcement revives the same ID immediately.
-
-Announcements repeat every 500 ms. Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes. If a pending write fails during shutdown, both `stop()` and `done` reject. Publication fails if cleanup falls behind by 1,024 objects.
-
-**Delivery must be fast enough to see objects before deletion.** The helper uses only `post`, `delete`, `discover` and `continueDiscover`. With Local, use `new GraffitiLocal({ continueBuffer: 0 })`. The default one-second pause between reads can miss entire streams.
-
-For live peer delivery, set a grace period on the Decentralized client before wrapping it in Realtime.
+With Local, use `new GraffitiLocal({ continueBuffer: 0 })`. For live peer delivery, set an upload grace period on Decentralized before wrapping it in Realtime.
 
 ```js
 import { GraffitiDecentralized } from "@graffiti-garden/implementation-decentralized";
@@ -102,12 +95,10 @@ const storage = new GraffitiDecentralized({ gracePeriod: 1000 });
 const graffiti = new GraffitiRealtime(storage);
 ```
 
-**The Decentralized client defaults to zero delay.** With persistent browser storage available, the one-second grace period above gives the helper time to delete queued objects before upload. Storage restrictions, delayed cleanup or an explicit `flush()` can still cause uploads. Expiry controls playback and discovery only. Each Graffiti implementation determines what gets stored.
+Decentralized defaults to zero delay. A one-second grace period normally allows queued frames to be deleted before upload. Delayed cleanup, unavailable persistent browser storage or an explicit flush can still cause uploads. **Await every publication's `stop()` before signing out** so the session is available to finish deletion.
 
-**Await `publication.stop()` for every publication before signing out.** Deleting queued frames needs a valid session. If the session ends first, pending writes can upload on the next login.
+## Browser support and testing
 
-Payloads are `Blob`s in Graffiti objects, with no base64 or separate media fetch. Playback uses a 120 ms jitter buffer, H.264 video capped at 600 kbps and 32 kbps Opus audio in 20 ms frames. The encoder targets a keyframe every half second. When a live canvas or screen stops changing, the publisher refreshes the last image so late viewers can see it. Playback uses canvas capture for native video output and a Web Audio destination for audio. There is no adaptive bitrate or archive.
+The package can be imported from ESM or CommonJS in Node. Capture and playback need browser media APIs. Audio currently requires native `AudioEncoder`, `AudioDecoder`, `AudioData`, `EncodedAudioChunk` and Web Audio. Video uses WebCodecs and canvas capture. MoQ selects the codec, so the devices must support compatible formats. Video-only streams work independently of audio support. See [codec compatibility notes](test/performance/COMPATIBILITY.md) before changing the dependency versions or adding fallbacks.
 
-Both ESM and CommonJS entry points can be imported in Node. Capture and playback require a browser with H.264 WebCodecs and AudioWorklet support. The Opus polyfill covers browsers without native audio WebCodecs. Keep the browser bundle's adjacent `.mjs` worker and `.wasm` assets when hosting or rebundling. Cross-origin hosting must allow CORS. Cross-origin isolation is optional. Some MoQ codec errors are currently reported through the browser console.
-
-After building the API, Local and Decentralized workspaces, run `npm test --workspace @graffiti-garden/helper-streams` for the entry point and Chromium tests. See [the device demo](demo/README.md) and [the performance notebook](test/performance/NOTES.md) for integration testing.
+After building the Graffiti API, Local and Decentralized workspaces, run `npm test --workspace @graffiti-garden/helper-streams` and `npm run check --workspace @graffiti-garden/helper-streams`. See the [device demo](demo/README.md) and [performance tests](test/performance/NOTES.md) for end-to-end checks.

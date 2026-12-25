@@ -82,7 +82,7 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
       const body = request.postDataBuffer();
       if (request.method() === "PUT" && request.url().includes("/value/") && body) {
         const { value } = records.decode(body);
-        uploads.push({ at: Date.now(), track: value.moq?.track ?? (value.liveStream ? "announcements" : "metadata"), bytes: body.length });
+        uploads.push({ at: Date.now(), track: value.moq?.track ?? "metadata", bytes: body.length });
       }
       const response = await environment.fetch(request.url(), {
         method: request.method(), headers: request.headers(), body: body ?? undefined,
@@ -231,7 +231,6 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     expect(result.uploads.audio ?? 0).toBe(0);
     expect(result.uploads.video ?? 0).toBe(0);
     expect(result.uploads.metadata).toBeGreaterThan(0);
-    expect(result.uploads.announcements ?? 0).toBe(0);
     expect(result.presentedFrames).toBeGreaterThan(seconds * 13);
     // A quarter-second of live packets, plus peer proof work. The queue
     // must not grow with total call length or earlier calls.

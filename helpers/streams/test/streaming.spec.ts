@@ -2,6 +2,7 @@ import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { GraffitiDecentralized } from "@graffiti-garden/implementation-decentralized";
 import type { Protocol } from "../../../implementations/decentralized/client/dist/4-protocol/index.js";
+import type { FrameObject } from "../src/schema.js";
 import { postStream, discoverStreams } from "@graffiti-garden/helper-streams";
 import { GraffitiErrorCursorExpired, type Graffiti, type GraffitiReadOptions } from "@graffiti-garden/api";
 
@@ -10,7 +11,15 @@ const bob = { actor: "did:example:bob" };
 const local = () => new GraffitiLocal({ pouchDBOptions: { name: crypto.randomUUID() }, continueBuffer: 0 });
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-afterEach(() => vi.restoreAllMocks());
+// Give Vitest concrete schemas so TypeScript 5 can infer the mock signatures.
+type Methods = {
+  post: typeof Graffiti.prototype.post<{}>;
+  discover: typeof Graffiti.prototype.discover<{}>;
+  continueDiscover: typeof Graffiti.prototype.continueDiscover<{}>;
+};
+const spy = <K extends keyof Methods>(graffiti: Graffiti, method: K) => vi.spyOn(graffiti as Methods, method);
+
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 // Register cleanup as each resource is created, including when a later setup step fails.
 function stopAfterTest<T extends { stop(): Promise<void> }>(handle: T) {
@@ -71,12 +80,23 @@ async function expectAudio(stream: MediaStream) {
   }, { timeout: 10_000 });
 }
 
-async function source(graffiti: Graffiti, channel: string, options: GraffitiReadOptions | typeof alice | null = alice) {
-  const discovery = discoverStreams(graffiti, [channel], {}, options);
-  onTestFinished(async () => { await discovery.return(); });
-  const next = await discovery.next();
-  if (next.done || next.value.error || next.value.tombstone) throw new Error("Expected a live stream");
-  return { discovery, result: next.value };
+function closeAfterTest<T>(results: AsyncGenerator<T, void>) {
+  onTestFinished(async () => { await results.return(); });
+  return results;
+}
+
+async function next<T>(results: AsyncGenerator<T, void>) {
+  const item = await results.next();
+  if (item.done) throw new Error("Discovery ended unexpectedly");
+  return item.value;
+}
+
+async function firstStream(graffiti: Graffiti, channel: string, options?: GraffitiReadOptions | typeof alice | null) {
+  const discovery = closeAfterTest(discoverStreams(graffiti, [channel], {}, options));
+  const result = await next(discovery);
+  if (result.error) throw result.error;
+  if (result.tombstone) throw new Error("Expected a live stream");
+  return { ...result, discovery };
 }
 
 async function remaining(graffiti: Graffiti, channel: string) {
@@ -92,8 +112,8 @@ test("native A/V output plays, records, supports late joining and expires after 
   const graffiti = local(), channel = crypto.randomUUID(), capture = await input(true);
   const removals: number[] = [], posted = new Map<string, number>();
   const post = graffiti.post.bind(graffiti), remove = graffiti.delete.bind(graffiti);
-  vi.spyOn(graffiti, "post").mockImplementation(async (...args) => {
-    const object = await post(...args); posted.set(object.url, performance.now()); return object;
+  spy(graffiti, "post").mockImplementation(async (...args) => {
+    const object = await post<{}>(...args); posted.set(object.url, performance.now()); return object;
   });
   vi.spyOn(graffiti, "delete").mockImplementation(async (...args) => {
     const object = await remove(...args);
@@ -103,13 +123,10 @@ test("native A/V output plays, records, supports late joining and expires after 
   });
   const flush = vi.spyOn(graffiti, "flush");
   const publication = stopAfterTest(postStream(graffiti, capture, { channels: [channel], value: { label: "Camera" } }, alice));
-  await sleep(1500); // Original announcements and media frames have already been deleted.
-  const { discovery, result } = await source(graffiti, channel);
-  expect(result.id).toBe(publication.id);
-  expect(result.object.actor).toBe(alice.actor);
-  const receiver = stopAfterTest(result.receive());
-  expect(receiver.stream).toBeInstanceOf(Promise);
-  const stream = await receiver.stream;
+  await sleep(1500); // Original frames have already been deleted.
+  const { id, object, stream, discovery } = await firstStream(graffiti, channel);
+  expect(id).toBe(publication.id);
+  expect(object.actor).toBe(alice.actor);
   expect(stream).toBeInstanceOf(MediaStream);
   expect(stream.getTracks().map(track => track.kind).sort()).toEqual(["audio", "video"]);
   const video = await play(stream);
@@ -127,229 +144,229 @@ test("native A/V output plays, records, supports late joining and expires after 
   expect(Math.max(...removals)).toBeLessThan(1000);
   const tracks = stream.getTracks();
   await publication.stop();
-  await receiver.done;
+  expect(await next(discovery)).toEqual({ id, object, tombstone: true });
   expect(tracks.every(track => track.readyState === "ended")).toBe(true);
-  const ended = await discovery.next();
-  expect(ended.done).toBe(false);
-  expect(ended.value).toMatchObject({ id: publication.id, tombstone: true });
-  const expired = result.receive();
-  await expect(expired.stream).rejects.toThrow("no longer live");
-  await expect(expired.done).rejects.toThrow("no longer live");
   expect(await remaining(graffiti, channel)).toEqual([]);
   expect(capture.getTracks().every(track => track.readyState === "live")).toBe(true);
 });
 
-test("schema-filtered continuous discovery distinguishes streams by one actor and hides renewals", async () => {
-  const graffiti = local(), channel = crypto.randomUUID(), capture = await input();
-  const events: unknown[] = [], filtered: unknown[] = [], publicEvents: unknown[] = [];
+test("one query starts only matching players, once per publication, with inferred metadata", async () => {
+  const graffiti = local(), channel = crypto.randomUUID(), capture = await input(true);
+  const post = (label: string, actor = alice) => stopAfterTest(
+    postStream(graffiti, capture, { channels: [channel], value: { label } }, actor),
+  );
+  const a = post("Screen"), b = post("Screen");
+  post("Camera");
+  post("Screen", bob);
+  const reads = spy(graffiti, "discover");
+  const started = new Map<string, MediaStream>();
+  const outputs = vi.spyOn(HTMLCanvasElement.prototype, "captureStream");
   const schema = { properties: { actor: { const: alice.actor }, value: {
     properties: { label: { const: "Screen" } }, required: ["label"],
   } } } as const;
-  const all = discoverStreams(graffiti, [channel], {}, bob);
-  const selected = discoverStreams(graffiti, [channel], schema, { session: bob });
-  const anonymous = discoverStreams(graffiti, [channel], {});
-  const collectAll = (async () => { for await (const event of all) events.push(event); })();
-  const collectSelected = (async () => { for await (const event of selected) {
-    if (!event.error) { const label: "Screen" = event.object.value.label; expect(label).toBe("Screen"); }
-    filtered.push(event);
-  } })();
-  const collectPublic = (async () => { for await (const event of anonymous) publicEvents.push(event); })();
-  const camera = postStream(graffiti, capture, { channels: [channel], value: { label: "Camera" }, allowed: [bob.actor] }, alice);
-  const screen = postStream(graffiti, capture, { channels: [channel], value: { label: "Screen" }, allowed: [bob.actor] }, alice);
-  try {
-    await vi.waitFor(() => { expect(events).toHaveLength(2); expect(filtered).toHaveLength(1); }, { timeout: 3000 });
-    expect(camera.id).not.toBe(screen.id);
-    await sleep(1500);
-    expect(events).toHaveLength(2); expect(publicEvents).toEqual([]);
-    await camera.stop();
-    await vi.waitFor(() => expect(events).toHaveLength(3), { timeout: 5000 });
-    expect(events[2]).toMatchObject({ id: camera.id, tombstone: true });
-    expect(filtered).toHaveLength(1);
-  } finally {
-    await Promise.all([all.return(), selected.return(), anonymous.return()]);
-    await Promise.all([collectAll, collectSelected, collectPublic]);
-    await camera.stop(); await screen.stop();
+  const discovery = closeAfterTest(discoverStreams(graffiti, [channel], schema));
+  for (let i = 0; i < 2; i++) {
+    const result = await next(discovery);
+    if (result.error) throw result.error;
+    if (result.tombstone) throw new Error("Stream ended early");
+    const label: "Screen" = result.object.value.label;
+    expect(label).toBe("Screen");
+    started.set(result.id, result.stream);
   }
+  expect([...started.keys()].sort()).toEqual([a.id, b.id].sort());
+  const pending = discovery.next();
+  await sleep(750);
+  expect(reads).toHaveBeenCalledOnce();
+  expect(outputs).toHaveBeenCalledTimes(2);
+  const closing = discovery.return();
+  await discovery.return();
+  await closing;
+  expect((await pending).done).toBe(true);
+  expect([...started.values()].every(stream => !stream.active)).toBe(true);
+  expect(capture.active).toBe(true);
 });
 
-test.each([-4000, 4000])("clock skew of %i ms allows playback and local expiry even with a paused consumer", async offset => {
-  const graffiti = local(), channel = crypto.randomUUID(), capture = await input(true);
-  const write = graffiti.post.bind(graffiti);
-  vi.spyOn(graffiti, "post").mockImplementation((draft, session) => {
-    // Shift the producer's entire clock, including both media and announcements.
-    const value = draft.value as { moq?: { expires: number }; liveStream?: { expires: number } };
-    const packet = value.moq ?? value.liveStream;
-    if (packet) packet.expires += offset;
-    return write(draft, session);
-  });
-  const publication = publish(graffiti, capture, channel);
-  const { discovery, result } = await source(graffiti, channel);
-  // No next() calls for longer than the lease. The source should still be usable.
-  await sleep(3400);
-  const receiver = stopAfterTest(result.receive());
-  const stream = await receiver.stream;
-  const video = await play(stream);
-  await vi.waitFor(() => expect(video.getVideoPlaybackQuality().totalVideoFrames).toBeGreaterThan(5), { timeout: 2500 });
-  const next = discovery.next();
-  expect(await Promise.race([next, sleep(300)])).toBeUndefined();
-  await publication.stop();
-  const stopped = performance.now();
-  const [ended] = await Promise.all([next, receiver.done]);
-  expect(ended.value).toMatchObject({ id: result.id, tombstone: true });
-  expect(performance.now() - stopped).toBeLessThan(4000);
-  expect(stream.active).toBe(false);
-}, 14000);
+test("private streams require an allowed session, including at late join", async () => {
+  const graffiti = local(), channel = crypto.randomUUID(), capture = await input();
+  const privatePost = stopAfterTest(postStream(graffiti, capture, {
+    channels: [channel], allowed: [bob.actor], value: { label: "private" },
+  }, alice));
+  const publicStreams = closeAfterTest(discoverStreams(graffiti, [channel], {}, null));
+  const first = next(publicStreams);
+  const privateStream = await firstStream(graffiti, channel, bob);
+  expect(privateStream.id).toBe(privatePost.id);
+  await expectAudio(privateStream.stream);
+  const publicPost = publish(graffiti, capture, channel);
+  expect(await first).toMatchObject({ id: publicPost.id, stream: expect.any(MediaStream) });
+  const pending = publicStreams.next();
+  await sleep(500);
+  await publicStreams.return();
+  expect((await pending).done).toBe(true);
+});
 
-test("one announcement starts reception and expires early without a renewal", async () => {
-  const graffiti = local(), channel = crypto.randomUUID(), capture = await input(true);
-  const post = graffiti.post.bind(graffiti);
-  const release = Promise.withResolvers<void>();
-  let announced = false;
-  // Keep sending media, but withhold every announcement after the first.
-  vi.spyOn(graffiti, "post").mockImplementation(async (draft, session) => {
-    if ("liveStream" in draft.value) {
-      if (announced) await release.promise;
-      announced = true;
-    }
-    return post(draft, session);
-  });
-  const publication = publish(graffiti, capture, channel);
-  onTestFinished(() => release.resolve());
-  const { discovery, result } = await source(graffiti, channel, null);
-  const start = performance.now();
-  const receiver = stopAfterTest(result.receive());
-  const stream = await receiver.stream;
-  expect(stream.active).toBe(true);
-  const [ended] = await Promise.all([discovery.next(), receiver.done]);
-  expect(ended.value).toMatchObject({ id: publication.id, tombstone: true });
-  const elapsed = performance.now() - start;
-  expect(elapsed).toBeGreaterThan(1000);
-  expect(elapsed).toBeLessThan(2300);
-  expect(stream.active).toBe(false);
-}, 6000);
-
-test("only newer announcements renew or revive a source, even after cursor expiry", async () => {
+test("an unsupported video source reports one error while another source plays audio", async () => {
   const graffiti = local(), channel = crypto.randomUUID();
-  const expires = Date.now() + 60_000;
-  const announce = (n: number) => graffiti.post({ channels: [channel], value: { liveStream: {
-    format: "moq-hang/2", id: "saved", audio: false, video: true,
-    catalog: { group: 0, payload: new Blob(["catalog"]) }, expires: expires + n * 500,
-  } } }, alice);
-  await announce(0); await announce(1);
-  const discovery = discoverStreams(graffiti, [channel], {});
-  try {
-    const arrival = await discovery.next();
-    expect(arrival.value).toMatchObject({ id: JSON.stringify([alice.actor, "saved"]) });
-    const next = discovery.next();
-    await sleep(600);
-    await announce(2);
-    expect(await Promise.race([next, sleep(1900)])).toBeUndefined();
-    // An out-of-order arrival and duplicate both look fresh on a wall clock.
-    await announce(1); await announce(2);
-    expect(await Promise.race([next, sleep(1800)])).toMatchObject({ value: { tombstone: true } });
-    // A full read after cursor expiry still contains all the saved announcements.
-    const restart = vi.spyOn(graffiti, "discover");
-    vi.spyOn(graffiti, "continueDiscover").mockImplementationOnce(async function* () {
-      throw new GraffitiErrorCursorExpired();
-    });
-    const resumed = discovery.next();
-    await vi.waitFor(() => expect(restart).toHaveBeenCalled());
-    expect(await Promise.race([resumed, sleep(200)])).toBeUndefined();
-    const fresh = await announce(3);
-    expect((await resumed).value).toMatchObject({ object: { url: fresh.url } });
-  } finally { await discovery.return(); }
-}, 6000);
+  const camera = publish(graffiti, await input(true), channel);
+  const mic = publish(graffiti, await input(), channel);
+  vi.stubGlobal("VideoDecoder", undefined);
+  const discovery = closeAfterTest(discoverStreams(graffiti, [channel], {}));
+  const events = [await next(discovery), await next(discovery)];
+  expect(events).toContainEqual({ id: camera.id, error: expect.any(Error) });
+  expect(events).toContainEqual(expect.objectContaining({ id: mic.id, stream: expect.any(MediaStream) }));
+  const pending = discovery.next();
+  await sleep(750);
+  await discovery.return();
+  expect((await pending).done).toBe(true);
+});
 
-test("return interrupts pending discovery even when storage is stalled", async () => {
-  const graffiti = local();
+test("partial native audio fails explicitly and video-only playback still works", async () => {
+  const graffiti = local(), channel = crypto.randomUUID(), capture = await input(true);
+  vi.stubGlobal("AudioDecoder", undefined);
+  const mic = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
+  await expect(mic.done).rejects.toThrow("native audio WebCodecs");
+  publish(graffiti, new MediaStream(capture.getVideoTracks()), channel);
+  const { stream } = await firstStream(graffiti, channel);
+  expect(stream.getAudioTracks()).toHaveLength(0);
+  expect((await play(stream)).videoWidth).toBe(160);
+});
+
+test("return before the first next never opens a query", async () => {
+  const graffiti = local(), reads = spy(graffiti, "discover");
+  const discovery = discoverStreams(graffiti, ["empty"], {});
+  await discovery.return();
+  expect((await discovery.next()).done).toBe(true);
+  expect(reads).not.toHaveBeenCalled();
+});
+
+test("return interrupts a blocked read and ignores its late result", async () => {
+  const graffiti = local(), closed = vi.fn();
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  const closed = vi.fn();
-  const read = vi.spyOn(graffiti, "discover").mockImplementation(async function* () {
+  spy(graffiti, "discover").mockImplementation(async function* () {
     try {
       started.resolve();
       await release.promise;
-      // Only a queued return() will close this generator at the late yield.
       yield { error: new Error("late result"), origin: "test" };
       return { cursor: "unused" };
     } finally { closed(); }
   });
-  const discovery = discoverStreams(graffiti, [crypto.randomUUID()], {});
+  const discovery = discoverStreams(graffiti, ["empty"], {});
+  const pending = discovery.next();
   try {
-    const pending = discovery.next();
     await started.promise;
-    await expect(discovery.return()).resolves.toMatchObject({ done: true });
-    await expect(pending).resolves.toMatchObject({ done: true });
-    await expect(discovery.next()).resolves.toMatchObject({ done: true });
-    await expect(discovery.return()).resolves.toMatchObject({ done: true });
-    expect(read).toHaveBeenCalledTimes(1);
-  } finally {
-    release.resolve();
-    read.mockRestore();
-  }
+    await discovery.return();
+    expect((await pending).done).toBe(true);
+  } finally { release.resolve(); }
   await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
-}, 3000);
+  expect((await discovery.next()).done).toBe(true);
+}, 2500);
 
-test("a receiver can stop during setup without affecting the next receiver", async () => {
+test.each([2048, 5 * 1024 * 1024])("every read respects maxSize = %i and session", async maxSize => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  const reads = spy(graffiti, "discover"), pages = spy(graffiti, "continueDiscover");
+  const options = { session: alice, maxSize, refresh: false };
+  const discovery = discoverStreams(graffiti, [channel], {}, options);
+  const pending = discovery.next();
+  try {
+    await vi.waitFor(() => expect(pages).toHaveBeenCalled());
+    expect(reads.mock.calls[0][2]).toEqual(options);
+    expect(pages.mock.calls[0][1]).toEqual(options);
+  } finally { await discovery.return(); }
+  expect((await pending).done).toBe(true);
+});
+
+test("a blocked page cannot prevent expiry and a cursor reset cannot revive a stale header", async () => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  const publication = publish(graffiti, await input(), channel);
+  const { discovery, stream, object, id } = await firstStream(graffiti, channel);
+  const release = Promise.withResolvers<void>();
+  onTestFinished(() => release.resolve());
+  const restart = spy(graffiti, "discover");
+  spy(graffiti, "continueDiscover").mockImplementationOnce(async function* () {
+    await release.promise;
+    throw new GraffitiErrorCursorExpired();
+  });
+  await publication.stop();
+  // The consumer is paused at yield and Graffiti is blocked in next().
+  await vi.waitFor(() => expect(stream.active).toBe(false), { timeout: 4500 });
+  expect(await next(discovery)).toEqual({ id, object, tombstone: true });
+  await graffiti.post({ channels: [channel], value: object.value }, alice);
+  const pending = discovery.next();
+  release.resolve();
+  await vi.waitFor(() => expect(restart).toHaveBeenCalled());
+  await sleep(400);
+  await discovery.return();
+  expect((await pending).done).toBe(true);
+});
+
+test("a slow consumer skips a stream that started and ended between reads", async () => {
+  const graffiti = local(), channel = crypto.randomUUID(), mic = await input();
+  publish(graffiti, mic, channel);
+  const { discovery, stream } = await firstStream(graffiti, channel);
+
+  const camera = await input(true);
+  const outputs = vi.spyOn(HTMLCanvasElement.prototype, "captureStream");
+  const brief = publish(graffiti, new MediaStream(camera.getVideoTracks()), channel);
+  await vi.waitFor(() => expect(outputs).toHaveReturnedTimes(1), { timeout: 4000 });
+  const unseen = outputs.mock.results[0].value as MediaStream;
+  expect(unseen.active).toBe(true);
+  await brief.stop();
+  await vi.waitFor(() => expect(unseen.active).toBe(false), { timeout: 4500 });
+
+  await expectAudio(stream);
+  const later = publish(graffiti, mic, channel);
+  expect(await next(discovery)).toMatchObject({ id: later.id, stream: expect.any(MediaStream) });
+});
+
+test("return stops one discovery while another keeps playing the same publication", async () => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  publish(graffiti, await input(), channel);
+  const a = await firstStream(graffiti, channel), b = await firstStream(graffiti, channel);
+  await a.discovery.return();
+  expect(a.stream.active).toBe(false);
+  await expectAudio(b.stream);
+});
+
+test("breaking a for-await loop closes every player and leaves inputs live", async () => {
   const graffiti = local(), channel = crypto.randomUUID(), capture = await input();
   publish(graffiti, capture, channel);
-  const { discovery, result } = await source(graffiti, channel);
-  const first = result.receive();
-  await Promise.all([first.stop(), first.stop(), first.done]);
-  await expect(first.stream).rejects.toMatchObject({ name: "AbortError" });
-  const second = stopAfterTest(result.receive());
-  await discovery.return();
-  const stream = await second.stream;
-  expect(stream.getAudioTracks()[0].readyState).toBe("live");
-  await second.stop();
-  expect(stream.active).toBe(false);
-});
-
-test("video-only receivers can stop independently of discovery and each other", async () => {
-  const graffiti = local(), channel = crypto.randomUUID(), capture = await input(true);
-  const audio = capture.getAudioTracks()[0];
-  audio.stop(); capture.removeTrack(audio);
   publish(graffiti, capture, channel);
-  const { discovery, result } = await source(graffiti, channel);
-  const one = stopAfterTest(result.receive()), two = stopAfterTest(result.receive());
-  const [first, second] = await Promise.all([one.stream, two.stream]);
-  expect(second.getAudioTracks()).toHaveLength(0);
-  const video = await play(second);
-  await one.stop(); await one.done;
-  expect(first.getVideoTracks()[0].readyState).toBe("ended");
-  await discovery.return(); // Receiver lifetime does not depend on continued source discovery.
-  const before = video.getVideoPlaybackQuality().totalVideoFrames;
-  await vi.waitFor(() => expect(video.getVideoPlaybackQuality().totalVideoFrames).toBeGreaterThan(before + 5));
+  const outputs: MediaStream[] = [];
+  for await (const result of discoverStreams(graffiti, [channel], {})) {
+    if (result.error) throw result.error;
+    if (result.tombstone) throw new Error("Stream ended early");
+    outputs.push(result.stream);
+    if (outputs.length === 2) break;
+  }
+  expect(outputs).toHaveLength(2);
+  expect(outputs.every(stream => !stream.active)).toBe(true);
+  expect(capture.active).toBe(true);
 });
 
-test.each([2048, 5 * 1024 * 1024])("receivers preserve maxSize = %i for all reads", async maxSize => {
+test("a fatal read error stops playback even while the consumer is paused", async () => {
   const graffiti = local(), channel = crypto.randomUUID();
-  publish(graffiti, await input(true), channel);
-  const { discovery, result } = await source(graffiti, channel, { maxSize });
-  await discovery.return();
-  const reads = vi.spyOn(graffiti, "discover"), pages = vi.spyOn(graffiti, "continueDiscover");
-  const receiver = stopAfterTest(result.receive());
-  await receiver.stream;
-  await vi.waitFor(() => expect(pages).toHaveBeenCalled());
-  expect(reads.mock.calls[0][2]).toMatchObject({ maxSize });
-  expect(pages.mock.calls[0][1]).toMatchObject({ maxSize });
+  publish(graffiti, await input(), channel);
+  const { discovery, stream } = await firstStream(graffiti, channel);
+  const failure = new Error("Reading failed");
+  spy(graffiti, "continueDiscover").mockImplementationOnce(async function* () { throw failure; });
+  await vi.waitFor(() => expect(stream.active).toBe(false));
+  await expect(discovery.next()).rejects.toBe(failure);
+  expect((await discovery.next()).done).toBe(true);
 });
 
 test("late viewers see the last draw on a stationary canvas", async () => {
   const graffiti = local(), channel = crypto.randomUUID();
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d")!;
-  const input = canvas.captureStream(); // Capture both draws even if the first announcement is fast.
+  const input = canvas.captureStream(); // Capture both draws even if capture starts quickly.
   onTestFinished(() => input.getTracks().forEach(track => track.stop()));
   publish(graffiti, input, channel);
   context.fillStyle = "red";
   context.fillRect(0, 0, canvas.width, canvas.height);
-  await source(graffiti, channel);
+  await (await firstStream(graffiti, channel)).discovery.return();
   context.fillStyle = "lime";
   context.fillRect(0, 0, canvas.width, canvas.height);
   await sleep(800); // The last real frame has been deleted. Do not draw again.
-  const { result } = await source(graffiti, channel);
-  const receiver = stopAfterTest(result.receive());
-  const video = await play(await receiver.stream);
+  const video = await play((await firstStream(graffiti, channel)).stream);
   const sample = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
   await vi.waitFor(() => {
     sample.drawImage(video, 0, 0, 1, 1);
@@ -357,7 +374,7 @@ test("late viewers see the last draw on a stationary canvas", async () => {
   }, { timeout: 2500 });
 }, 6000);
 
-test("Decentralized with a one-second grace period cancels frames and announcements before upload", async () => {
+test("Decentralized with a one-second grace period cancels frames before upload", async () => {
   const graffiti = new GraffitiDecentralized({ gracePeriod: 1000 });
   // Use the actual protocol and outbox. Only the signed-in account and bucket are test doubles.
   const protocol = graffiti["graffiti"] as Protocol;
@@ -400,25 +417,9 @@ test("one stalled deletion does not hold up cleanup of later frames", async () =
   expect(await remaining(graffiti, channel)).toEqual([]);
 });
 
-test("leases expire even while underlying discovery is stalled", async () => {
-  const graffiti = local(), channel = crypto.randomUUID(), capture = await input();
-  publish(graffiti, capture, channel);
-  const { discovery, result } = await source(graffiti, channel);
-  const receiver = stopAfterTest(result.receive());
-  await receiver.stream;
-  const gate = Promise.withResolvers<void>();
-  vi.spyOn(graffiti, "continueDiscover").mockImplementation(async function* () {
-    await gate.promise; return { cursor: "unused" };
-  });
-  onTestFinished(() => gate.resolve());
-  const tombstone = await discovery.next();
-  expect(tombstone.value).toMatchObject({ id: result.id, tombstone: true });
-  await receiver.done;
-});
-
 test("stop works immediately during setup and leaves the caller's tracks live", async () => {
   const graffiti = local(), capture = await input(), channel = crypto.randomUUID();
-  const post = vi.spyOn(graffiti, "post");
+  const post = spy(graffiti, "post");
   const publication = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
   const stopping = publication.stop();
   await Promise.all([stopping, publication.stop(), publication.done]);
@@ -431,20 +432,20 @@ test("done reports setup and publishing failures, including a storage AbortError
   const invalid = postStream(graffiti, new MediaStream(), { channels: [channel], value: {} }, alice);
   await expect(invalid.done).rejects.toThrow("no live audio or video tracks");
   const failure = new DOMException("Storage unavailable", "AbortError");
-  vi.spyOn(graffiti, "post").mockRejectedValue(failure);
+  spy(graffiti, "post").mockRejectedValue(failure);
   const publication = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
   await expect(publication.done).rejects.toBe(failure);
   expect(capture.getTracks().every(track => track.readyState === "live")).toBe(true);
   expect(await remaining(graffiti, channel)).toEqual([]);
 });
 
-test("unsupported video encoding rejects done and never announces", async () => {
+test("unsupported video encoding rejects done before posting", async () => {
   const graffiti = local(), capture = await input(true);
   const video = new MediaStream(capture.getVideoTracks());
-  const post = vi.spyOn(graffiti, "post");
+  const post = spy(graffiti, "post");
   vi.spyOn(VideoEncoder, "isConfigSupported").mockResolvedValue({ supported: false });
   const publication = postStream(graffiti, video, { channels: ["unsupported"], value: {} }, alice);
-  await expect(publication.done).rejects.toThrow("encoders did not start");
+  await expect(publication.done).rejects.toThrow();
   expect(post).not.toHaveBeenCalled();
   expect(video.active).toBe(true);
 }, 8000);
@@ -453,9 +454,9 @@ test("an already-ended input fails setup and ending a video-only input closes th
   const graffiti = local(), capture = await input(true), channel = crypto.randomUUID();
   const video = capture.getVideoTracks()[0];
   const stream = new MediaStream([video]);
-  const posting = vi.spyOn(graffiti, "post");
+  const posting = spy(graffiti, "post");
   const publication = publish(graffiti, stream, channel);
-  const { discovery, result } = await source(graffiti, channel);
+  await firstStream(graffiti, channel);
   const attempts = posting.mock.calls.length;
   video.stop(); // Programmatic stop does not fire the track's ended event.
   await publication.done;
@@ -463,13 +464,12 @@ test("an already-ended input fails setup and ending a video-only input closes th
   expect(await remaining(graffiti, channel)).toEqual([]);
   const ended = postStream(graffiti, stream, { channels: [channel], value: {} }, alice);
   await expect(ended.done).rejects.toThrow("no live audio or video tracks");
-  expect((await discovery.next()).value).toMatchObject({ id: result.id, tombstone: true });
 }, 7500);
 
 test("muting video keeps sharing, but ending it stops publication and leaves the mic live locally", async () => {
   const graffiti = local(), capture = await input(true), channel = crypto.randomUUID();
   const publication = publish(graffiti, capture, channel);
-  await source(graffiti, channel);
+  await firstStream(graffiti, channel);
   const video = capture.getVideoTracks()[0];
   video.enabled = false;
   expect(await Promise.race([publication.done.then(() => "ended"), sleep(650)])).toBeUndefined();
@@ -485,11 +485,11 @@ test.each([true, false])("stop waits for an in-flight post and reports its outco
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const write = graffiti.post.bind(graffiti);
   const failure = new Error("Write failed during stop");
-  vi.spyOn(graffiti, "post").mockImplementationOnce(async (...args) => {
+  spy(graffiti, "post").mockImplementationOnce(async (...args) => {
     started.resolve();
     await release.promise;
     if (fails) throw failure;
-    return write(...args);
+    return write<{}>(...args);
   });
   const publication = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
   try {
@@ -507,18 +507,78 @@ test.each([true, false])("stop waits for an in-flight post and reports its outco
   }
 });
 
-test("audio-only output works with the Opus polyfill and recovers from a failed worker load", async () => {
-  const graffiti = local(), capture = await input(), channel = crypto.randomUUID();
-  for (const name of ["AudioEncoder", "AudioDecoder", "AudioData", "EncodedAudioChunk"]) vi.stubGlobal(name, undefined);
-  onTestFinished(() => { vi.unstubAllGlobals(); });
-  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("Unavailable", { status: 503 }));
-  const failed = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
-  await expect(failed.done).rejects.toThrow("Loading the Opus worker failed");
-  fetch.mockRestore();
-  publish(graffiti, capture, channel);
-  const { result } = await source(graffiti, channel);
-  const receiver = stopAfterTest(result.receive());
-  const stream = await receiver.stream;
-  expect(stream.getVideoTracks()).toHaveLength(0);
-  await expectAudio(stream);
+test("a discovery error preserves its origin and does not end a query", async () => {
+  const graffiti = local(), channel = crypto.randomUUID(), error = new Error("Inbox unavailable");
+  spy(graffiti, "continueDiscover").mockImplementationOnce(async function* (cursor) {
+    yield { error, origin: "test:inbox" };
+    return { cursor };
+  });
+  const discovery = closeAfterTest(discoverStreams(graffiti, [channel], {}));
+  expect(await next(discovery)).toEqual({ error, origin: "test:inbox" });
+  const post = publish(graffiti, await input(), channel);
+  expect(await next(discovery)).toMatchObject({ id: post.id, stream: expect.any(MediaStream) });
+});
+
+test("a late delete error rejects both stop and done", async () => {
+  const graffiti = local(), failure = new Error("Delete failed");
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const remove = graffiti.delete.bind(graffiti);
+  vi.spyOn(graffiti, "delete").mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await release.promise;
+    await remove(...args);
+    throw failure;
+  });
+  const post = postStream(graffiti, await input(), { channels: [crypto.randomUUID()], value: {} }, alice);
+  await entered.promise;
+  const stopped = post.stop();
+  release.resolve();
+  await expect(stopped).rejects.toBe(failure);
+  await expect(post.done).rejects.toBe(failure);
+});
+
+test("return can interrupt a video frame read without writing to closed MoQ tracks", async () => {
+  const graffiti = local(), channel = crypto.randomUUID();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const read = graffiti.continueDiscover.bind(graffiti);
+  let block = false;
+  spy(graffiti, "continueDiscover").mockImplementation((...args) => {
+    const iterator = read<{}>(...args);
+    const next = iterator.next.bind(iterator);
+    iterator.next = async () => {
+      const item = await next();
+      if (block && !item.done && !item.value.error && !item.value.tombstone) {
+        const frame = (item.value.object as FrameObject).value.moq;
+        if (frame?.track === "video" && frame.frame > 0) {
+          block = false;
+          const bytes = frame.payload.arrayBuffer.bind(frame.payload);
+          frame.payload.arrayBuffer = async () => { entered.resolve(); await release.promise; return bytes(); };
+        }
+      }
+      return item;
+    };
+    return iterator;
+  });
+  publish(graffiti, await input(true), channel);
+  const { discovery, stream } = await firstStream(graffiti, channel);
+  block = true;
+  try {
+    await entered.promise;
+    await discovery.return();
+    expect(stream.active).toBe(false);
+  } finally { release.resolve(); }
+  expect((await discovery.next()).done).toBe(true);
+}, 5500);
+
+test("an invalid schema rejects the first next before playback", async () => {
+  const discovery = discoverStreams(local(), ["room"], { type: "invalid" } as never);
+  await expect(discovery.next()).rejects.toMatchObject({ name: "GraffitiErrorInvalidSchema" });
+});
+
+test("a browser that rejects the video codec never gets a blank live stream", async () => {
+  const graffiti = local(), channel = crypto.randomUUID(), inputStream = await input(true);
+  const publication = publish(graffiti, new MediaStream(inputStream.getVideoTracks()), channel);
+  vi.spyOn(VideoDecoder, "isConfigSupported").mockResolvedValue({ supported: false });
+  const discovery = closeAfterTest(discoverStreams(graffiti, [channel], {}));
+  expect(await next(discovery)).toEqual({ id: publication.id, error: expect.any(Error) });
 });

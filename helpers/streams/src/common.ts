@@ -1,44 +1,39 @@
+import { Duration } from "@moq/clock";
 import { Path } from "@moq/net";
 import { Effect, type Getter } from "@moq/signals";
 
-// Each player/publisher has its own in-memory MoQ origin. This is not a server URL.
-export const broadcastName = Path.from("stream.hang");
-// The demo configures a one-second grace period for these short-lived objects.
-// Decoder buffering and presence detection have separate, longer lifetimes.
-export const objectLifetimeMs = 250;
-export const announceIntervalMs = 500;
-export const presenceMs = 3000;
-export const bufferMs = 3000;
-export const maxObjectSize = 3 * 1024 * 1024;
+export const ms = Duration.millis;
+export const name = Path.from("stream.hang");
+export const lifetimeMs = 3000;
 
-/** Close MoQ components before their dependencies, even if setup only got partway. */
-export class Resources {
-  private readonly stack: { close(): void }[] = [];
-  use<T extends { close(): void }>(resource: T) {
-    this.stack.push(resource);
+// The publisher also decodes a probe to measure audio delay. See test/performance/COMPATIBILITY.md.
+export function requireAudio() {
+  if (!(globalThis.AudioEncoder && globalThis.AudioDecoder && globalThis.AudioData && globalThis.EncodedAudioChunk)) {
+    throw new Error("Audio streaming requires native audio WebCodecs");
+  }
+}
+
+// Scope MoQ resources, pending reads and timers to the same lifetime.
+export class Lifetime extends Effect {
+  error?: unknown;
+
+  use<T extends { close(): void }>(resource: T): T {
+    this.cleanup(() => resource.close());
     return resource;
   }
-  close() {
-    while (this.stack.length) this.stack.pop()!.close();
+
+  fail = (error: unknown) => {
+    if (error == null || this.error != null) return;
+    this.error = error;
+    this.close();
+  };
+
+  wait<T>(pending: Promise<T>): Promise<T | undefined> {
+    return this.race([pending]);
   }
-}
 
-/** Closing interrupts waits. In-flight Graffiti writes must still settle. */
-export function start(task: (lifetime: Effect) => Promise<void>) {
-  const lifetime = new Effect();
-  const done = task(lifetime).finally(() => lifetime.close());
-  void done.catch(() => {});
-  return { done, stop() { lifetime.close(); return done; } };
-}
-
-export async function defined<T>(value: Getter<T | undefined>, lifetime: Effect) {
-  while (value.peek() === undefined && !lifetime.abort.aborted) await lifetime.race(value.changed());
-  return value.peek();
-}
-
-export async function pause(ms: number, lifetime: Effect) {
-  const delay = Promise.withResolvers<void>();
-  const timer = setTimeout(delay.resolve, ms);
-  await lifetime.race(delay.promise);
-  clearTimeout(timer);
+  async ready<T>(signal: Getter<T | undefined>) {
+    while (!this.abort.aborted && signal.peek() === undefined) await this.wait(signal.changed());
+    return signal.peek();
+  }
 }

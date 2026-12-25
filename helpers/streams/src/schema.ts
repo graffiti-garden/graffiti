@@ -1,62 +1,42 @@
 import { GraffitiBytesJSONSchema, type GraffitiObject, type JSONSchema } from "@graffiti-garden/api";
 
-const integer = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
-const catalogSchema = {
-  type: "object",
-  properties: { group: integer, payload: GraffitiBytesJSONSchema },
-  required: ["group", "payload"],
-} as const;
+export const format = "moq-hang/3";
+export const streamId = (actor: string, id: string) => JSON.stringify([actor, id]);
 
-// Wire metadata is private to this package. Applications filter ordinary actor/value fields.
-export const announcementSchema = {
+const integer = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
+const header = {
+  type: "object",
+  properties: {
+    version: integer, catalog: GraffitiBytesJSONSchema,
+    audio: { type: "boolean" }, video: { type: "boolean" },
+  },
+  required: ["version", "catalog", "audio", "video"],
+} as const;
+const packet = {
   properties: { value: {
-    properties: { liveStream: {
+    properties: { moq: {
       type: "object",
       properties: {
-        format: { const: "moq-hang/2" }, id: { type: "string" },
-        audio: { type: "boolean" }, video: { type: "boolean" },
-        expires: { type: "number" }, catalog: catalogSchema,
+        format: { const: format }, stream: { type: "string", minLength: 1, maxLength: 64 },
+        track: { enum: ["audio", "video"] }, group: integer, frame: { ...integer, maximum: 1023 },
+        timestamp: integer, payload: GraffitiBytesJSONSchema, header,
       },
-      required: ["format", "id", "audio", "video", "expires", "catalog"],
+      required: ["format", "stream", "track", "group", "frame", "timestamp", "payload"],
     } },
-    required: ["liveStream"],
+    required: ["moq"],
   } },
 } as const satisfies JSONSchema;
-export type Announcement = GraffitiObject<typeof announcementSchema>;
-export type Description = Announcement["value"]["liveStream"];
-export type Catalog = Description["catalog"];
 
-// Include the actor so even identical IDs chosen by different authors stay separate.
-export const streamId = (object: Announcement) => JSON.stringify([object.actor, object.value.liveStream.id]);
-export const trackNames = (description: Pick<Description, "audio" | "video">) => [
-  "catalog.json", ...(description.audio ? ["audio"] : []), ...(description.video ? ["video"] : []),
-];
+// Only join points carry application metadata. Other frames can feed an
+// already matched player, but can never create one.
+export function frameSchema(match: JSONSchema) {
+  return {
+    ...packet,
+    if: { properties: { value: { properties: { moq: { required: ["header"] } } } } },
+    then: match,
+  } as const satisfies JSONSchema;
+}
 
-export const frameSchema = (source: Announcement) => ({
-  properties: {
-    actor: { const: source.actor },
-    value: {
-      properties: { moq: {
-        type: "object",
-        properties: {
-          stream: { const: source.value.liveStream.id },
-          track: { enum: ["audio", "video"] },
-          group: integer, frame: { type: "integer", minimum: 0, maximum: 1023 },
-          timestamp: { type: "number", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
-          payload: GraffitiBytesJSONSchema, expires: { type: "number" },
-        },
-        required: ["stream", "track", "group", "frame", "timestamp", "payload", "expires"],
-      } },
-      required: ["moq"],
-    },
-  },
-}) as const satisfies JSONSchema;
-export type FrameObject = GraffitiObject<ReturnType<typeof frameSchema>>;
+export type FrameObject = GraffitiObject<typeof packet>;
 export type Frame = FrameObject["value"]["moq"];
-
-export const sourceSchema = (source: Announcement) => ({
-  allOf: [announcementSchema, { properties: {
-    actor: { const: source.actor },
-    value: { properties: { liveStream: { properties: { id: { const: source.value.liveStream.id } } } } },
-  } }],
-}) as const satisfies JSONSchema;
+export type Header = NonNullable<Frame["header"]>;

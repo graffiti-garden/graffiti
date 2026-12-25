@@ -12,11 +12,14 @@ An academic paper describing Graffiti was [published in UIST'25](https://dl.acm.
 
 ## Project Structure
 
-The heart of Graffiti is its [API](./api/), which defines the methods that can be used to build up social apps. See the [API reference](https://api.graffiti.garden/classes/Graffiti.html) which documents those methods in detail. The API is defined as a Typescript class.
+The heart of Graffiti is its [API](./api/), which defines the methods that can be used to build up social apps. See the [API reference](https://api.graffiti.garden/classes/Graffiti.html) which documents those methods in detail. The API is defined as a TypeScript class.
 
 "Below" the API, this monorepo provides two [implementations](./implementations/): a [local implementation](./implementations/local/) for testing and development, and a [decentralized implementation](./implementations/decentralized/) for production. The decentralized implementation defines a client-server protocol that allows clients to retrieve data from multiple generic Graffiti servers so that each user can store and serve their data from the server of their choice.
 
-"Above" the API, this monorepo provides several utilities to make it easier to build apps which we classify as wrappers and plugins. [Wrappers](./wrappers/) add layers of functionality to an existing implementation such as [runtime type-checking](./wrappers/runtime-types/) and [inter-app synchronization](./wrappers/synchronize/), and [live peer delivery](./wrappers/realtime/). [Plugins](./plugins/) integrate Graffiti with frontend frameworks---currently only [Vue](./plugins/vue/) is supported but other frameworks like React and Solid.js will be available in the near future..
+"Above" the API, this monorepo provides three kinds of tools to make it easier to build apps:
+- [Wrappers](./wrappers/) add layers of functionality to an existing Graffiti implementation, such as [runtime type-checking](./wrappers/runtime-types/), [inter-app synchronization](./wrappers/synchronize/) and [adaptive realtime peer-to-peer delivery](./wrappers/realtime/).
+- [Plugins](./plugins/) integrate Graffiti with frontend frameworks. Currently [Vue](./plugins/vue/) is supported, with React and Solid.js planned.
+- [Helpers](./helpers/) make common uses of the Graffiti API easier, such as [posting and displaying files](./helpers/files/) or [streaming live audio and video](./helpers/streams/).
 
 The repository also contains three relatively simple example apps that demonstrate how the API could be used to create apps like [Twitter](./examples/glitter/), [Messenger](./examples/parallax/), and [Wikipedia](./examples/wikiffiti/).
 
@@ -25,13 +28,15 @@ The repository also contains three relatively simple example apps that demonstra
 │  Glitter  │  │ Parallax  │  │ Wikiffiti │  │ Your App Here │
 │ (Twitter) │  │(Messenger)│  │(Wikipedia)│  │      :)       │
 └─────┬─────┘  └─────┬─────┘  └─────┬─────┘  └───────┬───────┘
-      └──────────────┴────────┬─────┴────────────────┘
-                              ▼
-           ┌──────────────────────────────────────┐
-           │          Framework Plugins           │
-           │ Vue, (planned: React, Solid.js, ...) │
-           └──────────────────┬───────────────────┘
-                              ▼
+      └─────────┬────┴────────┬─────┴───────┬────────┘
+                ▼             │             ▼
+    ┌───────────────────────┐ │ ┌───────────────────────┐
+    │   Framework Plugins   │ │ │        Helpers        │
+    │  ┌─────────────┐ ┌─┐  │ │ │ ┌─────┐ ┌───────┐ ┌─┐ │
+    │  │     Vue     │ │…│  │ │ │ │Files│ │Streams│ │…│ │
+    │  └─────────────┘ └─┘  │ │ │ └─────┘ └───────┘ └─┘ │
+    └───────────┬───────────┘ │ └───────────┬───────────┘
+                ▼             ▼             ▼
           ┌───────────────────────────────────────┐
           │                Wrappers               │
           │  ┌─────────────┐ ┌─────────────┐ ┌─┐  │
@@ -55,8 +60,6 @@ The repository also contains three relatively simple example apps that demonstra
                       │ Server 1 │ │   ...    │ │ Server n │
                       └──────────┘ └──────────┘ └──────────┘
 ```
-
-[Helpers](./helpers/) build on the Graffiti API. The [streams helper](./helpers/streams/) publishes and plays live audio and video through ordinary Graffiti objects. It needs an implementation that delivers objects before they are deleted, typically within 250 ms. With Local, use `new GraffitiLocal({ continueBuffer: 0 })`.
 
 ## Development
 

@@ -75,15 +75,16 @@ function traceCache() {
   };
 }
 
-let storage, graffiti, session, publishing, discovery, playing, input, interval, audio, monitorContext, video;
+let storage, graffiti, session, publishing, discovery, input, interval, audio, monitorContext, video;
 const channel = "performance";
 const seen = new Set();
 
 function observe(iterator) {
-  return (async function* () {
-    while (true) {
-      const result = await iterator.next();
-      if (result.done) return result.value;
+  // Preserve return() so cancelling a read still releases the underlying room.
+  const next = iterator.next.bind(iterator);
+  iterator.next = async (...args) => {
+    const result = await next(...args);
+    if (!result.done) {
       const entry = result.value;
       const frame = entry.object?.value.moq;
       if (frame && !entry.tombstone && !seen.has(entry.object.url)) {
@@ -92,9 +93,10 @@ function observe(iterator) {
           group: frame.group, frame: frame.frame });
       }
       if (entry.error) samples.errors.push(String(entry.error));
-      yield entry;
     }
-  })();
+    return result;
+  };
+  return iterator;
 }
 
 globalThis.lab = {
@@ -136,12 +138,13 @@ globalThis.lab = {
         const original = storage[method].bind(storage);
         storage[method] = (...args) => (async function* () {
           const iterator = original(...args);
-          while (true) {
-            const result = await iterator.next();
-            if (result.done) return result.value;
-            const track = result.value.object?.value.moq?.track;
-            if (track !== "audio" && track !== "video") yield result.value;
-          }
+          try {
+            while (true) {
+              const result = await iterator.next();
+              if (result.done) return result.value;
+              if (!result.value.object?.value.moq) yield result.value;
+            }
+          } finally { await iterator.return({ cursor: "" }); }
         })();
       }
     }
@@ -213,16 +216,16 @@ globalThis.lab = {
   async play(id) {
     // Public discovery, including source setup, is part of the measured startup.
     discovery = discoverStreams(graffiti, [channel], {});
-    for await (const source of discovery) {
-      if (source.error) { samples.errors.push(String(source.error)); continue; }
-      if (source.tombstone || source.id !== id) continue;
-      playing = source.receive();
-      break;
-    }
-    if (!playing) return;
-    void playing.done.catch(error => samples.errors.push(String(error)));
+    const { value, done } = await discovery.next();
+    if (done) throw new Error("Discovery ended during setup");
+    if (value.error) throw value.error;
+    if (value.tombstone || value.id !== id) throw new Error("Unexpected stream");
+    // Only one publication is expected. Playback continues between calls to next().
+    discovery.next().then(({ value, done }) => {
+      if (!done) samples.errors.push(String(value.error ?? "Unexpected stream change"));
+    }).catch(error => samples.errors.push(String(error)));
     video = document.createElement("video");
-    video.muted = true; video.playsInline = true; video.srcObject = await playing.stream;
+    video.muted = true; video.playsInline = true; video.srcObject = value.stream;
     document.body.append(video);
     await video.play();
     interval = setInterval(() => samples.renders.push({ at: now(), videoFrames: video.getVideoPlaybackQuality().totalVideoFrames }), 50);
@@ -232,7 +235,7 @@ globalThis.lab = {
     monitorContext = new AudioContext();
     await monitorContext.resume();
     await monitorContext.audioWorklet.addModule("/monitor.mjs");
-    const source = monitorContext.createMediaStreamSource(await playing.stream);
+    const source = monitorContext.createMediaStreamSource(video.srcObject);
     const monitor = new AudioWorkletNode(monitorContext, "continuity-monitor");
     monitor.port.onmessage = event => samples.playout.push({ at: now(), ...event.data });
     source.connect(monitor); monitor.connect(monitorContext.destination);
@@ -246,7 +249,6 @@ globalThis.lab = {
   async stop() {
     clearInterval(interval);
     await discovery?.return();
-    await playing?.stop();
     await publishing?.stop();
     input?.getTracks().forEach(track => track.stop());
     await audio?.close();

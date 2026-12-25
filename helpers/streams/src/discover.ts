@@ -1,101 +1,133 @@
-import { compileGraffitiObjectSchema, normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
-import {
-  type Graffiti, type GraffitiObject, type GraffitiObjectStreamError, type GraffitiReadOptions,
-  type GraffitiSession, type JSONSchema,
+import type {
+  Graffiti, GraffitiObject, GraffitiReadOptions, GraffitiSession, JSONSchema,
 } from "@graffiti-garden/api";
-import { Effect } from "@moq/signals";
-import { announcementSchema, streamId } from "./schema.js";
-import { receiveStream, type ReceivedStream } from "./receive.js";
+import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
+import { Lifetime, lifetimeMs, ms } from "./common.js";
 import { poll } from "./poll.js";
-import { maxObjectSize } from "./common.js";
-import { Lease } from "./presence.js";
+import { createPlayer } from "./receive.js";
+import { frameSchema, streamId, type FrameObject, type Header } from "./schema.js";
 
-export type StreamResult<Schema extends JSONSchema = {}> = GraffitiObjectStreamError | {
-  error?: undefined;
-  id: string;
-  object: GraffitiObject<Schema>;
-} & ({ tombstone: true } | {
-  tombstone?: undefined;
-  receive(): ReceivedStream;
-});
+export type StreamResult<Schema extends JSONSchema = {}> =
+  | { error: Error; id?: string; origin?: string }
+  | ({ error?: undefined; id: string; object: GraffitiObject<Schema> } & (
+      | { tombstone?: undefined; stream: MediaStream }
+      | { tombstone: true }
+    ));
+
+type Source = {
+  life: Lifetime;
+  last: number;
+  timestamp: number;
+  feed?: ReturnType<typeof createPlayer>;
+};
 
 /**
- * Report a source on its first matching announcement so playback can start immediately.
- * A saved announcement can briefly appear live. A tombstone reports expiry
- * after 1.5 seconds without a first renewal, or three seconds after the last one.
- * Break the loop or call return() to stop discovery, even during a pending read.
- * Receivers already created are independent.
+ * Play each matching publication and yield its stream, then a tombstone on expiry.
+ * Breaking the loop or calling return() stops all players, even during a pending read.
  */
-export function discoverStreams<Schema extends JSONSchema>(
+export function discoverStreams<const Schema extends JSONSchema>(
   graffiti: Graffiti, channels: string[], schema: Schema,
   options?: GraffitiReadOptions | GraffitiSession | null,
 ): AsyncGenerator<StreamResult<Schema>, void> {
-  const lifetime = new Effect();
-  const readOptions = { maxSize: maxObjectSize, ...normalizeGraffitiReadOptions(options) };
-  // Keep reading renewals while the caller awaits playback or handles another
-  // source. Queue only state changes, never the stream of renewal objects.
+  const watch = new Lifetime();
+  // Players keep running between next() calls. Queue only arrivals, departures and errors.
   const pending = new Map<string, StreamResult<Schema>>();
   let wake = Promise.withResolvers<void>();
+  function emit(key: string, result: StreamResult<Schema>) {
+    pending.set(key, result);
+    wake.resolve();
+  }
 
-  async function watch() {
-    const sources = new Map<string, { object: GraffitiObject<Schema>; lease: Lease }>();
-    // A cursor restart can replay saved announcements even after a tombstone.
+  async function readFrames() {
+    const read = { maxSize: 3 * 1024 * 1024, ...normalizeGraffitiReadOptions(options) };
+    const sources = new Map<string, Source>();
     const ended = new Map<string, number>();
-    const validate = await lifetime.race(compileGraffitiObjectSchema(schema));
-    if (!validate) return;
-    for await (const entry of poll(graffiti, channels, announcementSchema, readOptions, lifetime)) {
-      if (entry?.error) pending.set(`error:${entry.origin}`, entry);
-      else if (entry && !entry.tombstone && validate(entry.object)) {
-        const object = entry.object;
-        const id = streamId(object);
-        const source = sources.get(id);
-        if (source) {
-          source.lease = source.lease.renew(object);
-        } else if (object.value.liveStream.expires > (ended.get(id) ?? -Infinity)) {
-          ended.delete(id);
-          const current = { object, lease: new Lease(object) };
-          sources.set(id, current);
-          pending.set(id, { id, object, receive: () => receiveStream(graffiti, current.lease, readOptions) });
-        }
-      }
+    watch.cleanup(() => {
+      for (const source of sources.values()) source.life.close();
+      pending.clear();
+    });
+    watch.interval(() => {
       for (const [id, source] of sources) {
-        if (!source.lease.expired()) continue;
+        if (performance.now() - source.last < lifetimeMs) continue;
+        source.life.close();
         sources.delete(id);
-        ended.set(id, source.lease.announcement.value.liveStream.expires);
+        // Cursor restarts can replay objects from an already expired stream.
+        ended.set(id, source.timestamp);
         if (ended.size > 1024) ended.delete(ended.keys().next().value!);
-        // If the caller never saw this source, drop its queued arrival too.
-        if (!pending.delete(id)) {
-          pending.set(`end:${id}`, { id, object: source.object, tombstone: true });
-        }
       }
-      if (pending.size) wake.resolve();
+    }, ms(250));
+
+    function connect(id: string, object: FrameObject, header: Header) {
+      const life = new Lifetime();
+      const source: Source = { life, last: performance.now(), timestamp: object.value.moq.timestamp };
+      sources.set(id, source);
+
+      // Graffiti applies the application schema to every header.
+      const matched = object as FrameObject & GraffitiObject<Schema>;
+      function ready(stream: MediaStream) {
+        emit(id, { id, object: matched, stream });
+        life.cleanup(() => {
+          // Discard a stream that expired before the caller saw it.
+          if (!watch.abort.aborted && !pending.delete(id)) {
+            emit(`end:${id}`, { id, object: matched, tombstone: true });
+          }
+        });
+      }
+
+      // Keep a failed source until expiry so later frames cannot restart it.
+      life.cleanup(() => {
+        source.feed = undefined;
+        if (life.error == null || watch.abort.aborted) return;
+        const error = life.error instanceof Error ? life.error : new Error(String(life.error));
+        emit(`failure:${id}`, { id, error });
+      });
+      try { source.feed = createPlayer(life, header, ready); }
+      catch (error) { life.fail(error); }
+      return source;
+    }
+
+    for await (const entry of poll(graffiti, channels, frameSchema(schema), read, watch)) {
+      if (watch.abort.aborted) return;
+      if (entry.error) { emit(`origin:${entry.origin}`, entry); continue; }
+      const frame = entry.object.value.moq;
+      const id = streamId(entry.object.actor, frame.stream);
+      let source = sources.get(id);
+      if (!source) {
+        if (!frame.header || frame.frame !== 0 || frame.timestamp <= (ended.get(id) ?? -1)) continue;
+        ended.delete(id);
+        source = connect(id, entry.object, frame.header);
+      }
+      const newer = frame.timestamp > source.timestamp;
+      if (newer) source.timestamp = frame.timestamp;
+      const progressed = source.feed ? await source.feed(frame).catch(source.life.fail) : newer;
+      if (progressed) source.last = performance.now();
     }
   }
 
   async function* results() {
-    const watching = watch();
+    const reading = readFrames().catch(watch.fail);
     try {
-      while (!lifetime.abort.aborted) {
-        await lifetime.race(watching, wake.promise);
+      while (!watch.abort.aborted) {
+        await watch.wait(wake.promise);
         wake = Promise.withResolvers<void>();
         for (const [key, result] of pending) {
-          if (lifetime.abort.aborted) return;
+          if (watch.abort.aborted) return;
           pending.delete(key);
           yield result;
         }
       }
     } finally {
-      lifetime.close();
-      await watching;
+      watch.close();
+      await reading;
+      if (watch.error != null) throw watch.error;
     }
   }
 
   const iterator = results();
-  // A native generator queues return() behind next(). Wake that read first,
-  // even if nobody will ever post to this channel.
+  // Native generators queue return() behind next(). Interrupt the wait first.
   const finish = iterator.return.bind(iterator);
   iterator.return = value => {
-    lifetime.close();
+    watch.close();
     return finish(value);
   };
   return iterator;

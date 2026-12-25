@@ -5,14 +5,14 @@ class Monitor extends AudioWorkletProcessor {
   silent = 0;
   run = 0;
   longest = 0;
-  process(inputs) {
+  process(inputs, outputs) {
     const channel = inputs[0]?.[0];
-    if (!channel) return true;
-    const silent = channel.every(sample => Math.abs(sample) < 0.00001);
-    this.total += channel.length;
+    const frames = channel?.length ?? outputs[0][0].length;
+    const silent = !channel || channel.every(sample => Math.abs(sample) < 0.00001);
+    this.total += frames;
     if (silent) {
-      this.silent += channel.length;
-      this.run += channel.length;
+      this.silent += frames;
+      this.run += frames;
       this.longest = Math.max(this.longest, this.run);
     } else this.run = 0;
     if (this.total >= sampleRate) {

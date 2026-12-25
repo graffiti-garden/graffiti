@@ -2,8 +2,6 @@
 "@graffiti-garden/helper-streams": minor
 ---
 
-Add `postStream` and schema-filtered, continuous `discoverStreams` over the Graffiti object API. Both `postStream()` and `source.receive()` immediately return handles with `done` and `stop()`. Await `receiver.stream` for the native MediaStream. Close discovery with `break` or `discovery.return()`, even during a pending read.
+Add `postStream()` and `discoverStreams()` for live audio and video over the Graffiti object API. Discovery yields a native media stream for each matching publication and a tombstone when it ends. Breaking the loop or calling `.return()` closes all its players.
 
-Report a source on the first matching announcement. It expires after 1.5 seconds without a renewal, or three seconds after the last renewal. Carry encoded frames as Blob byte strings and schedule deletion of frames and announcements after 250 ms. Ending a selected track closes the publication. Pending write failures still surface during shutdown.
-
-Include Node entry point checks, browser tests and a device demo using Realtime over Decentralized with an explicit one-second upload grace period.
+Use MoQ for capture, codecs and playback. Publish short-lived frame objects with periodic setup data for late viewers. Include browser tests and a device demo using Realtime over Decentralized.
