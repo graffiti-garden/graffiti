@@ -1,5 +1,5 @@
 ---
-"@graffiti-garden/files": minor
+"@graffiti-garden/helper-files": minor
 ---
 
 Add `postFile`, `getFile` and `sizeOfFile` over ordinary Graffiti objects

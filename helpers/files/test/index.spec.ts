@@ -140,6 +140,17 @@ const earlyElement = document.createElement("graffiti-file");
 earlyElement.session = alice;
 defineGraffitiFile(graffiti);
 
+test("registering again keeps the first Graffiti instance", async () => {
+  defineGraffitiFile(graffiti);
+  defineGraffitiFile(new GraffitiLocal());
+
+  const element = document.createElement("graffiti-file");
+  element.url = await postFile(graffiti, { file: new Blob(["test"]) }, alice);
+  document.body.append(element);
+  await vi.waitUntil(() => element.querySelector("a"));
+  element.remove();
+});
+
 test("clearing a session set before registration removes the private file", async () => {
   const element = earlyElement;
   element.url = await postFile(graffiti, { file: new Blob(["private"]), allowed: [] }, alice);

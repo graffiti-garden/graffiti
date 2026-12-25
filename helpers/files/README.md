@@ -1,9 +1,9 @@
 # Graffiti Files
 
-Store files as ordinary Graffiti objects.
+Store files as Graffiti objects.
 
 ```ts
-import { postFile, getFile, sizeOfFile } from "@graffiti-garden/files";
+import { postFile, getFile, sizeOfFile } from "@graffiti-garden/helper-files";
 
 const input = { file: photo };
 const maxSize = await sizeOfFile(graffiti, input, session);
@@ -30,19 +30,12 @@ times stay local.
 Omit `types`, pass `undefined` or pass `[]` to accept any file, including one
 without a MIME type. For example, `getFile(graffiti, url, [], { session })`
 reads a private file of any type. If you supply a nonempty list and none
-of the types match, `getFile` throws `GraffitiErrorNotAcceptable` from
-`@graffiti-garden/files`.
-
-`sizeOfFile` calls `graffiti.sizeOf` before posting. Without a session the
-bound may be `Infinity`. As with `graffiti.get`, `maxSize` limits the whole
-object visible to the reader, including metadata. If the object exceeds
-the limit, `getFile` throws `GraffitiErrorNotFound` from `@graffiti-garden/api`.
+of the types match, `getFile` throws `GraffitiErrorNotAcceptable`.
 
 ## Flushing
 
-`postFile` and `graffiti.delete` do not flush automatically. To wait for storage
-to confirm either write, call `await graffiti.flush(url, session)` afterward.
-
+Like `graffiti.post`, `postFile` does not flush automatically. Use
+`await graffiti.flush(url, session)` as usual to confirm a write.
 For example, to make sure a file is available before sharing its URL,
 flush the file before posting the link.
 
@@ -54,14 +47,15 @@ await graffiti.post({ value: { photo: url }, channels: ["photos"] }, session);
 
 ## Display a file
 
-Register the element once per page.
+The helper comes with a web component to make it easy to display Graffiti files in HTML.
+Register it like this:
 
 ```js
-import { defineGraffitiFile } from "@graffiti-garden/files";
+import { defineGraffitiFile } from "@graffiti-garden/helper-files";
 defineGraffitiFile(graffiti);
 ```
 
-Use the URL returned by `postFile` in place of `…`.
+Then use in your HTML with the Graffiti object URL of some posted file:
 
 ```html
 <graffiti-file
@@ -73,21 +67,22 @@ Use the URL returned by `postFile` in place of `…`.
 ></graffiti-file>
 ```
 
-The element renders images, audio, video, HTML and PDFs, with a download link
-for other types. It uses `url`, `accept`, `max-size` and `refresh` to read the
-file. Omit `accept` or use `accept=""` to accept any file.
+The element renders images, audio, video, HTML, and PDFs
+Other types are rendered with a download link.
+You can use the arguments `url`, `accept`, `max-size`, and `refresh`,
+corresponding to their arguments in `getFile`.
+Omit `accept` or use `accept=""` to accept any file.
 
-Other attributes pass through to the native element, with two exceptions.
+Most other attributes, like `alt` and `width` pass through to the native element, with some exceptions.
 The ID and inline event handlers stay on `<graffiti-file>`. The file itself
 determines the source and MIME type, so `src`, `srcset`, `srcdoc`, `href`,
 `data` and `type` stay on `<graffiti-file>` too.
 
-Use `alt=""` for a decorative image. HTML files open in an iframe with
-`sandbox=""` by default. Set `sandbox` on `<graffiti-file>` to choose the
+HTML files open in an iframe with `sandbox=""` by default.
+Set `sandbox` on `<graffiti-file>` to choose the
 permissions. Changing them reloads the iframe using the same file.
 
-In JavaScript, set `element.url` and, for private files, `element.session`.
-`element.accept` takes the same list of MIME types as `getFile` or a
-comma-separated string. Set `element.maxSize` to limit the object size in
-bytes. Use the boolean `refresh` attribute to request a fresh read. Read
-failures dispatch an `error` event with the exception in `event.detail`.
+A `el.session` can be set in Javascript for private files, and
+`el.accept` can be given an actual list as with `gitFile` rather than
+just a comma-seperated string.
+Read failures dispatch an `error` event with the exception in `event.detail`.

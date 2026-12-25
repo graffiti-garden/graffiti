@@ -92,8 +92,10 @@ function render({ file, actor }: GraffitiFile, url: string) {
   return link;
 }
 
-/** Register <graffiti-file> once per page. */
+/** Register <graffiti-file>. Later calls keep the original Graffiti instance. */
 export function defineGraffitiFile(graffiti: Graffiti) {
+  if (customElements.get("graffiti-file")) return;
+
   class GraffitiFileElement extends HTMLElement {
     static observedAttributes = readAttributes;
     #session?: GraffitiSession | null;

@@ -1,5 +1,5 @@
 {
-  "name": "@graffiti-garden/files",
+  "name": "@graffiti-garden/helper-files",
   "version": "0.0.0",
   "description": "Store and display files using ordinary Graffiti objects",
   "type": "module",
