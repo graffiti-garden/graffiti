@@ -260,16 +260,17 @@ test("return interrupts a blocked read and ignores its late result", async () =>
   expect((await discovery.next()).done).toBe(true);
 }, 2500);
 
-test.each([2048, 5 * 1024 * 1024])("every read respects maxSize = %i and session", async maxSize => {
+test.each([undefined, 0, 2048, 5 * 1024 * 1024])("every read respects maxSize = %s and session", async maxSize => {
   const graffiti = local(), channel = crypto.randomUUID();
   const reads = spy(graffiti, "discover"), pages = spy(graffiti, "continueDiscover");
-  const options = { session: alice, maxSize, refresh: false };
+  const options = Object.freeze({ session: alice, maxSize, refresh: false });
+  const expected = { ...options, maxSize: maxSize ?? 3 * 1024 * 1024 };
   const discovery = discoverStreams(graffiti, [channel], {}, options);
   const pending = discovery.next();
   try {
     await vi.waitFor(() => expect(pages).toHaveBeenCalled());
-    expect(reads.mock.calls[0][2]).toEqual(options);
-    expect(pages.mock.calls[0][1]).toEqual(options);
+    expect(reads.mock.calls[0][2]).toEqual(expected);
+    expect(pages.mock.calls[0][1]).toEqual(expected);
   } finally { await discovery.return(); }
   expect((await pending).done).toBe(true);
 });

@@ -3,6 +3,7 @@ import { cloneGraffitiData } from "@graffiti-garden/api/utilities";
 import { sleep } from "@moq/clock";
 import { Origin } from "@moq/net";
 import * as Publish from "@moq/publish";
+import { Signal } from "@moq/signals";
 import { Lifetime, lifetimeMs, ms, name, requireAudio } from "./common.js";
 import { format, streamId, type Header } from "./schema.js";
 
@@ -60,9 +61,9 @@ export function postStream<Schema extends JSONSchema = {}>(
     })));
     for (const encoder of encoders) life.watch(encoder.out.error, life.fail);
 
-    let header: Header | undefined;
+    const header = new Signal<Header | undefined>(undefined);
     life.timer(() => {
-      if (!header) life.fail(new Error("Stream encoders did not start within five seconds"));
+      if (!header.peek()) life.fail(new Error("Stream encoders did not start within five seconds"));
     }, ms(5000));
     const active = await life.ready(broadcast.out.active);
     if (!active || life.abort.aborted) return;
@@ -73,16 +74,14 @@ export function postStream<Schema extends JSONSchema = {}>(
       ranges: [{ start: { live: { min: ms(250) } } }],
     }).ordered());
     const catalog = subscribe("catalog.json");
-    const first = Promise.withResolvers<void>();
     async function readCatalog() {
       while (!life.abort.aborted) {
         const item = await life.wait(catalog.readFrame());
         if (!item) break;
-        header = {
+        header.set({
           version: Number(item.group), audio: !!audio, video: !!video,
           catalog: new Blob([item.payload as Uint8Array<ArrayBuffer>]),
-        };
-        first.resolve();
+        });
       }
       if (!life.abort.aborted) throw new Error("Stream catalog ended");
     }
@@ -99,7 +98,7 @@ export function postStream<Schema extends JSONSchema = {}>(
 
     async function forward(track: "audio" | "video") {
       const frames = subscribe(track);
-      await life.wait(first.promise);
+      await life.ready(header);
       let lastHeader = -Infinity;
       while (!life.abort.aborted) {
         const frame = await life.wait(frames.readFrame());
@@ -114,7 +113,7 @@ export function postStream<Schema extends JSONSchema = {}>(
         const moq = {
           format, stream: id, track, group: Number(frame.group), frame: frame.frame,
           timestamp: Math.round(frame.timestamp.asMicros()), payload: new Blob([frame.payload as Uint8Array<ArrayBuffer>]),
-          ...(join && { header }),
+          ...(join && { header: header.peek() }),
         };
         const { url } = await graffiti.post({ channels, allowed, value: join ? { ...value, moq } : { moq } }, session);
         const task = remove(url).catch(life.fail).finally(() => deletes.delete(task));

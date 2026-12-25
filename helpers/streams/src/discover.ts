@@ -39,7 +39,8 @@ export function discoverStreams<const Schema extends JSONSchema>(
   }
 
   async function readFrames() {
-    const read = { maxSize: 3 * 1024 * 1024, ...normalizeGraffitiReadOptions(options) };
+    const read = { ...normalizeGraffitiReadOptions(options) };
+    read.maxSize ??= 3 * 1024 * 1024;
     const sources = new Map<string, Source>();
     const ended = new Map<string, number>();
     watch.cleanup(() => {

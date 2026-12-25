@@ -53,27 +53,6 @@ globalThis.RTCPeerConnection = class extends NativeRTC {
       gathering: this.iceGatheringState, signaling: this.signalingState, candidates: structuredClone(this.candidates) };
   }
 };
-const oldKeys = Cache.prototype.keys;
-let scans = 0;
-Cache.prototype.keys = function (...args) { scans++; return oldKeys.apply(this, args); };
-function traceCache() {
-  const cacheResponses = new WeakSet();
-  const match = Cache.prototype.match;
-  Cache.prototype.match = async function (...args) {
-    const start = now();
-    const response = await match.apply(this, args);
-    samples.outbox.push({ at: now(), method: "cache.match", ms: now() - start });
-    if (response) cacheResponses.add(response);
-    return response;
-  };
-  const arrayBuffer = Response.prototype.arrayBuffer;
-  Response.prototype.arrayBuffer = async function (...args) {
-    const start = now();
-    const result = await arrayBuffer.apply(this, args);
-    if (cacheResponses.has(this)) samples.outbox.push({ at: now(), method: "cache.body", ms: now() - start });
-    return result;
-  };
-}
 
 let storage, graffiti, session, publishing, discovery, input, interval, audio, monitorContext, video;
 const channel = "performance";
@@ -100,8 +79,7 @@ function observe(iterator) {
 }
 
 globalThis.lab = {
-  async setup({ users, sharedInbox, relayUrl, userIndex = 0, peerOnly = false, details = false }) {
-    if (details) traceCache();
+  async setup({ users, sharedInbox, relayUrl, userIndex = 0, peerOnly = false }) {
     const user = users[userIndex];
     session = { actor: user.actor };
     storage = new GraffitiDecentralized({ defaultInboxEndpoints: [sharedInbox], gracePeriod: 1000 });
@@ -245,7 +223,7 @@ globalThis.lab = {
   status() { return { videoFrames: video?.getVideoPlaybackQuality().totalVideoFrames ?? 0,
     connections: pcs.map(pc => pc.status()), errors: samples.errors }; },
   resetSamples() { for (const [name, values] of Object.entries(samples)) if (name !== "errors") values.length = 0; },
-  snapshot() { return { samples, scans, timeOrigin: performance.timeOrigin, at: now(), visibility: document.visibilityState }; },
+  snapshot() { return { samples, timeOrigin: performance.timeOrigin, at: now(), visibility: document.visibilityState }; },
   async stop() {
     clearInterval(interval);
     await discovery?.return();

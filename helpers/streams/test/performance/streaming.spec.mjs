@@ -94,8 +94,7 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
       });
     });
   }
-  const details = process.env.PERF_STORAGE_DETAILS === "1";
-  const setup = { users: decentralizedTestUsers, sharedInbox: decentralizedSharedInbox, details, relayUrl: address.replace("http:", "ws:") + "/test-relay" };
+  const setup = { users: decentralizedTestUsers, sharedInbox: decentralizedSharedInbox, relayUrl: address.replace("http:", "ws:") + "/test-relay" };
   const freshPages = process.env.PERF_FRESH_PAGES === "1";
   if (freshPages) {
     const seeder = await context.newPage();
@@ -194,17 +193,16 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
     const playout = inWindow(received.samples.playout);
     const totalSamples = playout.reduce((sum, sample) => sum + sample.total, 0);
     const firstVideo = startup.received.samples.decoded.find(frame => frame.track === "video")?.at;
-    const firstMedia = startup.received.samples.received.find(frame => frame.track !== "catalog.json")?.at;
+    const firstMedia = startup.received.samples.received[0]?.at;
     const result = {
       engine, receiverEngine, version: browser.version(), networkDelay,
       firstVideoMs: firstVideo - connectingAt,
       catalogWaitMs: firstVideo - firstMedia,
-      twentyVideoFramesMs: startupMs, shared, history, details, freshPages, seconds, source: process.env.PERF_FAKE_CAMERA === "1" ? "fake camera" : "canvas",
+      twentyVideoFramesMs: startupMs, shared, history, freshPages, seconds, source: process.env.PERF_FAKE_CAMERA === "1" ? "fake camera" : "canvas",
       tracks, drawnVideoFrames: inWindow(sent.samples.capture).length,
       presentedFrames: renders.at(-1).videoFrames - renders[0].videoFrames,
       playout: { samples: totalSamples, silenceRatio: playout.reduce((sum, sample) => sum + sample.silent, 0) / totalSamples,
         longestSilenceMs: Math.max(0, ...playout.map(sample => sample.longest * 1000 / sample.sampleRate)) },
-      scans: [sent.scans, received.scans],
       retained: await sender.evaluate(() => lab.retained()),
       retention,
       outbox: Object.fromEntries([...new Set(sent.samples.outbox.map(sample => sample.method))].map(method => [method, summary(inWindow(sent.samples.outbox).filter(sample => sample.method === method).map(sample => sample.ms))])),

@@ -99,7 +99,6 @@ increased the gzip size of the standalone browser bundle from 159 KB to
 | `PERF_FRESH_PAGES=1` | Seed history in a separate page, then close it before setup. |
 | `PERF_WARM_READER=1` | Run a receiver storage read before the call. |
 | `PERF_NETWORK_MS` | Delay test server requests by this many milliseconds. Peer traffic follows the local network path. |
-| `PERF_STORAGE_DETAILS=1` | Record individual cache operations. |
 | `PERF_FAKE_CAMERA=1` | Use the browser's simulated camera in Chromium or Firefox. |
 
 For camera, screen sharing and sign-out checks, see the [device demo](../../demo/README.md).
