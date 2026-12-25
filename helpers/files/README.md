@@ -55,7 +55,7 @@ import { defineGraffitiFile } from "@graffiti-garden/helper-files";
 defineGraffitiFile(graffiti);
 ```
 
-Then use in your HTML with the Graffiti object URL of some posted file:
+Then use it in your HTML with the Graffiti object URL of some posted file:
 
 ```html
 <graffiti-file
@@ -67,13 +67,13 @@ Then use in your HTML with the Graffiti object URL of some posted file:
 ></graffiti-file>
 ```
 
-The element renders images, audio, video, HTML, and PDFs
+The element renders images, audio, video, HTML, and PDFs.
 Other types are rendered with a download link.
 You can use the arguments `url`, `accept`, `max-size`, and `refresh`,
 corresponding to their arguments in `getFile`.
 Omit `accept` or use `accept=""` to accept any file.
 
-Most other attributes, like `alt` and `width` pass through to the native element, with some exceptions.
+Most other attributes, like `alt` and `width`, pass through to the native element, with some exceptions.
 The ID and inline event handlers stay on `<graffiti-file>`. The file itself
 determines the source and MIME type, so `src`, `srcset`, `srcdoc`, `href`,
 `data` and `type` stay on `<graffiti-file>` too.
@@ -82,7 +82,7 @@ HTML files open in an iframe with `sandbox=""` by default.
 Set `sandbox` on `<graffiti-file>` to choose the
 permissions. Changing them reloads the iframe using the same file.
 
-A `el.session` can be set in Javascript for private files, and
-`el.accept` can be given an actual list as with `gitFile` rather than
-just a comma-seperated string.
+`el.session` can be set in JavaScript for private files, and
+`el.accept` can be given an actual list as with `getFile` rather than
+just a comma-separated string.
 Read failures dispatch an `error` event with the exception in `event.detail`.
