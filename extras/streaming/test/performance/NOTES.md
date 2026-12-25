@@ -1097,8 +1097,8 @@ warning remains; these measurements do not replace device or WAN testing.
 The two-page fixture now uses `GraffitiDecentralized({ gracePeriod: 1000 })`
 under Realtime. It decodes bucket writes with the client's storage record decoder
 and checks for uploads through the end of the grace period after stopping.
-Discovery waits for an advancing renewal before reporting a source. Receivers
-and discovery measure the three-second timeout on their own monotonic clocks.
+In this run, discovery waited for an advancing renewal before reporting a source.
+Receivers and discovery measured the three-second timeout on their own monotonic clocks.
 
 ```sh
 PERF_SECONDS=30 PERF_HISTORY=1500 PERF_RELOAD=1 PERF_LABEL=pr130-merged-reload npm run test:performance --workspace @graffiti-garden/streaming
@@ -1110,3 +1110,19 @@ video frame decoded after 1,267 ms. The monitor measured zero silence over
 1,440,000 samples. Two metadata records reached the test server. No frames or
 announcements were uploaded, and the sender's pending writes drained after stop.
 The sender still logged the MoQ audio disconnect warning during teardown.
+
+## Playback from the first announcement
+
+Discovery now reports the first matching announcement. Without a renewal it
+expires after 1.5 seconds. A newer announcement resets the timeout to three seconds.
+
+In five paired Chromium runs with Local and `continueBuffer: 0`, the median
+time from the first completed announcement post to discovery fell from 531 ms
+to 29 ms. Median time from publication to the first nonblack canvas frame in
+the viewer fell from 845 ms to 336 ms. Both versions used the same 500 ms
+announcement interval. These measurements exclude network setup.
+
+Repeating the WebRTC reload test above with `PERF_LABEL=pr130-first-final`
+gave a first decoded video frame at 686 ms. Over 30 seconds the viewer decoded
+448 video frames and 1,500 audio packets with zero measured silence. Only two
+metadata records reached storage. The MoQ audio teardown warning persisted.

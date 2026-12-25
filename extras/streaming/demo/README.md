@@ -20,7 +20,7 @@ Open `http://localhost:52283/` and copy its test link into another browser. A ph
 
 The demo stores the handle returned by `source.receive()` before awaiting `receiver.stream` for native `<video>` playback. **Stop watching** calls `discovery.return()` and stops each local receiver separately. Local publications keep running until you click **Stop sharing** or a selected input track ends.
 
-The demo wraps `new GraffitiDecentralized({ gracePeriod: 1000 })` in `GraffitiRealtime`. The default delay is zero. Discovery waits for a renewal and measures expiry on the viewer’s clock. No TURN service is configured, so some network pairs cannot connect directly.
+The demo wraps `new GraffitiDecentralized({ gracePeriod: 1000 })` in `GraffitiRealtime`. The default delay is zero. A viewer starts connecting on the first announcement. A tile with no renewal expires after about 1.5 seconds. After a renewal, the timeout is three seconds. No TURN service is configured, so some network pairs cannot connect directly.
 
 Diagnostics count frames, pending deletions, longest object lifetime, native presented frames, connection states and attempted storage bucket uploads. The demo instruments the Decentralized client’s bucket for this count. **Audio, video and announcement storage attempts should stay at zero.** Small peer identity proofs are counted separately as “other.” Pending deletions should stay bounded and drain after stopping. No media payloads, credentials or SDP are logged.
 

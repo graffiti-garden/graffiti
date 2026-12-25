@@ -26,7 +26,7 @@ stopButton.onclick = () => publication.stop();
 
 ## Discover and receive
 
-Discovery runs continuously. The schema filters the whole Graffiti object and infers the type of its metadata. Each call to `receive()` immediately gives you a receiver. Await `receiver.stream` for the native media tracks.
+Discovery reports a source as soon as its first announcement matches the schema. The schema filters the whole Graffiti object and infers the type of its metadata. Each call to `receive()` immediately gives you a receiver. Await `receiver.stream` for the native media tracks.
 
 ```ts
 import { discoverStreams, type ReceivedStream } from "@graffiti-garden/streaming";
@@ -82,13 +82,13 @@ If you stop a receiver before its tracks are ready, the pending `stream` promise
 
 ## Stream lifetime and delivery
 
-Each publication has a fixed set of tracks. Ending any selected track ends the publication, including when the application calls `track.stop()`. The helper leaves the other input tracks alone. To continue with a different set of tracks, start a new publication.
+Ending any selected track ends the whole publication. For example, `videoTrack.stop()` stops transmission of both video and audio. The microphone can still be live in your local `MediaStream`. Set `videoTrack.enabled = false` to turn off video temporarily and keep sharing audio. The application owns the input tracks and should release them when finished. To change the set of tracks, start a new publication.
 
-Application metadata is copied into every announcement. `value.liveStream` is reserved for the wire protocol. Discovery waits for an advancing renewal before reporting a live source, typically an extra half second. This filters isolated old announcements and bursts of saved results. It keeps processing renewals while the loop body runs. Close the iterator with `return()` when you finish consuming it manually.
+Application metadata is copied into every announcement. `value.liveStream` is reserved for the wire protocol. Each announcement includes the codec catalog so a viewer can start playback without waiting for the next one. A saved announcement can briefly show a participant who has already left. Discovery keeps processing renewals while the loop body runs. Close the iterator with `return()` when you finish consuming it manually.
 
-Discovery and each receiver measure three seconds of inactivity on their own monotonic clocks. Only a newer announcement extends that time. The sender and viewer can have different wall clocks. After expiry the receiver stops and discovery reports a tombstone. If announcements resume, the same ID can appear again.
+The first announcement expires after 1.5 seconds without a renewal. Each newer announcement resets the timeout to three seconds. Duplicates and older announcements have no effect. Discovery and each receiver measure elapsed time locally, so the sender and viewer can have different wall clocks. After expiry the receiver stops and discovery reports a tombstone. If announcements resume, the same ID can appear again.
 
-Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Announcements repeat every 500 ms and carry the latest codec catalog, so late viewers need no persistent announcement. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes. If a pending write fails during shutdown, both `stop()` and `done` reject. Publication fails if cleanup falls behind by 1,024 objects.
+Announcements repeat every 500 ms. Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes. If a pending write fails during shutdown, both `stop()` and `done` reject. Publication fails if cleanup falls behind by 1,024 objects.
 
 For live peer delivery, set a grace period on the Decentralized client before wrapping it in Realtime.
 
