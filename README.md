@@ -16,7 +16,11 @@ The heart of Graffiti is its [API](./api/), which defines the methods that can b
 
 "Below" the API, this monorepo provides two [implementations](./implementations/): a [local implementation](./implementations/local/) for testing and development, and a [decentralized implementation](./implementations/decentralized/) for production. The decentralized implementation defines a client-server protocol that allows clients to retrieve data from multiple generic Graffiti servers so that each user can store and serve their data from the server of their choice.
 
-"Above" the API, this monorepo provides several utilities to make it easier to build apps which we classify as wrappers and plugins. [Wrappers](./wrappers/) add layers of functionality to an existing implementation such as [runtime type-checking](./wrappers/runtime-types/) and [inter-app synchronization](./wrappers/synchronize/), and [live peer delivery](./wrappers/realtime/). [Plugins](./plugins/) integrate Graffiti with frontend frameworks---currently only [Vue](./plugins/vue/) is supported but other frameworks like React and Solid.js will be available in the near future..
+"Above" the API, this monorepo provides three kinds of tools to make it easier to build apps.
+
+- [Wrappers](./wrappers/) add functionality to an existing Graffiti implementation, such as [runtime type-checking](./wrappers/runtime-types/), [inter-app synchronization](./wrappers/synchronize/) and [live peer delivery](./wrappers/realtime/).
+- [Plugins](./plugins/) integrate Graffiti with frontend frameworks. Currently [Vue](./plugins/vue/) is supported, with React and Solid.js planned.
+- [Helpers](./helpers/) use the Graffiti API to make common tasks easier, such as [posting and displaying files](./helpers/files/).
 
 The repository also contains three relatively simple example apps that demonstrate how the API could be used to create apps like [Twitter](./examples/glitter/), [Messenger](./examples/parallax/), and [Wikipedia](./examples/wikiffiti/).
 
@@ -25,12 +29,13 @@ The repository also contains three relatively simple example apps that demonstra
 │  Glitter  │  │ Parallax  │  │ Wikiffiti │  │ Your App Here │
 │ (Twitter) │  │(Messenger)│  │(Wikipedia)│  │      :)       │
 └─────┬─────┘  └─────┬─────┘  └─────┬─────┘  └───────┬───────┘
-      └──────────────┴────────┬─────┴────────────────┘
-                              ▼
-           ┌──────────────────────────────────────┐
-           │          Framework Plugins           │
-           │ Vue, (planned: React, Solid.js, ...) │
-           └──────────────────┬───────────────────┘
+      └─────────┬────┴──────────────┴───────┬────────┘
+                ▼                           ▼
+    ┌───────────────────────┐   ┌───────────────────────┐
+    │   Framework Plugins   │   │        Helpers        │
+    │          Vue          │   │         Files         │
+    └───────────┬───────────┘   └───────────┬───────────┘
+                └─────────────┬─────────────┘
                               ▼
           ┌───────────────────────────────────────┐
           │                Wrappers               │
@@ -55,8 +60,6 @@ The repository also contains three relatively simple example apps that demonstra
                       │ Server 1 │ │   ...    │ │ Server n │
                       └──────────┘ └──────────┘ └──────────┘
 ```
-
-[Extras](./extras/) provide additional capabilities alongside the Graffiti API.
 
 ## Development
 

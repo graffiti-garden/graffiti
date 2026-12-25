@@ -20,7 +20,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/graffiti-garden/graffiti.git",
-    "directory": "extras/files"
+    "directory": "helpers/files"
   },
   "scripts": {
     "check": "tsc --noEmit",
