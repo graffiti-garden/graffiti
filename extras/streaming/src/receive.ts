@@ -4,6 +4,7 @@ import { prepareAudio } from "./audio.js";
 import { abortable, broadcastName, bufferMs, maxObjectSize } from "./common.js";
 import { frameSchema, sourceSchema, trackNames, type Frame, type FrameObject, type Announcement } from "./schema.js";
 import { poll } from "./poll.js";
+import type { Lease } from "./presence.js";
 import { createOutput } from "./output.js";
 
 export interface ReceivedStream {
@@ -17,12 +18,12 @@ export interface ReceivedStream {
 
 /** Internal entry point: obtain receivers through discoverStreams results. */
 export function receiveStream(
-  graffiti: Graffiti, source: Announcement, options: GraffitiReadOptions,
+  graffiti: Graffiti, lease: Lease, options: GraffitiReadOptions,
 ): ReceivedStream {
   const controller = new AbortController();
   const { signal } = controller;
   const ready = Promise.withResolvers<MediaStream>();
-  const done = receive(graffiti, source, options, signal, ready.resolve).catch(error => {
+  const done = receive(graffiti, lease, options, signal, ready.resolve).catch(error => {
     if (!signal.aborted || error !== signal.reason) throw error;
   });
   // Settle a still-pending stream if reception ends before the tracks are ready.
@@ -40,19 +41,18 @@ export function receiveStream(
 }
 
 async function receive(
-  graffiti: Graffiti, source: Announcement, options: GraffitiReadOptions,
+  graffiti: Graffiti, lease: Lease, options: GraffitiReadOptions,
   signal: AbortSignal, onReady: (stream: MediaStream) => void,
 ) {
-  if (source.value.liveStream.expires <= Date.now()) throw new Error("This stream is no longer live");
+  const source = lease.announcement;
+  if (lease.expired()) throw new Error("This stream is no longer live");
   if (source.value.liveStream.audio) await abortable(prepareAudio(), signal);
   signal.throwIfAborted();
   const origin = new Origin.Producer();
   const broadcast = origin.createBroadcast(broadcastName);
   const receivers = new Map<string, TrackReceiver>();
-  let expires = source.value.liveStream.expires;
   async function describe(object: Announcement) {
     const description = object.value.liveStream;
-    expires = Math.max(expires, description.expires);
     await receivers.get("catalog.json")!.receive({
       ...description.catalog, frame: 0, timestamp: 0,
     });
@@ -75,14 +75,19 @@ async function receive(
       if (entry?.error) console.warn("Stream discovery:", entry.error);
       else if (entry && !entry.tombstone) {
         // Both forms are validated by the combined wire schema above.
-        if ("liveStream" in entry.object.value) await describe(entry.object as Announcement);
-        else {
+        if ("liveStream" in entry.object.value) {
+          const renewed = lease.renew(entry.object as Announcement);
+          if (renewed !== lease) {
+            lease = renewed;
+            await describe(lease.announcement);
+          }
+        } else {
           const frame = (entry.object as FrameObject).value.moq;
-          if (frame.expires > Date.now()) await receivers.get(frame.track)?.receive(frame);
+          if (!lease.expired(frame)) await receivers.get(frame.track)?.receive(frame);
         }
       }
       // A renewal received at the deadline still keeps this receiver alive.
-      if (Date.now() >= expires) return;
+      if (lease.expired()) return;
     }
   } finally {
     output?.close();

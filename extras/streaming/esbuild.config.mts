@@ -27,7 +27,9 @@ for (const format of ["esm", "cjs"] as const) {
     entryPoints: ["src/index.ts"],
     platform: "neutral",
     bundle: true,
-    packages: "external",
+    // Resolve the extensionless imports in @moq/hang through publish and watch
+    // at build time. Keep the Graffiti peer and optional codec loads external.
+    external: ["@graffiti-garden/api", "@moq/net", "@moq/signals", "@libav.js/*", "@kixelated/*"],
     target: "es2022",
     sourcemap: true,
     format,

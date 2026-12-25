@@ -116,8 +116,8 @@ export abstract class Graffiti {
    *
    * Resolves optimistically once its {@link GraffitiObjectBase.url | `url`} and
    * {@link GraffitiObjectBase.actor | `actor`} have been assigned, but possibly
-   * before it has been stored remotely. Other devices may not see it yet.
-   * Use {@link flush} when remote storage confirmation is needed.
+   * before it has been published remotely such that other devices can see it.
+   * Use {@link flush} to await completion.
    *
    * An implementation may augment an object's `value` with additional
    * properties when posted.
@@ -199,9 +199,12 @@ export abstract class Graffiti {
    * The deleting {@link GraffitiObjectBase.actor | `actor`} must be the same as the
    * `actor` that created the object.
    *
-   * Resolves optimistically, possibly before the deletion has been acknowledged
-   * by remote storage. Other devices may still see the object.
-   * Use {@link flush} when remote storage confirmation is needed.
+   * Resolves optimistically, possibly before the deletion has been
+   * acknowledged remotely. Other devices may still see the object.
+   * Use {@link flush} to await confirmation.
+   *
+   * Deleting a pending post cancels the publication and cleans up any
+   * partially completed work where possible.
    *
    * @throws {@link GraffitiErrorNotFound} if the object does not exist, has already been deleted,
    * or the actor is not {@link GraffitiObjectBase.allowed | `allowed`} to access it.
@@ -224,22 +227,29 @@ export abstract class Graffiti {
   ): Promise<GraffitiObjectBase>;
 
   /**
-   * Await confirmation from remote storage that a pending
-   * {@link post | `post`} or {@link delete | `delete`} has completed
-   * successfully.
+   * Finish a pending {@link post} or {@link delete}.
+   * Await the preceding post or deletion before calling `flush`.
    *
-   * Await the preceding post or deletion before calling flush.
+   * Resolves when a pending operation succeeds, or immediately if
+   * the pending operation has already completed successfully or
+   * isn't recognized.
    *
-   * If flushing the pending write fails (e.g. due to a network error),
-   * the corresponding error will be thrown. To retry, the object must
-   * be posted or deleted again.
+   * If the operation fails, flush throws and stops any retries
+   * that the flushed operation might otherwise perform automatically.
+   * It is possible that the failed operation has partially
+   * completed and some recipients can already see the change. Call flush again
+   * with the same URL to retry the remaining work, or {@link delete} to
+   * cancel a pending post and clean up any partial work where possible.
+   *
+   * @throws {@link GraffitiErrorForbidden} if the pending operation belongs to another actor.
+   * @throws {@link GraffitiErrorNotFound} if the object was deleted elsewhere while the post was pending.
+   * @throws {@link GraffitiErrorTooLarge} if the object is too large to post.
    *
    * @group 1 - Single-Object Methods
    */
   abstract flush(
     /**
-     * The location of the object to await the write acknowledgement for.
-     * If there is no pending write at that URL, flush resolves immediately.
+     * The URL returned by the post or deletion to confirm.
      */
     url: string,
     /**

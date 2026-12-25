@@ -70,7 +70,7 @@ async function play(video: HTMLVideoElement, receiver: ReceivedStream) {
 
 | API | Behavior |
 | --- | --- |
-| `postStream(graffiti, input, { channels, value, allowed? }, session)` | Accepts a Graffiti post object and immediately returns `{ id, done, stop }`. Setup and publishing errors reject `done`. Uses the first audio track and first video track, whichever are present. The application owns the input tracks. |
+| `postStream(graffiti, input, { channels, value, allowed? }, session)` | Accepts a Graffiti post object and immediately returns `{ id, done, stop }`. Setup and publishing errors reject `done`. Uses the first live track of each kind. If none are live, `done` rejects. The application owns the input tracks. |
 | `discoverStreams(graffiti, channels, schema, options?)` | Yields live sources, tombstones and `{ error, origin }` results. Pass the usual Graffiti read options (`session`, `refresh`, `maxSize`), a session directly, or omit the argument for public streams. |
 | Live source | `{ id, object, receive }`. `object` is the first matching announcement. The opaque `id` stays stable across renewals and distinguishes multiple streams from one actor. Each announcement has its own object URL. |
 | `source.receive()` | Returns `{ stream, done, stop }` immediately. The `stream` promise resolves to a native `MediaStream` once its tracks are ready. The application controls playback. |
@@ -82,26 +82,28 @@ If you stop a receiver before its tracks are ready, the pending `stream` promise
 
 ## Stream lifetime and delivery
 
-Application metadata is copied into every announcement. `value.liveStream` is reserved for the wire protocol. Receivers automatically stop after three seconds without a fresh announcement. This also removes abandoned sources after a lost connection or closed tab. A source that returns after expiry can be discovered again under the same ID.
+Each publication has a fixed set of tracks. Ending any selected track ends the publication, including when the application calls `track.stop()`. The helper leaves the other input tracks alone. To continue with a different set of tracks, start a new publication.
 
-Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Announcements repeat every 500 ms and carry the latest codec catalog, so late viewers need no persistent announcement. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes. Publication fails if cleanup falls behind by 1,024 objects.
+Application metadata is copied into every announcement. `value.liveStream` is reserved for the wire protocol. Discovery waits for an advancing renewal before reporting a live source, typically an extra half second. This filters isolated old announcements and bursts of saved results. It keeps processing renewals while the loop body runs. Close the iterator with `return()` when you finish consuming it manually.
 
-For live peer delivery, compose the wrappers once:
+Discovery and each receiver measure three seconds of inactivity on their own monotonic clocks. Only a newer announcement extends that time. The sender and viewer can have different wall clocks. After expiry the receiver stops and discovery reports a tombstone. If announcements resume, the same ID can appear again.
+
+Frames and announcements are deleted after roughly 250 ms. Each deletion runs independently so a slow request does not hold up later cleanup. Announcements repeat every 500 ms and carry the latest codec catalog, so late viewers need no persistent announcement. Nothing is explicitly flushed. `stop()` waits for in-flight posts and deletes. If a pending write fails during shutdown, both `stop()` and `done` reject. Publication fails if cleanup falls behind by 1,024 objects.
+
+For live peer delivery, set a grace period on the Decentralized client before wrapping it in Realtime.
 
 ```js
-const storage = new GraffitiDecentralized();
-const outbox = new GraffitiOutbox({
-  graffiti: storage,
-  preparePost: storage.preparePost,
-  postPrepared: storage.postPrepared,
-});
-const graffiti = new GraffitiRealtime(outbox);
+import { GraffitiDecentralized } from "@graffiti-garden/implementation-decentralized";
+import { GraffitiRealtime } from "@graffiti-garden/wrapper-realtime";
+
+const storage = new GraffitiDecentralized({ gracePeriod: 1000 });
+const graffiti = new GraffitiRealtime(storage);
 ```
 
-The default one-second outbox grace allows these short-lived objects to be deleted before upload. Streaming uses only the normal Graffiti API; with Local or another storage implementation, posts and deletes follow that implementation's behavior. The tests exercise both Local and the outbox. Stream expiry is a receiver rule, not a server-side deletion policy.
+**The Decentralized client defaults to zero delay.** With persistent browser storage available, the one-second grace period above gives the helper time to delete queued objects before upload. Storage restrictions, delayed cleanup or an explicit `flush()` can still cause uploads. Expiry controls playback and discovery only. Each Graffiti implementation determines what gets stored.
 
 Payloads are `Blob`s in Graffiti objects, with no base64 or separate media fetch. Playback uses a 120 ms jitter buffer, H.264 video capped at 600 kbps and 32 kbps Opus audio in 20 ms frames. Video keyframes arrive every half second. This version uses canvas capture for native video output and a Web Audio destination for audio; it has no adaptive bitrate or archive.
 
-Requires browser H.264 WebCodecs and AudioWorklet support. The Opus polyfill covers browsers without native audio WebCodecs. Keep the browser bundle's adjacent `.mjs` worker and `.wasm` assets when hosting or rebundling. Cross-origin hosting must allow CORS. Cross-origin isolation is optional. Some MoQ codec errors are currently reported through the browser console.
+Both ESM and CommonJS entry points can be imported in Node. Capture and playback require a browser with H.264 WebCodecs and AudioWorklet support. The Opus polyfill covers browsers without native audio WebCodecs. Keep the browser bundle's adjacent `.mjs` worker and `.wasm` assets when hosting or rebundling. Cross-origin hosting must allow CORS. Cross-origin isolation is optional. Some MoQ codec errors are currently reported through the browser console.
 
-Run `npm test --workspace @graffiti-garden/streaming` for browser tests over Local. See [the device demo](demo/README.md) and [the performance notebook](test/performance/NOTES.md) for integration testing.
+After building the API, Local and Decentralized workspaces, run `npm test --workspace @graffiti-garden/streaming` for the entry point and Chromium tests. See [the device demo](demo/README.md) and [the performance notebook](test/performance/NOTES.md) for integration testing.

@@ -4,7 +4,7 @@ import type { Getter } from "@moq/signals";
 
 // Each player/publisher has its own in-memory MoQ origin. This is not a server URL.
 export const broadcastName = Path.from("stream.hang");
-// Graffiti objects are deleted well inside the default one-second outbox grace.
+// The demo configures a one-second grace period for these short-lived objects.
 // Decoder buffering and presence detection have separate, longer lifetimes.
 export const objectLifetimeMs = 250;
 export const announceIntervalMs = 500;

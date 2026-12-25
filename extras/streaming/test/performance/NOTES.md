@@ -273,18 +273,18 @@ then build the actual browser packages used by the fixture:
 ```sh
 npx playwright install chromium firefox
 npm run build --workspace @graffiti-garden/implementation-decentralized
-npm run build --workspace @graffiti-garden/realtime
+npm run build --workspace @graffiti-garden/wrapper-realtime
 npm run build --workspace @graffiti-garden/streaming
 PERF_LABEL=chromium npm run test:performance --workspace @graffiti-garden/streaming
-PERF_BROWSER=firefox PERF_FAKE_CAMERA=1 PERF_HISTORY=5000 PERF_LEGACY_HEADERS=1 PERF_FRESH_PAGES=1 PERF_SECONDS=120 PERF_LABEL=firefox-soak npm run test:performance --workspace @graffiti-garden/streaming
+PERF_BROWSER=firefox PERF_FAKE_CAMERA=1 PERF_HISTORY=5000 PERF_FRESH_PAGES=1 PERF_SECONDS=120 PERF_LABEL=firefox-soak npm run test:performance --workspace @graffiti-garden/streaming
 PERF_BROWSER=firefox PERF_SHARED=0 PERF_FAKE_CAMERA=1 PERF_FRESH_PAGES=1 PERF_LABEL=firefox-isolated npm run test:performance --workspace @graffiti-garden/streaming
 ```
 
 Run performance cases sequentially, without other test/build workloads. Shared
 storage uses the same account in two pages; isolated storage uses two accounts.
 Both require media to cross the real peer connection. History is seeded through
-normal decentralized posts/deletes. `PERF_LEGACY_HEADERS=1` retains old response
-headers in that history, checking upgrades without clearing user storage.
+normal decentralized posts/deletes. The harness configures `gracePeriod: 1000`
+on the Decentralized client and counts uploads through shutdown.
 The optional `PERF_WARM_READER=1` isolates cold-index startup from steady state.
 Reports include raw samples in `/tmp/graffiti-performance-<label>.json`.
 
@@ -1091,3 +1091,22 @@ Raw reports: `/tmp/graffiti-performance-streaming-review.json`,
 `/tmp/graffiti-performance-streaming-review-repeat.json`, and
 `/tmp/graffiti-performance-streaming-review-final.json`. The existing MoQ teardown
 warning remains; these measurements do not replace device or WAN testing.
+
+## Integrated Decentralized outbox and local expiry — 2026-12-24
+
+The two-page fixture now uses `GraffitiDecentralized({ gracePeriod: 1000 })`
+under Realtime. It decodes bucket writes with the client's storage record decoder
+and checks for uploads through the end of the grace period after stopping.
+Discovery waits for an advancing renewal before reporting a source. Receivers
+and discovery measure the three-second timeout on their own monotonic clocks.
+
+```sh
+PERF_SECONDS=30 PERF_HISTORY=1500 PERF_RELOAD=1 PERF_LABEL=pr130-merged-reload npm run test:performance --workspace @graffiti-garden/streaming
+```
+
+After 1,500 post/delete pairs and a completed call, the reloaded Chromium pages
+decoded 449 video frames and 1,499 audio packets over 30 seconds. The first
+video frame decoded after 1,267 ms. The monitor measured zero silence over
+1,440,000 samples. Two metadata records reached the test server. No frames or
+announcements were uploaded, and the sender's pending writes drained after stop.
+The sender still logged the MoQ audio disconnect warning during teardown.

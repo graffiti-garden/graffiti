@@ -1,5 +1,5 @@
 <template>
-    <button @click="handleLogin" :disabled="loggingIn">
+    <button v-bind="$attrs" @click="handleLogin" :disabled="loggingIn || disabled">
         <template v-if="loggingIn">Logging in…</template>
         <slot v-else>Log In</slot>
         <StatusIcon v-if="loggingIn" status="loading" />
@@ -17,6 +17,8 @@ import { fetchFromSelf, refreshAccounts } from "../globals";
 import StatusIcon from "../utils/StatusIcon.vue";
 import { signalPasskeyHandle } from "./passkey-handle";
 
+defineOptions({ inheritAttrs: false });
+defineProps<{ disabled?: boolean }>();
 const emit = defineEmits<{ (e: "success", accountId: number): void }>();
 const loggingIn = ref(false);
 

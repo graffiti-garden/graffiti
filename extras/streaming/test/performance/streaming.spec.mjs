@@ -5,10 +5,11 @@ import { testRelay } from "../../../../wrappers/realtime/test/relay.mts";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decode } from "@ipld/dag-cbor";
-import { DecentralizedTestEnvironment, decentralizedTestUsers, decentralizedSharedInbox } from "../../../../implementations/decentralized/client/test/environment.ts";
+import { StorageRecordEncoder } from "../../../../implementations/decentralized/client/src/3-encodings/src/storage-record/index.ts";
+import { DecentralizedTestEnvironment, decentralizedTestUsers, decentralizedSharedInbox } from "../../../../implementations/decentralized/client/src/1-services/src/common/custom/tests/environment.ts";
 
 const environment = new DecentralizedTestEnvironment();
+const records = new StorageRecordEncoder();
 let browser, receiverBrowser, server, address;
 const uploads = [];
 const networkErrors = [];
@@ -34,7 +35,6 @@ beforeAll(async () => {
   await environment.start({ mocks: false });
   const roots = {
     decentralized: "../../../../implementations/decentralized/client/dist/browser/",
-    outbox: "../../../../wrappers/outbox/dist/browser/",
     realtime: "../../../../wrappers/realtime/dist/browser/",
     streaming: "../../dist/browser/",
   };
@@ -81,8 +81,8 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
       if (networkDelay) await new Promise(resolve => setTimeout(resolve, networkDelay));
       const body = request.postDataBuffer();
       if (request.method() === "PUT" && request.url().includes("/value/") && body) {
-        const record = decode(body);
-        uploads.push({ at: Date.now(), track: record.v?.moq?.track ?? (record.v?.liveStream ? "announcements" : "metadata"), bytes: body.length });
+        const { value } = records.decode(body);
+        uploads.push({ at: Date.now(), track: value.moq?.track ?? (value.liveStream ? "announcements" : "metadata"), bytes: body.length });
       }
       const response = await environment.fetch(request.url(), {
         method: request.method(), headers: request.headers(), body: body ?? undefined,
@@ -141,6 +141,7 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
   }
   await Promise.all([sender.evaluate(() => lab.resetSamples()), receiver.evaluate(() => lab.resetSamples())]);
   const connectingAt = Date.now();
+  let remaining;
   try {
     const object = await sender.evaluate(fake => lab.publish(fake), process.env.PERF_FAKE_CAMERA === "1");
     await receiver.evaluate(object => lab.play(object), object);
@@ -247,9 +248,14 @@ test("two pages: generated media through Decentralized, Trystero and MoQ", async
   } finally {
     await receiver.evaluate(() => lab.stop());
     await sender.evaluate(() => lab.stop());
-    // Playback has stopped; closing pages cancels any remaining discovery HTTP.
+    // Include teardown in the persistence check. Keep the routes active until
+    // even the last outstanding write would have passed the client's grace period.
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    remaining = await sender.evaluate(() => lab.retained());
     for (const current of new Set([context, second])) await current.unrouteAll({ behavior: "ignoreErrors" });
     await context.close();
     if (second !== context) await second.close();
   }
+  expect(remaining.outbox).toBe(0);
+  expect(uploads.filter(upload => upload.track !== "metadata")).toEqual([]);
 });

@@ -3,10 +3,11 @@ import {
   type Graffiti, type GraffitiObject, type GraffitiObjectStreamError, type GraffitiReadOptions,
   type GraffitiSession, type JSONSchema,
 } from "@graffiti-garden/api";
-import { announcementSchema, streamId, type Announcement } from "./schema.js";
+import { announcementSchema, streamId } from "./schema.js";
 import { receiveStream, type ReceivedStream } from "./receive.js";
 import { poll } from "./poll.js";
-import { abortable, maxObjectSize } from "./common.js";
+import { abortable, announceIntervalMs, maxObjectSize } from "./common.js";
+import { Lease } from "./presence.js";
 
 export type StreamResult<Schema extends JSONSchema = {}> = GraffitiObjectStreamError | {
   error?: undefined;
@@ -29,7 +30,7 @@ export function discoverStreams<Schema extends JSONSchema>(
   options?: GraffitiReadOptions | GraffitiSession | null,
 ): AsyncGenerator<StreamResult<Schema>, void> {
   const controller = new AbortController();
-  const iterator = discover(graffiti, channels, schema, normalizeGraffitiReadOptions(options), controller.signal);
+  const iterator = discover(graffiti, channels, schema, normalizeGraffitiReadOptions(options), controller);
   // A native generator queues return() behind next(). Wake that read first,
   // even if nobody will ever post to this channel.
   const finish = iterator.return.bind(iterator);
@@ -41,36 +42,70 @@ export function discoverStreams<Schema extends JSONSchema>(
 }
 
 async function* discover<Schema extends JSONSchema>(
-  graffiti: Graffiti, channels: string[], schema: Schema, options: GraffitiReadOptions, signal: AbortSignal,
+  graffiti: Graffiti, channels: string[], schema: Schema, options: GraffitiReadOptions, controller: AbortController,
 ): AsyncGenerator<StreamResult<Schema>, void> {
+  const { signal } = controller;
   const readOptions = { maxSize: maxObjectSize, ...options };
-  const sources = new Map<string, { object: GraffitiObject<Schema>; latest: Announcement }>();
-  try {
+  const sources = new Map<string, { object: GraffitiObject<Schema>; lease: Lease; live: boolean }>();
+  // Keep reading renewals while the caller awaits playback or handles another
+  // source. Queue only state changes, never the stream of renewal objects.
+  const pending = new Map<string, StreamResult<Schema>>();
+  let wake = Promise.withResolvers<void>();
+  function enqueue(key: string, result: StreamResult<Schema>) {
+    pending.set(key, result);
+    wake.resolve();
+  }
+
+  async function watch() {
     const validate = await abortable(compileGraffitiObjectSchema(schema), signal);
     for await (const entry of poll(graffiti, channels, announcementSchema, readOptions, signal)) {
       signal.throwIfAborted();
-      if (entry?.error) yield entry;
-      else if (entry && !entry.tombstone && entry.object.value.liveStream.expires > Date.now() && validate(entry.object)) {
-        // Deleting an announcement is routine; only its lease controls presence.
+      if (entry?.error) enqueue(`error:${entry.origin}`, entry);
+      else if (entry && !entry.tombstone && validate(entry.object)) {
         const object = entry.object;
         const id = streamId(object);
-        const previous = sources.get(id);
-        if (previous) {
-          if (object.value.liveStream.expires > previous.latest.value.liveStream.expires) previous.latest = object;
+        const source = sources.get(id);
+        if (!source) {
+          sources.set(id, { object: object as GraffitiObject<Schema>, lease: new Lease(object), live: false });
         } else {
-          const source = { object: object as GraffitiObject<Schema>, latest: object };
-          sources.set(id, source);
-          yield { id, object: source.object, receive: () => receiveStream(graffiti, source.latest, readOptions) };
+          const previous = source.lease;
+          source.lease = previous.renew(object);
+          // A single saved announcement or a burst of replayed history is
+          // insufficient evidence of a live publisher. Wait for a fresh renewal.
+          if (!source.live && source.lease.receivedAt - previous.receivedAt >= announceIntervalMs / 2) {
+            source.live = true;
+            enqueue(id, { id, object: source.object, receive: () => receiveStream(graffiti, source.lease, readOptions) });
+          }
         }
       }
-      // Apply a renewal before expiring its source, including after a busy frame.
       for (const [id, source] of sources) {
-        if (source.latest.value.liveStream.expires > Date.now()) continue;
+        if (!source.lease.expired()) continue;
         sources.delete(id);
-        yield { id, object: source.object, tombstone: true };
+        // If the caller never saw this source, drop its queued arrival too.
+        if (source.live && !pending.delete(id)) {
+          enqueue(`end:${id}`, { id, object: source.object, tombstone: true });
+        }
       }
     }
-  } catch (error) {
-    if (!signal.aborted || error !== signal.reason) throw error;
+  }
+
+  let finished = false;
+  const watching = watch();
+  const finish = () => { finished = true; wake.resolve(); };
+  void watching.then(finish, finish);
+  try {
+    while (!finished && !signal.aborted) {
+      await wake.promise;
+      wake = Promise.withResolvers<void>();
+      for (const [key, result] of pending) {
+        if (signal.aborted) return;
+        pending.delete(key);
+        yield result;
+      }
+    }
+  } finally {
+    controller.abort();
+    try { await watching; }
+    catch (error) { if (error !== signal.reason) throw error; }
   }
 }

@@ -4,7 +4,8 @@ import { Origin, Time } from "@moq/net";
 import * as Publish from "@moq/publish";
 import { Effect, Signal } from "@moq/signals";
 import { prepareAudio } from "./audio.js";
-import { abortable, broadcastName, defined, remove, objectLifetimeMs, announceIntervalMs, presenceMs, bufferMs, pause } from "./common.js";
+import { abortable, broadcastName, defined, remove, objectLifetimeMs, announceIntervalMs, bufferMs, pause } from "./common.js";
+import { publicationExpiry } from "./presence.js";
 import { type Catalog, trackNames } from "./schema.js";
 
 export interface PostedStream {
@@ -19,7 +20,8 @@ export interface PostedStream {
 /**
  * Publish live audio/video through ordinary Graffiti objects. MoQ owns capture,
  * codecs and framing; each encoded frame is posted as soon as it is available.
- * The caller owns the input MediaStream and remains responsible for stopping it.
+ * Ending a selected track ends this publication. The caller owns the input
+ * MediaStream and remains responsible for stopping its other tracks.
  */
 export function postStream<Schema extends JSONSchema = {}>(
   graffiti: Graffiti,
@@ -45,9 +47,13 @@ async function publish(
   const { signal } = controller;
   const { value, channels, allowed } = cloneGraffitiData(object);
   if ("liveStream" in value) throw new TypeError("liveStream is reserved for stream metadata");
-  const videoTrack = stream.getVideoTracks()[0];
-  const audioTrack = stream.getAudioTracks()[0];
-  if (!videoTrack && !audioTrack) throw new TypeError("The stream has no audio or video tracks");
+  const videoTrack = stream.getVideoTracks().find(track => track.readyState === "live");
+  const audioTrack = stream.getAudioTracks().find(track => track.readyState === "live");
+  if (!videoTrack && !audioTrack) throw new TypeError("The stream has no live audio or video tracks");
+  const tracks = [videoTrack, audioTrack].filter(track => track !== undefined);
+  const checkTracks = () => {
+    if (tracks.some(track => track.readyState === "ended")) controller.abort();
+  };
   const description = {
     format: "moq-hang/2",
     id,
@@ -58,14 +64,26 @@ async function publish(
   const resources: { close(): void }[] = [];
   const close = () => { while (resources.length) resources.pop()!.close(); };
   const pendingDeletes = new Set<Promise<void>>();
-  let failure: unknown;
+  let failure: { error: unknown } | undefined;
   function fail(error: unknown) {
-    failure ??= error;
+    failure ??= { error };
     controller.abort();
   }
   const latestCatalog = new Signal<Catalog | undefined>(undefined);
   let broadcast: Publish.Broadcast;
   try {
+    // The catalog describes a fixed set of tracks. If a selected track ends,
+    // end this publication without stopping the caller's other tracks.
+    const end = () => controller.abort();
+    for (const track of tracks) track.addEventListener("ended", end);
+    // Calling track.stop() sets readyState without firing "ended". Check even
+    // while waiting for an encoder's first catalog or a blocked storage write.
+    const monitor = setInterval(checkTracks, announceIntervalMs);
+    resources.push({ close() {
+      clearInterval(monitor);
+      for (const track of tracks) track.removeEventListener("ended", end);
+    } });
+
     const origin = new Origin.Producer();
     resources.push(origin);
     const video = videoTrack && new Publish.Video.Capture({ source: videoTrack as Publish.Video.StreamTrack });
@@ -118,6 +136,7 @@ async function publish(
   signal.addEventListener("abort", close, { once: true });
 
   async function post(value: GraffitiPostObject<{}>["value"]) {
+    checkTracks();
     signal.throwIfAborted();
     const object = await graffiti.post({ value, channels, allowed }, session);
     // Schedule each deletion independently: one slow delete must not delay the rest.
@@ -136,6 +155,7 @@ async function publish(
     try {
       while (true) {
         const frame = await abortable(subscription.readFrame(), signal);
+        signal.throwIfAborted();
         if (!frame) throw new Error(`The ${name} encoder ended`);
         const payload = new Blob([frame.payload as Uint8Array<ArrayBuffer>]);
         if (name === "catalog.json") {
@@ -144,7 +164,7 @@ async function publish(
         } else {
           await post({ moq: {
             stream: description.id, track: name, group: frame.group, frame: frame.frame,
-            timestamp: frame.timestamp.asMicros(), payload, expires: Date.now() + presenceMs,
+            timestamp: frame.timestamp.asMicros(), payload, expires: publicationExpiry(),
           } });
         }
       }
@@ -156,20 +176,21 @@ async function publish(
       // Every announcement is sufficient to configure a new receiver.
       const catalog = await defined(latestCatalog, signal);
       await post({ ...value, liveStream: {
-        ...description, catalog, expires: Date.now() + presenceMs,
+        ...description, catalog, expires: publicationExpiry(),
       } });
       await pause(announceIntervalMs, signal);
     }
   }
 
   // Let in-flight posts finish so their deletions are included in cleanup.
-  // A source AbortError is still a failure, not a stop().
+  // Only our own cancellation is expected. In particular a pending post may
+  // reject after stop() with an unrelated error, including a storage AbortError.
   const tasks = [...trackNames(description).map(forward), announce()].map(task => task.catch(error => {
-    if (!signal.aborted) fail(error);
+    if (!signal.aborted || error !== signal.reason) fail(error);
   }));
   await Promise.all(tasks);
   signal.removeEventListener("abort", close);
   close();
   await Promise.all(pendingDeletes);
-  if (failure) throw failure;
+  if (failure) throw failure.error;
 }

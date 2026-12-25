@@ -1,10 +1,9 @@
 import { GraffitiDecentralized } from "/decentralized/index.js";
-import { GraffitiOutbox } from "/outbox/index.js";
 import { GraffitiRealtime } from "/realtime/index.js";
 import { postStream, discoverStreams } from "/streaming/index.js";
 
 const $ = id => document.getElementById(id);
-const version = 15;
+const version = 16;
 const run = crypto.randomUUID();
 const entries = [];
 const publications = new Map();
@@ -27,7 +26,7 @@ function report(stage, error) {
 window.addEventListener("unhandledrejection", event => report("Unhandled error", event.reason));
 window.addEventListener("error", event => report("Script error", event.error || event.message));
 
-// Demo diagnostics use browser APIs and public Graffiti hooks, not wrapper internals.
+// Track browser connections for the device diagnostics.
 const NativeRTC = window.RTCPeerConnection;
 window.RTCPeerConnection = class extends NativeRTC {
   constructor(config) {
@@ -39,19 +38,25 @@ window.RTCPeerConnection = class extends NativeRTC {
     });
   }
 };
-const storage = new GraffitiDecentralized();
-const outbox = new GraffitiOutbox({
-  graffiti: storage,
-  preparePost: storage.preparePost,
-  postPrepared: async (prepared, session) => {
-    const value = prepared.object.value;
-    const kind = value.moq?.track || (value.liveStream ? "announcements" : "other");
-    uploads[kind]++;
-    log("Storage publication attempted", { kind });
-    return storage.postPrepared(prepared, session);
-  },
-});
-const graffiti = new GraffitiRealtime(outbox);
+const storage = new GraffitiDecentralized({ gracePeriod: 1000 });
+const graffiti = new GraffitiRealtime(storage);
+
+// Demo-only instrumentation at the integrated client's upload boundary.
+// Count attempts without logging record contents, storage keys or credentials.
+const { buckets, storageRecordEncoder } = storage.graffiti;
+const put = buckets.put.bind(buckets);
+buckets.put = (...args) => {
+  let kind = "other";
+  try {
+    const { value } = storageRecordEncoder.decode(args[2]);
+    const track = value.moq?.track;
+    if (track === "audio" || track === "video") kind = track;
+    else if (value.liveStream) kind = "announcements";
+  } catch { /* Other bucket writes may use a different record format. */ }
+  uploads[kind]++;
+  log("Storage upload attempted", { kind });
+  return put(...args);
+};
 const post = graffiti.post.bind(graffiti), remove = graffiti.delete.bind(graffiti);
 graffiti.post = async (...args) => {
   const object = await post(...args);
@@ -138,10 +143,6 @@ $("start").onclick = async () => {
     publications.set(publication.id, publication);
     view.status.textContent = "Sharing · local preview muted";
     button(view.actions, "Stop sharing", () => publication.stop());
-    // Native screen-share stop buttons end tracks independently of our UI.
-    for (const track of input.getTracks()) track.addEventListener("ended", () => {
-      void publication.stop().catch(error => report("Stop sharing", error));
-    }, { once: true });
     log("Sharing", { id: publication.id, mode });
     void publication.done.catch(error => report("Publishing", error)).finally(() => {
       input.getTracks().forEach(track => track.stop());

@@ -1,5 +1,4 @@
 import { GraffitiDecentralized } from "/decentralized/index.js";
-import { GraffitiOutbox } from "/outbox/index.js";
 import { GraffitiRealtime } from "/realtime/index.js";
 import { postStream, discoverStreams } from "/streaming/index.js";
 
@@ -78,7 +77,6 @@ function traceCache() {
 
 let storage, graffiti, session, publishing, discovery, playing, input, interval, audio, monitorContext, video;
 const channel = "performance";
-const cacheName = "graffiti-performance-outbox-v1";
 const seen = new Set();
 
 function observe(iterator) {
@@ -104,12 +102,8 @@ globalThis.lab = {
     if (details) traceCache();
     const user = users[userIndex];
     session = { actor: user.actor };
-    const backend = new GraffitiDecentralized({ defaultInboxEndpoints: [sharedInbox] });
-    const raw = backend.graffiti;
-    storage = new GraffitiOutbox({
-      graffiti: backend, cacheName,
-      preparePost: backend.preparePost, postPrepared: backend.postPrepared,
-    });
+    storage = new GraffitiDecentralized({ defaultInboxEndpoints: [sharedInbox], gracePeriod: 1000 });
+    const raw = storage.graffiti;
     const service = endpoint => ({ serviceEndpoint: endpoint, authorizationEndpoint: "https://localhost:5173/auth", token: user.token });
     raw.sessions.resolveSession = requested => {
       if (requested.actor !== user.actor) throw new Error("The test account is not signed in");
@@ -178,9 +172,10 @@ globalThis.lab = {
     }
   },
   async retained() {
-    return {
-      outbox: (await (await caches.open(`${cacheName}:writes`)).keys()).length,
-    };
+    // Opening a guessed cache would silently report zero after a client upgrade.
+    const name = (await caches.keys()).find(key => /^graffiti-decentralized-outbox-v\d+:writes$/.test(key));
+    if (!name) throw new Error("Missing Decentralized outbox");
+    return { outbox: (await (await caches.open(name)).keys()).length };
   },
   async publish(fakeCamera = false) {
     audio = new AudioContext();

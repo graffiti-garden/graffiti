@@ -32,7 +32,7 @@
   },
   "scripts": {
     "check": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
-    "test": "npm run build && vitest run",
+    "test": "npm run build && node --test test/exports.test.mjs && vitest run",
     "test:performance": "vitest run --config vitest.performance.config.mts",
     "build:types": "tsc --declaration --emitDeclarationOnly",
     "build:js": "tsx esbuild.config.mts",
@@ -61,14 +61,13 @@
   },
   "devDependencies": {
     "@graffiti-garden/api": "^1.9.0",
-    "@graffiti-garden/implementation-decentralized": "^0.8.0",
-    "@graffiti-garden/implementation-local": "^1.8.0",
-    "@graffiti-garden/wrapper-outbox": "^0.3.0",
-    "@ipld/dag-cbor": "^10.0.1",
+    "@graffiti-garden/implementation-decentralized": "^0.9.0",
+    "@graffiti-garden/implementation-local": "^1.9.0",
+    "@graffiti-garden/wrapper-realtime": "^0.2.0",
     "@types/node": "^26.6.2",
     "@vitest/browser-playwright": "^4.0.17",
     "esbuild": "^0.28.2",
-    "playwright": "1.62.1",
+    "playwright": "1.65.2",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vitest": "^4.0.17"

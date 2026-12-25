@@ -777,6 +777,34 @@ export const graffitiDiscoverTests = (
       }
     });
 
+    it("put, get, and discover a large object", async () => {
+      const channels = [randomString()];
+      const bytes = new Uint8Array(10 * 1024 * 1024); // 10mb
+      for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+      const { url } = await graffiti.post<{}>(
+        { value: { data: new Blob([bytes]) }, channels },
+        session,
+      );
+
+      try {
+        await graffiti.flush(url, session);
+        const reader = useGraffiti();
+        const gotten = await reader.get<{}>(url, {}, { refresh: true });
+        // Discovery defaults to 32 KiB. Raise the limit to include the whole object.
+        const stream = reader.discover<{}>(channels, {}, { maxSize: Infinity });
+        const discovered = await nextStreamValue<{}>(stream);
+        for (const object of [gotten, discovered]) {
+          expect(object.url).toBe(url);
+          assert(object.value.data instanceof Blob);
+          expect(await object.value.data.arrayBuffer()).toStrictEqual(bytes.buffer);
+        }
+        expect((await stream.next()).done).toBe(true);
+      } finally {
+        await graffiti.delete(url, session);
+        await graffiti.flush(url, session);
+      }
+    });
+
     it("skips objects exceeding maxSize and advances past them", async () => {
       const channel = randomString();
       const channels = [channel, randomString()];

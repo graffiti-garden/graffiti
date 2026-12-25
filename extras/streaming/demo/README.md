@@ -4,7 +4,6 @@ From the monorepo root:
 
 ```sh
 npm run build --workspace @graffiti-garden/implementation-decentralized
-npm run build --workspace @graffiti-garden/wrapper-outbox
 npm run build --workspace @graffiti-garden/wrapper-realtime
 npm run demo --workspace @graffiti-garden/streaming
 ```
@@ -17,12 +16,12 @@ Open `http://localhost:52283/` and copy its test link into another browser. A ph
 4. Open another viewer after sharing has already started. It should receive the ongoing stream.
 5. Stop one publication. Its remote tile should disappear within roughly three seconds while the other continues.
 6. Click **Stop watching** on the viewer. Its remote tiles should disappear while the sender keeps sharing. Click **Watch streams** to find the remaining stream again. Try stopping while a tile is still connecting and while the room is empty.
-7. Refresh the viewer without clearing site data, then try sharing in both directions. If anything fails, copy **Diagnostics (v15)** from both pages.
+7. Refresh the viewer without clearing site data, then try sharing in both directions. If anything fails, copy **Diagnostics (v16)** from both pages.
 
-The demo stores the handle returned by `source.receive()` before awaiting `receiver.stream` for native `<video>` playback. **Stop watching** calls `discovery.return()` and stops each local receiver separately. Local publications keep running until you click **Stop sharing**.
+The demo stores the handle returned by `source.receive()` before awaiting `receiver.stream` for native `<video>` playback. **Stop watching** calls `discovery.return()` and stops each local receiver separately. Local publications keep running until you click **Stop sharing** or a selected input track ends.
 
-The demo uses Decentralized → Outbox (default one-second grace) → Realtime. The streaming helper owns announcement renewal, polling and expiry. No TURN service is configured, so some network pairs cannot connect directly.
+The demo wraps `new GraffitiDecentralized({ gracePeriod: 1000 })` in `GraffitiRealtime`. The default delay is zero. Discovery waits for a renewal and measures expiry on the viewer’s clock. No TURN service is configured, so some network pairs cannot connect directly.
 
-Diagnostics count frames, pending deletions, longest object lifetime, native presented frames, connection states and calls to the storage publication hook. **Audio, video and announcement storage attempts should stay at zero.** Small peer identity proofs are counted separately as “other.” Pending deletions should stay bounded and drain after stopping. No media payloads, credentials or SDP are logged.
+Diagnostics count frames, pending deletions, longest object lifetime, native presented frames, connection states and attempted storage bucket uploads. The demo instruments the Decentralized client’s bucket for this count. **Audio, video and announcement storage attempts should stay at zero.** Small peer identity proofs are counted separately as “other.” Pending deletions should stay bounded and drain after stopping. No media payloads, credentials or SDP are logged.
 
 The server also serves the existing realtime cursor demo at `/cursors/`; build `@graffiti-garden/wrapper-vue` first to use it. The browser packages and adjacent Opus worker/WASM assets are served locally.
