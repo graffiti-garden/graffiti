@@ -206,7 +206,11 @@ globalThis.lab = {
     video.muted = true; video.playsInline = true; video.srcObject = value.stream;
     document.body.append(video);
     await video.play();
-    interval = setInterval(() => samples.renders.push({ at: now(), videoFrames: video.getVideoPlaybackQuality().totalVideoFrames }), 50);
+    // Firefox can report zero totalVideoFrames for a playing MediaStream.
+    video.requestVideoFrameCallback(function rendered(_, { presentedFrames }) {
+      samples.renders.push({ at: now(), videoFrames: presentedFrames });
+      if (video.srcObject.active) video.requestVideoFrameCallback(rendered);
+    });
   },
   async unmute() {
     // Probe the returned native stream, not MoQ's private audio graph.
@@ -220,7 +224,7 @@ globalThis.lab = {
     video.muted = false;
     await video.play();
   },
-  status() { return { videoFrames: video?.getVideoPlaybackQuality().totalVideoFrames ?? 0,
+  status() { return { videoFrames: samples.renders.at(-1)?.videoFrames ?? 0,
     connections: pcs.map(pc => pc.status()), errors: samples.errors }; },
   resetSamples() { for (const [name, values] of Object.entries(samples)) if (name !== "errors") values.length = 0; },
   snapshot() { return { samples, timeOrigin: performance.timeOrigin, at: now(), visibility: document.visibilityState }; },

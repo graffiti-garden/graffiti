@@ -225,7 +225,9 @@ setInterval(() => {
   $("traffic").textContent = `${traffic.frames} frames posted, ${Math.round(traffic.bytes / 1024)} KB, ${pending.size} awaiting deletion; longest lifetime ${traffic.maxLifetimeMs} ms.`;
   $("persistence").textContent = `Storage attempts: ${uploads.audio} audio, ${uploads.video} video, ${uploads.other} other (including peer identity proofs).`;
   for (const view of views.values()) {
-    if (!view.video.paused) view.status.textContent = `Live · ${view.video.getVideoPlaybackQuality?.().totalVideoFrames ?? "?"} presented frames · ${view.video.muted ? "muted" : "sound on"}`;
+    if (view.video.paused) continue;
+    const frames = view.video.getVideoPlaybackQuality?.().totalVideoFrames;
+    view.status.textContent = `Live · ${frames ? frames + " frames · " : ""}${view.video.muted ? "muted" : "sound on"}`;
   }
 }, 1000);
 $("copy-link").onclick = () => navigator.clipboard.writeText(location.href).catch(error => report("Copy link", error));

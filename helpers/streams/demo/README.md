@@ -23,6 +23,6 @@ The demo uses one `discoverStreams()` loop to play public streams. Its schema ex
 
 The demo wraps `new GraffitiDecentralized({ gracePeriod: 1000 })` in `GraffitiRealtime`. Decentralized defaults to zero delay. A viewer can start on the first matching frame with setup data. Tiles expire after about three seconds without fresh media. No TURN service is configured, so some network pairs cannot connect directly.
 
-Diagnostics count frames, pending deletions, longest object lifetime, native presented frames, connection states and attempted storage bucket uploads. The demo instruments the Decentralized client's bucket for this count. **Audio and video storage attempts should stay at zero.** Small peer identity proofs are counted separately as “other.” Pending deletions should stay bounded and drain after stopping. No media payloads, credentials or SDP are logged.
+Diagnostics count frames, pending deletions, longest object lifetime, the browser’s video frame count when available, connection states and attempted storage bucket uploads. The demo instruments the Decentralized client's bucket for this count. **Audio and video storage attempts should stay at zero.** Small peer identity proofs are counted separately as “other.” Pending deletions should stay bounded and drain after stopping. No media payloads, credentials or SDP are logged.
 
 The server also serves the existing realtime cursor demo at `/cursors/`. Build `@graffiti-garden/wrapper-vue` first to use it. The browser packages are served locally.
