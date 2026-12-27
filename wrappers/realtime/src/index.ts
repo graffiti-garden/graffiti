@@ -16,12 +16,13 @@ import {
   compileGraffitiObjectSchema,
   maskGraffitiObject,
   fitsMaxSize,
+  limitObjectSize,
   DEFAULT_DISCOVER_MAX_SIZE,
   normalizeGraffitiReadOptions,
   unpackObjectUrl,
 } from "@graffiti-garden/api/utilities";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
-import { Channel, type Change, type Notice, type GraffitiRealtimeOptions } from "./channel.js";
+import { Channel, validLimit, type Change, type Notice, type GraffitiRealtimeOptions } from "./channel.js";
 export type { GraffitiRealtimeOptions } from "./channel.js";
 
 const ACTIVE_INTERVAL = 1000;
@@ -29,12 +30,14 @@ const LIVE_WINDOW = 5000;
 const STORAGE_POLL_INTERVAL = 20_000;
 const MAX_LIVE_ENTRIES = 1024;
 type Entry = Change<GraffitiObjectBase | Notice> & {
+  view: View;
   sequence: number;
   received: number;
 };
 type Subscription = { finished: number; pending: number; limits: number[]; lastLimit: number; room?: Channel };
 type View = {
   entries: Map<string, Entry>;
+  requests: WeakMap<object, Set<Entry>>;
   // A cursor older than this has lost changes from the bounded live window.
   expiredThrough: number;
   changed: ReturnType<typeof Promise.withResolvers<void>>;
@@ -49,8 +52,9 @@ type Cursor = {
   sequence: number;
   storage: string;
   storageRead: number;
-  // Absent for storage-only discovery: its cursor must not expire with a room.
   expires?: number;
+  // The channel can go live between reads. As on the wire, null means Infinity.
+  maxSize?: number | null;
 };
 
 /**
@@ -64,8 +68,7 @@ type Cursor = {
 export class GraffitiRealtime extends GraffitiRuntimeTypes {
   private views = new Map<string | null, View>();
   private connections = new Map<string, Subscription>();
-  // A delete's channels are unknown until the underlying operation returns.
-  private deleting = 0;
+  private storageDeletions = new Map<string, { actor: string; expires: number }>();
   private sequence = 0;
   private instance = crypto.randomUUID();
   private closed = false;
@@ -100,22 +103,23 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
 
   delete: Graffiti["delete"] = async (url, session) => {
     const started = Date.now();
-    // Keep activity until storage tells us which channels the deletion affects.
-    this.deleting++;
+    const cached = this.localBody(session.actor, unpackObjectUrl(url));
+    const activity = cached?.actor === session.actor
+      ? this.subscribe(cached.channels, { session }, started) : undefined;
     try {
       const object = await this.graffiti.delete(url, session);
-      this.subscribe(object.channels, { session }, started)?.finish();
+      if (!activity) this.subscribe(object.channels, { session }, started)?.finish();
       this.send({ object, tombstone: true });
       return object;
     } finally {
-      this.deleting--;
+      activity?.finish();
     }
   };
 
   get = async <Schema extends JSONSchema>(
     ...[url, schema, options]: Parameters<typeof Graffiti.prototype.get<Schema>>
   ): Promise<GraffitiObject<Schema>> => {
-    const { session, refresh = false, maxSize } = normalizeGraffitiReadOptions(options);
+    const { session, refresh = false, maxSize = Infinity } = normalizeGraffitiReadOptions(options);
     if (refresh) return this.graffiti.get<Schema>(url, schema, options);
     const view = this.views.get(session?.actor ?? null);
     const publicView = this.views.get(null);
@@ -126,9 +130,12 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     const publicEntry = publicView?.entries.get(objectUrl);
     const entry = own ?? (publicEntry?.object.actor !== session?.actor ? publicEntry : undefined);
     if (entry) {
-      const object = entry.tombstone ? null : await this.readEntry(entry, [], session?.actor, maxSize ?? Infinity);
-      if (object === null) throw new GraffitiErrorNotFound("Object not found");
-      if (object) {
+      if (entry.tombstone || ("read" in entry.object && !entry.object.fits([], maxSize))) {
+        throw new GraffitiErrorNotFound("Object not found");
+      }
+      const body = await this.body(entry);
+      if (body) {
+        const object = await limitObjectSize(maskGraffitiObject(body, [], session?.actor), maxSize);
         const validate = await compileGraffitiObjectSchema(schema);
         if (!validate(object)) throw new GraffitiErrorSchemaMismatch("Object does not match the supplied schema");
         return structuredClone(object);
@@ -149,10 +156,8 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   async close() {
     if (this.closed) return;
     this.closed = true;
-    clearInterval(this.timer);
     this.sessionEvents.removeEventListener("logout", this.logoutListener);
-    for (const view of this.views.values()) { view.entries.clear(); this.wake(view); }
-    this.views.clear();
+    this.clearHistory();
     const rooms = [...this.connections.values()];
     this.connections.clear();
     await Promise.all(rooms.map(connection => connection.room?.close()));
@@ -244,7 +249,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   private getView(actor: string | null) {
     let view = this.views.get(actor);
     if (!view) {
-      view = { entries: new Map(), expiredThrough: 0, changed: Promise.withResolvers<void>() };
+      view = { entries: new Map(), requests: new WeakMap(), expiredThrough: 0, changed: Promise.withResolvers<void>() };
       this.views.set(actor, view);
     }
     // Every instance retains the public view separately from its session views.
@@ -254,18 +259,25 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
 
   private sweep(now: number) {
     for (const view of this.views.values()) this.trim(view, now);
-    if (this.deleting) return;
+    for (const [url, deletion] of this.storageDeletions) {
+      if (deletion.expires > now) break;
+      this.storageDeletions.delete(url);
+    }
     for (const [channel, subscription] of this.connections) {
-      if (subscription.pending || now - subscription.finished <= (subscription.room ? LIVE_WINDOW : ACTIVE_INTERVAL)) continue;
+      const idle = subscription.room ? LIVE_WINDOW : ACTIVE_INTERVAL;
+      if (subscription.pending || now - subscription.finished <= idle) continue;
       this.connections.delete(channel);
       void subscription.room?.close().catch(console.error);
     }
-    if (!this.connections.size) {
-      for (const view of this.views.values()) { view.entries.clear(); this.wake(view); }
-      this.views.clear();
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
+    if (!this.connections.size) this.clearHistory();
+  }
+
+  private clearHistory() {
+    for (const view of this.views.values()) { view.entries.clear(); this.wake(view); }
+    this.views.clear();
+    this.storageDeletions.clear();
+    clearInterval(this.timer);
+    this.timer = undefined;
   }
 
   private wake(view: View) {
@@ -274,14 +286,31 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     changed.resolve();
   }
 
+  private rememberStorageDeletion({ url, actor }: GraffitiObjectBase) {
+    if (!this.views.size) return;
+    // A delayed post can arrive after storage reports its deletion, even
+    // when no reader has cached the original object yet.
+    const deletions = this.storageDeletions;
+    deletions.delete(url);
+    deletions.set(url, { actor, expires: Date.now() + LIVE_WINDOW });
+    if (deletions.size > MAX_LIVE_ENTRIES) deletions.delete(deletions.keys().next().value!);
+    for (const view of this.views.values()) {
+      const copy = view.entries.get(url);
+      if (copy?.object.actor === actor) this.remember(view, { object: copy.object, tombstone: true });
+    }
+  }
+
   /** Merge channel views and suppress stale snapshots within the live window. */
   private remember(view: View, change: Change<GraffitiObjectBase | Notice>) {
     this.trim(view);
     const { object } = change;
+    const deletion = this.storageDeletions.get(object.url);
+    if (!change.tombstone && deletion?.actor === object.actor && deletion.expires > Date.now()) return;
     const previous = view.entries.get(object.url);
     if (previous && previous.object.actor !== object.actor) return;
     // Keep a body once we've received it, even if another room sends only a notice.
     const source = previous && "value" in previous.object ? previous.object : object;
+    // Channels are an unordered set. Merging room notices can change their order.
     const channels = previous
       ? [...new Set([...previous.object.channels, ...object.channels])]
       : object.channels;
@@ -292,7 +321,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     view.entries.delete(object.url);
     view.entries.set(object.url, {
       object: { ...source, channels }, tombstone,
-      sequence: ++this.sequence,
+      view, sequence: ++this.sequence,
       received: Date.now(),
     });
     this.trim(view);
@@ -302,25 +331,47 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     }
   }
 
-  // null means over the limit. An unavailable peer leaves the read to storage.
-  private async readEntry(entry: Entry, channels: string[], actor: string | undefined, maxSize: number) {
-    if ("read" in entry.object) {
-      const notice = entry.object;
-      const object = await notice.read(channels, maxSize, entry.tombstone);
-      if (!object) return object;
-      entry.object = object.actor === actor ? object : { ...object, channels: notice.channels };
+  // Completed requests enter discovery just like a full change from the peer.
+  private async body(entry: Entry) {
+    const { view, object, tombstone } = entry;
+    if (!("read" in object)) return object;
+    const body = await object.read(tombstone);
+    if (body && view.entries.get(object.url) === entry && entry.received > Date.now() - LIVE_WINDOW) {
+      this.remember(view, { object: body, tombstone });
     }
-    const object = maskGraffitiObject(entry.object, channels, actor);
-    return await fitsMaxSize(object, maxSize) ? object : null;
+    return body;
+  }
+
+  // A slow peer must not consume another peer's whole live window.
+  // The first request drains this peer's queue in insertion order.
+  private async request(entry: Entry, peer: object) {
+    const { view } = entry;
+    let requests = view.requests.get(peer);
+    if (!requests) {
+      requests = new Set();
+      view.requests.set(peer, requests);
+    }
+    if (requests.has(entry) || requests.size >= MAX_LIVE_ENTRIES) return;
+    requests.add(entry);
+    if (requests.size > 1) return;
+    for (const next of requests) {
+      if (view.entries.get(next.object.url) === next && next.received > Date.now() - LIVE_WINDOW) {
+        await this.body(next).catch(this.report);
+      }
+      requests.delete(next);
+    }
   }
 
   private send(change: Change) {
     try {
       const rooms = change.object.channels.flatMap(channel => this.connections.get(channel)?.room ?? []);
       if (!rooms.length) return;
+      // Recent posts are normally still cached by the reader. Older deletions
+      // keep their full body so they don't depend on a second peer request.
+      const noticeOnly = !!change.tombstone && !!this.localBody(change.object.actor, change.object.url);
       // Callers own the returned object; only live writes need a private copy.
       change = cloneGraffitiData(change);
-      for (const room of rooms) room.send(change);
+      for (const room of rooms) room.send(change, noticeOnly);
     } catch (error) {
       // The underlying write was accepted even if realtime setup failed.
       this.report(error);
@@ -339,7 +390,8 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           typeof parsed.storage !== "string" ||
           !Number.isFinite(parsed.storageRead) ||
           !Number.isSafeInteger(parsed.sequence) ||
-          (parsed.expires !== undefined && !Number.isFinite(parsed.expires))) {
+          (parsed.expires !== undefined && !Number.isFinite(parsed.expires)) ||
+          ((parsed.expires !== undefined || parsed.maxSize !== undefined) && !validLimit(parsed.maxSize))) {
         throw new Error();
       }
     } catch { throw new GraffitiErrorCursorExpired("Invalid realtime cursor"); }
@@ -356,8 +408,14 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   private async *discoverCombined<Schema extends JSONSchema>(
     channels: string[], schema: Schema, options: GraffitiReadOptions, cursor?: Cursor,
   ): GraffitiObjectStream<Schema> {
-    const validate = await compileGraffitiObjectSchema(schema);
     const maxSize = options.maxSize ?? DEFAULT_DISCOVER_MAX_SIZE;
+    const liveCursor = cursor?.expires !== undefined;
+    // Storage can lag behind live delivery and replay a previously skipped change.
+    if (cursor && maxSize > (cursor.maxSize ?? Infinity) &&
+        (liveCursor || channels.some(channel => this.connections.get(channel)?.room))) {
+      throw new GraffitiErrorCursorExpired("Increasing maxSize requires a new discovery");
+    }
+    const validate = await compileGraffitiObjectSchema(schema);
     const activity = this.subscribe(channels, { session: options.session, maxSize });
     const subscribed = activity?.view;
     const view = channels.some(channel => this.connections.get(channel)?.room) ? subscribed : undefined;
@@ -365,20 +423,24 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     // Only defer storage when every requested channel has a live subscription.
     const active = !this.closed && channels.length > 0 && channels.every(channel =>
       this.connections.get(channel)?.room);
-    let sequence = cursor?.expires !== undefined ? cursor.sequence : Math.max(view?.expiredThrough ?? 0, publicView?.expiredThrough ?? 0);
-    const deferStorage = active && cursor?.expires !== undefined &&
-      Date.now() - cursor.storageRead < STORAGE_POLL_INTERVAL;
+    const startSequence = this.sequence;
+    let sequence = liveCursor ? cursor.sequence : undefined;
+    const deferStorage = active && liveCursor && Date.now() - cursor.storageRead < STORAGE_POLL_INTERVAL;
     const storageRead = deferStorage ? cursor.storageRead : Date.now();
     let iterator: GraffitiObjectStream<Schema> | undefined;
-    const seen = new Map<string, boolean>();
-    const alreadySeen = (url: string, tombstone: boolean) => {
+    // Another room or storage can reveal more of the queried channels
+    // after a peer has already delivered the same URL.
+    const seen = new Map<string, { channels: string[]; tombstone: boolean }>();
+    const alreadySeen = ({ url, channels }: GraffitiObjectBase, tombstone: boolean) => {
       if (!view) return false;
-      if (seen.get(url) === tombstone) return true;
-      seen.set(url, tombstone);
+      const previous = seen.get(url);
+      if (previous?.tombstone === tombstone && channels.every(channel => previous.channels.includes(channel))) return true;
+      seen.set(url, { channels, tombstone });
       // A slow storage page must not accumulate the whole call's live history.
       if (seen.size > MAX_LIVE_ENTRIES) seen.delete(seen.keys().next().value!);
       return false;
     };
+    const current = (url: string) => view?.entries.get(url) ?? publicView?.entries.get(url);
     let storageReady = false;
     const readStorage = () => {
       // During storage backoff, finish a paced live page with the same storage
@@ -408,9 +470,14 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
       while (true) {
         if (view) {
           this.trim(view);
-          if (publicView) this.trim(publicView);
-          if (sequence < Math.max(view.expiredThrough, publicView?.expiredThrough ?? 0)) throw new GraffitiErrorCursorExpired("Live discovery fell behind; restart discovery");
+          if (publicView && publicView !== view) this.trim(publicView);
+          if (sequence !== undefined && sequence < Math.max(view.expiredThrough, publicView?.expiredThrough ?? 0)) {
+            throw new GraffitiErrorCursorExpired("Live discovery fell behind; restart discovery");
+          }
         }
+        // Fresh queries see all retained entries. When a room first opens,
+        // resume from the start of the previous storage read on this instance.
+        sequence ??= cursor?.instance === this.instance ? cursor.sequence : 0;
         const changed = view?.changed.promise;
         const through = this.sequence;
         if (subscribed?.error) {
@@ -418,13 +485,20 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           delete subscribed.error;
           yield { error, origin: "graffiti:realtime" };
         }
-        for (const entry of this.visibleEntries(view, publicView, options.session?.actor)) {
+        const live = sequence < through && schema !== false
+          ? this.visibleEntries(view, publicView, options.session?.actor) : [];
+        for (const entry of live) {
           if (entry.sequence <= sequence || entry.sequence > through) continue;
           const matched = entry.object.channels.filter(channel => channels.includes(channel));
-          if (!matched.length || schema === false) continue;
-          const object = await this.readEntry(entry, matched, options.session?.actor, maxSize);
-          if (!object || !validate(object) || alreadySeen(object.url, entry.tombstone === true)) continue;
-          yield entry.tombstone ? { object: structuredClone(object), tombstone: true } : { object: structuredClone(object) };
+          if (!matched.length) continue;
+          if ("read" in entry.object) {
+            if (entry.object.fits(matched, maxSize)) void this.request(entry, entry.object.peer);
+            continue;
+          }
+          const object = maskGraffitiObject(entry.object, matched, options.session?.actor);
+          if (!await fitsMaxSize(object, maxSize) || current(object.url) !== entry ||
+              !validate(object) || alreadySeen(object, !!entry.tombstone)) continue;
+          yield { object: structuredClone(object), ...(entry.tombstone && { tombstone: true as const }) };
         }
         sequence = through;
         // Keep receiving live changes while a finite storage page is in flight.
@@ -442,32 +516,28 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
             channels,
             schema,
             actor: options.session?.actor ?? null,
-            sequence,
+            sequence: view ? sequence : startSequence,
             storage: result.value.cursor,
             storageRead,
-            ...(view ? { expires: Date.now() + LIVE_WINDOW } : {}),
+            maxSize: maxSize === Infinity ? null : maxSize,
+            expires: view ? Date.now() + LIVE_WINDOW : undefined,
           } satisfies Cursor) };
         }
         next = readStorage();
         const entry = result.value;
         if (entry.error) { yield entry; continue; }
-        const url = entry.object.url;
-        const publicEntry = publicView?.entries.get(url);
-        if (entry.tombstone) {
-          if (view?.entries.has(url)) this.remember(view, entry);
-          if (publicView && publicView !== view && publicEntry)
-            this.remember(publicView, { object: publicEntry.object, tombstone: true });
-        }
-        if ((view?.entries.get(url) ?? publicEntry)?.tombstone && !entry.tombstone) continue;
-        if (alreadySeen(url, entry.tombstone === true)) continue;
+        if (entry.tombstone) this.rememberStorageDeletion(entry.object);
+        else if (current(entry.object.url)?.tombstone) continue;
+        if (alreadySeen(entry.object, !!entry.tombstone)) continue;
         yield entry;
       }
     } finally {
-      try {
-        await iterator?.return({ cursor: "" });
-      } finally {
-        activity?.finish();
-      }
+      activity?.finish();
+      // An async generator queues return() behind the prefetched next().
+      // A stalled storage read must not hold a caller breaking after a live yield.
+      const close = iterator?.return({ cursor: "" });
+      if (storageReady) await close;
+      else void close?.catch(console.error);
     }
   }
 

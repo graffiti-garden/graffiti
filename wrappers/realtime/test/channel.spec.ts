@@ -112,8 +112,9 @@ test("Nostr peers share public data anonymously and authenticate multiple actors
     });
     expect(reader.received.some(entry => entry.change.object.url === large.object.url)).toBe(false);
     const notice = reader.notices.at(-1)!;
-    expect(await notice.read([channel], size - 1)).toBeNull();
-    const fetched = await notice.read([channel], size);
+    expect(notice.fits([channel], size - 1)).toBe(false);
+    expect(notice.fits([channel], size)).toBe(true);
+    const fetched = await notice.read();
     expect((fetched?.value as { bytes: Blob }).bytes.size).toBe(64 * 1024);
     expect(Object.keys(author.transport.getPeers())).toHaveLength(1);
   } finally { await Promise.all(factories.map(factory => factory.close())); }

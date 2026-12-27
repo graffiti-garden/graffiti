@@ -248,6 +248,25 @@ test("shares channel views without exposing unrequested channels", async () => {
   await expect(graffiti.get(object, {}, session)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
 });
 
+test("a peer can reveal one channel before storage supplies the other queried channel", async () => {
+  const { graffiti, local, raw, session, peer } = await setup();
+  const object = await local.post({
+    channels: ["game", "other", "hidden"], allowed: [session.actor, "did:example:carol"], value: {},
+  }, peer);
+  const partial = { ...object, channels: ["game"], allowed: [session.actor] };
+  await raw.receive({ object: partial });
+  const query = ["game", "other"];
+  const page = graffiti.discover(query, {}, session);
+  expect((await page.next()).value).toEqual({ object: partial });
+  expect((await page.next()).value).toEqual({ object: { ...partial, channels: query } });
+  expect((await page.next()).done).toBe(true);
+
+  // Each observation is filtered against its own visible channel list.
+  const one = graffiti.discover(query, { properties: { channels: { maxItems: 1 } } }, session);
+  expect((await one.next()).value).toEqual({ object: partial });
+  expect((await one.next()).done).toBe(true);
+});
+
 test("local writes reach masked public and full author views without sharing the returned object", async () => {
   const { graffiti, local, session } = await setup();
   const object = await graffiti.post({ value: { x: 1 }, channels: ["game", "hidden"] }, session);
@@ -281,6 +300,24 @@ test("live discovery advances while persistent discovery is waiting", async () =
     release.resolve();
     await expect(stream.next()).resolves.toMatchObject({ done: true, value: expect.objectContaining({ cursor: expect.any(String) }) });
   } finally { release.resolve(); await stream.return({ cursor: "" }); }
+});
+
+test("breaking after a live result does not wait for the prefetched storage read", async () => {
+  const { graffiti, local, raw, peer, session } = await setup();
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(local, "discover").mockImplementationOnce(async function* () {
+    await release.promise;
+    return { cursor: "done" };
+  });
+  await raw.receive({ object: { actor: peer.actor, url: "test:live", channels: ["game"], value: {} } });
+  const page = graffiti.discover(["game"], {}, session);
+  expect((await page.next()).done).toBe(false);
+  const closed = vi.fn();
+  const closing = page.return({ cursor: "" }).then(closed);
+  try {
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    expect(Reflect.get(graffiti, "connections").get("game").pending).toBe(0);
+  } finally { release.resolve(); await closing; }
 });
 
 test("continuous polling needs no caller delay, even when storage returns immediately", async () => {
@@ -355,6 +392,19 @@ test("a deletion learned from storage invalidates the live cache", async () => {
   }
   await raw.receive({ object });
   await expect(graffiti.get(object.url, {}, session)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+});
+
+test("a public storage deletion also invalidates the author's cached copy", async () => {
+  const { graffiti, local, session } = await setup();
+  const first = await graffiti.discover(["game"], {}).next();
+  if (!first.done) throw new Error("Expected an empty page");
+  const object = await graffiti.post({ value: {}, channels: ["game", "hidden"] }, session);
+  await local.delete(object, session); // A deletion outside this wrapper.
+  const changes = [];
+  for await (const entry of graffiti.continueDiscover(storageDue(first.value.cursor))) changes.push(entry);
+  expect(changes.at(-1)).toMatchObject({ tombstone: true, object: { url: object.url, channels: ["game"] } });
+  await expect(graffiti.get(object, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  await expect(graffiti.get(object, {}, session)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
 });
 
 test("an explicit refresh checks storage despite an ephemeral tombstone", async () => {
@@ -473,7 +523,7 @@ test.each(["post", "delete"])("sequential slow %s calls use the gap after comple
   expect(factory).toHaveBeenCalledOnce();
 });
 
-test.each(["post", "delete"])("overlapping %s calls retain activity until both complete", async kind => {
+test.each(["post", "delete"])("overlapping %s calls retain only known channels", async kind => {
   const { graffiti, local, session } = await setup(false);
   const first = await local.post({ value: {}, channels: ["writes"] }, session);
   const second = await local.post({ value: {}, channels: ["writes"] }, session);
@@ -496,12 +546,14 @@ test.each(["post", "delete"])("overlapping %s calls retain activity until both c
     now += 6000;
     for await (const _ of graffiti.discover(["other"], {}, session)) {}
   } finally { release.resolve(); await pending; }
-  expect(factory).toHaveBeenCalledOnce();
+  // The first delete started with only a URL. The second operation's
+  // channel was already idle by the time storage identified the first.
+  expect(factory).toHaveBeenCalledTimes(kind === "post" ? 1 : 0);
 });
 
-test.each(["post", "delete"])("a room stays open during a slow %s and expires after completion", async kind => {
+test.each(["post", "delete"])("a known room stays open during a slow %s and expires after completion", async kind => {
   const { graffiti, local, raw, session } = await setup();
-  const object = await local.post({ value: {}, channels: ["game"] }, session);
+  const object = await graffiti.post({ value: {}, channels: ["game"] }, session);
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
   const started = Promise.withResolvers<void>();
@@ -519,6 +571,27 @@ test.each(["post", "delete"])("a room stays open during a slow %s and expires af
   now += 6000;
   for await (const _ of graffiti.discover(["other"], {}, session)) {}
   expect(raw.leave).toHaveBeenCalledOnce();
+});
+
+test.each([true, false])("an unrelated slow delete does not extend an idle room's lifetime (cached: %s)", async cached => {
+  const { graffiti, local, raw, session } = await setup();
+  if (cached) {
+    factory.mockReturnValueOnce(transport());
+    await graffiti.discover(["other"], {}, session).next();
+  }
+  const object = await (cached ? graffiti : local).post({ channels: ["other"], value: {} }, session);
+  const release = Promise.withResolvers<void>();
+  const remove = local.delete.bind(local);
+  vi.spyOn(local, "delete").mockImplementationOnce(async (...args) => {
+    await release.promise;
+    return remove(...args);
+  });
+  const pending = graffiti.delete(object.url, session);
+  try {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6000);
+    await graffiti.discover(["idle-check"], {}).next();
+    expect(raw.leave).toHaveBeenCalledOnce();
+  } finally { release.resolve(); await pending; }
 });
 
 test.each(["post", "delete", "discover"])("a failed %s does not keep a room open", async kind => {
@@ -667,6 +740,37 @@ test("applies read limits to masked live objects before storage sees them", asyn
   expect((await stream.next()).done).toBe(true);
 });
 
+test.each(["post", "deletion"])("a higher limit expires a live cursor before storage can replay a skipped %s", async kind => {
+  const { graffiti, local, cursor, session } = await setup();
+  const object = await graffiti.post({ value: {}, channels: ["game"] }, session);
+  if (kind === "deletion") await graffiti.delete(object, session);
+  const skipped = await graffiti.continueDiscover(cursor, { session, maxSize: 0 }).next();
+  if (!skipped.done) throw new Error("Expected an empty page");
+
+  const read = vi.spyOn(local, "continueDiscover");
+  // Omitting maxSize raises the limit from zero to the discovery default.
+  const resumed = graffiti.continueDiscover(storageDue(skipped.value.cursor), session);
+  await expect(resumed.next()).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+  expect(read).not.toHaveBeenCalled();
+});
+
+test("a read can raise maxSize when opening a room, then uses the last page's effective limit", async () => {
+  const { graffiti, cursor, session } = await setup(false);
+  async function advance(cursor: string, maxSize?: number) {
+    const end = await graffiti.continueDiscover(cursor, { session, maxSize }).next();
+    if (!end.done) throw new Error("Expected an empty page");
+    return end.value.cursor;
+  }
+
+  // The storage-only cursor can increase its limit while activating the room.
+  const live = await advance(cursor, Infinity);
+  const unlimited = await advance(live, Infinity);
+  const smaller = await advance(unlimited, 32 * 1024);
+  const same = await advance(smaller);
+  await expect(advance(same, 32 * 1024 + 1)).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+  await expect(advance(same, Infinity)).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+});
+
 test("only an authorized peer receives the notice and can request the body at its masked size", async () => {
   const { graffiti, raw, session, peer } = await setup();
   await raw.subscribe(0);
@@ -696,6 +800,78 @@ test("only an authorized peer receives the notice and can request the body at it
   await vi.waitFor(() => expect(raw.changes.send.mock.calls.at(-1)?.[0]).toEqual({
     url: object.url, actor: session.actor, recipient: peer.actor, size, tombstone: true,
   }));
+});
+
+test("only a recent post uses a compact deletion when the peer accepts full bodies", async () => {
+  const { graffiti, local, raw, session } = await setup();
+  const input = { channels: ["game"], value: { bytes: new Blob(["payload"]) } };
+  const recent = await graffiti.post(input, session);
+  await vi.waitFor(() => expect(raw.changes.send).toHaveBeenCalledOnce());
+  const size = await graffiti.sizeOf(recent);
+  await graffiti.delete(recent.url, session);
+  await vi.waitFor(() => expect(raw.changes.send.mock.calls.at(-1)?.[0]).toEqual({
+    url: recent.url, actor: session.actor, recipient: null, size, tombstone: true,
+  }));
+  const older = await local.post(input, session);
+  await graffiti.delete(older.url, session);
+  await vi.waitFor(() => expect(raw.changes.send.mock.calls.at(-1)?.[0]).toMatchObject({
+    object: { url: older.url }, recipient: null, tombstone: true,
+  }));
+});
+
+test("a deletion notice reuses the cached body even after the sender leaves", async () => {
+  const { graffiti, raw, session, peer, cursor } = await setup();
+  const object = { actor: peer.actor, url: "test:cached", channels: ["game"], value: { n: 1 } };
+  await raw.receive({ object });
+  await raw.receive({ url: object.url, actor: object.actor, size: await graffiti.sizeOf(object), tombstone: true });
+  raw.disconnect();
+  const page = graffiti.continueDiscover(cursor, session);
+  expect((await page.next()).value).toEqual({ object, tombstone: true });
+  expect((await page.next()).done).toBe(true);
+  expect(raw.body.request).not.toHaveBeenCalled();
+});
+
+test.each([true, false])("a missing deletion body never holds up complete updates (connected: %s)", async connected => {
+  const { graffiti, raw, session, peer, cursor } = await setup();
+  const object = { actor: peer.actor, url: "test:missed", channels: ["game"], value: { n: 1 } };
+  const newer = { ...object, url: "test:newer", value: { n: 2 } };
+  const release = Promise.withResolvers<Uint8Array>();
+  const started = Promise.withResolvers<void>();
+  raw.body.request.mockImplementationOnce(() => { started.resolve(); return release.promise; });
+  await raw.receive({ actor: peer.actor, url: object.url, size: await graffiti.sizeOf(object), tombstone: true });
+  const page = graffiti.continueDiscover(cursor, session);
+  try {
+    const first = page.next();
+    await started.promise;
+    expect(raw.body.request).toHaveBeenCalledWith(
+      { actor: peer.actor, url: object.url, recipient: null, tombstone: true }, expect.anything(),
+    );
+    await raw.receive({ object: newer });
+    expect((await first).value).toEqual({ object: newer });
+    if (!connected) raw.disconnect();
+    release.resolve(await graffitiToCBOR({ ...object, channels: [] }));
+    if (connected) expect((await page.next()).value).toEqual({ object, tombstone: true });
+    expect((await page.next()).done).toBe(true);
+    await expect(graffiti.get(object, {}, session)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  } finally { release.resolve(new Uint8Array()); await page.return({ cursor: "" }); }
+});
+
+test("a late body cannot revive a post after its deletion overtakes the request", async () => {
+  const { graffiti, raw, session, peer, cursor } = await setup();
+  const object = { actor: peer.actor, url: "test:late", channels: ["game"], value: {} };
+  const release = Promise.withResolvers<Uint8Array>();
+  const started = Promise.withResolvers<void>();
+  raw.body.request.mockImplementationOnce(() => { started.resolve(); return release.promise; });
+  await raw.receive({ actor: peer.actor, url: object.url, size: await graffiti.sizeOf(object) });
+  const page = graffiti.continueDiscover(cursor, session);
+  try {
+    const first = page.next();
+    await started.promise;
+    await raw.receive({ object, tombstone: true });
+    expect((await first).value).toEqual({ object, tombstone: true });
+    release.resolve(await graffitiToCBOR({ ...object, channels: [] }));
+    expect((await page.next()).done).toBe(true);
+  } finally { release.resolve(new Uint8Array()); await page.return({ cursor: "" }); }
 });
 
 test("a bounded subscription skips a peer-only object and larger reads share one direct request", async () => {
@@ -744,4 +920,140 @@ test("overlapping discovery calls advertise the largest active limit", async () 
     await large.return({ cursor: "" });
     await small.return({ cursor: "" });
   }
+});
+
+test("slow readers can finish a page and receive outstanding deletions on the next", async () => {
+  const { graffiti, cursor, raw, session, peer } = await setup();
+  const frame = { actor: peer.actor, url: "test:frame", channels: ["game"], value: {} };
+  const first = { ...frame, url: "test:first" }, second = { ...frame, url: "test:second" };
+  const release = Promise.withResolvers<Uint8Array>();
+  raw.body.request.mockReturnValueOnce(release.promise)
+    .mockResolvedValueOnce(await graffitiToCBOR({ ...second, channels: [] }));
+  await raw.receive({ object: frame });
+  for (const object of [first, second]) {
+    await raw.receive({ actor: peer.actor, url: object.url, size: await graffiti.sizeOf(object), tombstone: true });
+  }
+  const page = graffiti.continueDiscover(cursor, session);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    expect((await page.next()).value).toEqual({ object: frame });
+    await vi.advanceTimersByTimeAsync(75); // The reader is still processing the frame.
+    const end = await page.next();
+    if (!end.done) throw new Error("Expected a cursor while the peer is busy");
+    expect(raw.body.request).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+
+    release.resolve(await graffitiToCBOR({ ...first, channels: [] }));
+    const resumed = graffiti.continueDiscover(end.value.cursor, session);
+    for (const object of [first, second]) expect((await resumed.next()).value).toEqual({ object, tombstone: true });
+    expect((await resumed.next()).done).toBe(true);
+    expect(raw.body.request).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); release.resolve(new Uint8Array()); await page.return({ cursor: "" }); }
+});
+
+test("activating a second channel cannot replay a post skipped by a storage-only cursor", async () => {
+  const { graffiti, session } = await setup();
+  await graffiti.post({ channels: ["game", "other"], value: {} }, session);
+  // The author's object is still live in game. The other channel is idle.
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1500);
+  const empty = await graffiti.discover(["other"], {}, { session, maxSize: 0 }).next();
+  if (!empty.done) throw new Error("The post was not skipped");
+  expect(factory).toHaveBeenCalledOnce();
+  factory.mockReturnValueOnce(transport());
+  const next = graffiti.continueDiscover(empty.value.cursor, session);
+  expect((await next.next()).done).toBe(true);
+  expect(factory).toHaveBeenCalledTimes(2);
+});
+
+test("a delayed live post cannot undo a storage deletion when there was no cached copy", async () => {
+  const { graffiti, local, peer, session, raw, cursor } = await setup();
+  const object = await local.post({ channels: ["game"], value: {} }, peer);
+  await local.delete(object, peer);
+  const stored = graffiti.continueDiscover(storageDue(cursor), session);
+  expect((await stored.next()).value).toMatchObject({ tombstone: true, object: { url: object.url } });
+  const end = await stored.next();
+  if (!end.done) throw new Error("Expected the next cursor");
+  await raw.receive({ object });
+  expect((await graffiti.continueDiscover(end.value.cursor, session).next()).done).toBe(true);
+  await expect(graffiti.get(object, {}, session)).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+  await expect(graffiti.get(object, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
+});
+
+test("public cache eviction cannot hide a retained private post from fresh discovery", async () => {
+  const { graffiti, peer, session, raw } = await setup();
+  vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  const object = { actor: peer.actor, url: "test:private", channels: ["game"], allowed: [session.actor], value: {} };
+  await raw.receive({ object });
+  for (let i = 0; i < 1025; i++) {
+    await raw.receive({ object: { actor: peer.actor, url: "test:public-" + i, channels: ["game"], value: {} } });
+  }
+  expect((await graffiti.get(object, {}, session)).url).toEqual(object.url);
+  const hits = [];
+  const schema = { properties: { url: { const: object.url } } };
+  for await (const entry of graffiti.discover(["game"], schema, session)) hits.push(entry);
+  expect(hits).toEqual([{ object }]);
+});
+
+test("a slow public peer cannot hold up a private deletion or start duplicate reads", async () => {
+  const { graffiti, raw, session, peer, cursor } = await setup();
+  const post = { actor: peer.actor, channels: ["game"], value: {} };
+  const shared = { ...post, url: "test:public" };
+  const secret = { ...post, url: "test:private", allowed: [session.actor] };
+  const release = Promise.withResolvers<Uint8Array>();
+  raw.body.request.mockImplementation(({ recipient }) =>
+    recipient ? graffitiToCBOR({ ...secret, channels: [] }) : release.promise);
+  await raw.receive({ actor: peer.actor, url: shared.url, size: await graffiti.sizeOf(shared), tombstone: true });
+  await raw.receive({ actor: peer.actor, url: secret.url, size: await graffiti.sizeOf(secret), tombstone: true }, session.actor);
+  try {
+    const pages = [graffiti.continueDiscover(cursor, session), graffiti.continueDiscover(cursor, session)];
+    for (const result of await Promise.all(pages.map(page => page.next()))) {
+      expect(result.value).toEqual({ object: secret, tombstone: true });
+    }
+    for (const page of pages) expect((await page.next()).done).toBe(true);
+    expect(raw.body.request).toHaveBeenCalledTimes(2);
+  } finally { release.resolve(new Uint8Array()); }
+});
+
+test("a higher limit expires a storage cursor if another caller already activated the channel", async () => {
+  const { graffiti, local, peer, session, raw } = await setup(false);
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1500);
+  const object = await local.post({ channels: ["game"], value: {} }, peer);
+  const skipped = await graffiti.discover(["game"], {}, { session, maxSize: 0 }).next();
+  if (!skipped.done) throw new Error("Expected an empty page");
+  expect(factory).not.toHaveBeenCalled();
+
+  for await (const entry of graffiti.discover(["game"], {}, session)) expect(entry).toMatchObject({ object });
+  await raw.connect();
+  await raw.receive({ object });
+  const next = graffiti.continueDiscover(skipped.value.cursor, session);
+  await expect(next.next()).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+});
+
+test("a stalled public body request does not block a different room's peer", async () => {
+  const { graffiti, local, session, cursor, raw, binding, peer } = await setup();
+  const second = transport();
+  factory.mockReturnValueOnce(second);
+  const chat = await graffiti.discover(["chat"], {}, session).next();
+  if (!chat.done) throw new Error("Expected an empty room");
+  const active = await graffiti.continueDiscover(chat.value.cursor, session).next();
+  if (!active.done) throw new Error("Expected an empty page");
+  const carol = { actor: "did:example:carol" };
+  const proof = await local.post({ channels: [], value: { ...binding.value, channel: "chat" } }, carol);
+  second.bindings = [proof.url];
+  await second.connect();
+
+  const slow = { actor: peer.actor, url: "test:game", channels: ["game"], value: {} };
+  const fast = { actor: carol.actor, url: "test:chat", channels: ["chat"], value: {} };
+  const release = Promise.withResolvers<null>();
+  raw.body.request.mockReturnValue(release.promise);
+  second.body.request.mockResolvedValue(await graffitiToCBOR({ ...fast, channels: [] }));
+  await raw.receive({ actor: slow.actor, url: slow.url, tombstone: true, size: await graffiti.sizeOf(slow) });
+  await second.receive({ actor: fast.actor, url: fast.url, tombstone: true, size: await graffiti.sizeOf(fast) });
+  try {
+    expect((await graffiti.continueDiscover(cursor, session).next()).done).toBe(true);
+    expect(raw.body.request).toHaveBeenCalledOnce();
+    const page = graffiti.continueDiscover(active.value.cursor, session);
+    expect((await page.next()).value).toEqual({ object: fast, tombstone: true });
+    expect((await page.next()).done).toBe(true);
+  } finally { release.resolve(null); }
 });

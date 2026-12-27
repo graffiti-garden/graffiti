@@ -816,6 +816,15 @@ export const graffitiDiscoverTests = (
       // The reader sees only the queried channel and their own actor in the allowed list.
       const visible = { ...big, channels: [channel], allowed: [session2.actor] };
       const size = await graffiti.sizeOf(visible);
+      async function expectNoReplay(cursor: string) {
+        const resumed = graffiti.continueDiscover(cursor, { ...options, maxSize: size });
+        // A larger limit may expire the cursor, but cannot bring back skipped changes.
+        await resumed.next().then(
+          result => expect(result.done).toBe(true),
+          error => expect(error).toBeInstanceOf(GraffitiErrorCursorExpired),
+        );
+      }
+
       try {
         // Finish publication so no new backend events arrive between pages.
         await Promise.all([big.url, small.url].map(url => graffiti.flush(url, session)));
@@ -824,8 +833,7 @@ export const graffitiDiscoverTests = (
         expect(await bounded.next()).toMatchObject({ done: false, value: { object: { url: small.url } } });
         const end = await bounded.next();
         assert(end.done);
-        const resumed = graffiti.continueDiscover(end.value.cursor, { ...options, maxSize: size });
-        expect((await resumed.next()).done).toBe(true);
+        await expectNoReplay(end.value.cursor);
 
         // At the exact visible size, discovery should return the larger object too.
         const exact = graffiti.discover([channel], {}, { ...options, maxSize: size });
@@ -844,8 +852,7 @@ export const graffitiDiscoverTests = (
         const continued = graffiti.continueDiscover(next.value.cursor, { ...options, maxSize: 0 });
         const deletion = await continued.next();
         assert(deletion.done);
-        const afterDeletion = graffiti.continueDiscover(deletion.value.cursor, { ...options, maxSize: size });
-        expect((await afterDeletion.next()).done).toBe(true);
+        await expectNoReplay(deletion.value.cursor);
       } finally {
         await graffiti.delete(small, session);
       }
