@@ -834,14 +834,16 @@ test.each([true, false])("a missing deletion body never holds up complete update
   const object = { actor: peer.actor, url: "test:missed", channels: ["game"], value: { n: 1 } };
   const newer = { ...object, url: "test:newer", value: { n: 2 } };
   const release = Promise.withResolvers<Uint8Array>();
-  raw.body.request.mockImplementationOnce(() => release.promise);
+  const started = Promise.withResolvers<void>();
+  raw.body.request.mockImplementationOnce(() => { started.resolve(); return release.promise; });
   await raw.receive({ actor: peer.actor, url: object.url, size: await graffiti.sizeOf(object), tombstone: true });
   const page = graffiti.continueDiscover(cursor, session);
   try {
     const first = page.next();
-    await vi.waitFor(() => expect(raw.body.request).toHaveBeenCalledWith(
+    await started.promise;
+    expect(raw.body.request).toHaveBeenCalledWith(
       { actor: peer.actor, url: object.url, recipient: null, tombstone: true }, expect.anything(),
-    ));
+    );
     await raw.receive({ object: newer });
     expect((await first).value).toEqual({ object: newer });
     if (!connected) raw.disconnect();
@@ -856,12 +858,13 @@ test("a late body cannot revive a post after its deletion overtakes the request"
   const { graffiti, raw, session, peer, cursor } = await setup();
   const object = { actor: peer.actor, url: "test:late", channels: ["game"], value: {} };
   const release = Promise.withResolvers<Uint8Array>();
-  raw.body.request.mockImplementationOnce(() => release.promise);
+  const started = Promise.withResolvers<void>();
+  raw.body.request.mockImplementationOnce(() => { started.resolve(); return release.promise; });
   await raw.receive({ actor: peer.actor, url: object.url, size: await graffiti.sizeOf(object) });
   const page = graffiti.continueDiscover(cursor, session);
   try {
     const first = page.next();
-    await vi.waitFor(() => expect(raw.body.request).toHaveBeenCalledOnce());
+    await started.promise;
     await raw.receive({ object, tombstone: true });
     expect((await first).value).toEqual({ object, tombstone: true });
     release.resolve(await graffitiToCBOR({ ...object, channels: [] }));
@@ -917,33 +920,33 @@ test("overlapping discovery calls advertise the largest active limit", async () 
   }
 });
 
-test("pending notices continue on the next page without replaying newer frames", async () => {
+test("slow readers can finish a page and receive outstanding deletions on the next", async () => {
   const { graffiti, cursor, raw, session, peer } = await setup();
-  const post = { actor: peer.actor, channels: ["game"], value: {} };
-  const frame = { ...post, url: "test:frame" };
-  async function publish(url: string) {
-    await raw.receive({ actor: peer.actor, url, tombstone: true, size: await graffiti.sizeOf({ ...post, url }) });
+  const frame = { actor: peer.actor, url: "test:frame", channels: ["game"], value: {} };
+  const first = { ...frame, url: "test:first" }, second = { ...frame, url: "test:second" };
+  const release = Promise.withResolvers<Uint8Array>();
+  raw.body.request.mockReturnValueOnce(release.promise)
+    .mockResolvedValueOnce(await graffitiToCBOR({ ...second, channels: [] }));
+  await raw.receive({ object: frame });
+  for (const object of [first, second]) {
+    await raw.receive({ actor: peer.actor, url: object.url, size: await graffiti.sizeOf(object), tombstone: true });
   }
-  raw.body.request.mockImplementation(async ({ url }) => {
-    if (url === "test:first") {
-      // Another notice arrives after the paced storage page finishes but
-      // before the first peer read completes.
-      await new Promise(resolve => setTimeout(resolve, 80));
-      await publish("test:second");
-      await raw.receive({ object: frame });
-    }
-    return graffitiToCBOR({ ...post, url, channels: [] });
-  });
-  await publish("test:first");
   const page = graffiti.continueDiscover(cursor, session);
-  expect((await page.next()).value).toEqual({ object: frame });
-  expect((await page.next()).value).toMatchObject({ tombstone: true, object: { url: "test:first" } });
-  const end = await page.next();
-  if (!end.done) throw new Error("A new notice kept the page open");
-  expect(raw.body.request).toHaveBeenCalledOnce();
-  const next = graffiti.continueDiscover(end.value.cursor, session);
-  expect((await next.next()).value).toMatchObject({ tombstone: true, object: { url: "test:second" } });
-  expect((await next.next()).done).toBe(true);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    expect((await page.next()).value).toEqual({ object: frame });
+    await vi.advanceTimersByTimeAsync(75); // The reader is still processing the frame.
+    const end = await page.next();
+    if (!end.done) throw new Error("Expected a cursor while the peer is busy");
+    expect(raw.body.request).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+
+    release.resolve(await graffitiToCBOR({ ...first, channels: [] }));
+    const resumed = graffiti.continueDiscover(end.value.cursor, session);
+    for (const object of [first, second]) expect((await resumed.next()).value).toEqual({ object, tombstone: true });
+    expect((await resumed.next()).done).toBe(true);
+    expect(raw.body.request).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); release.resolve(new Uint8Array()); await page.return({ cursor: "" }); }
 });
 
 test("activating a second channel cannot replay a post skipped by a storage-only cursor", async () => {
@@ -989,29 +992,24 @@ test("public cache eviction cannot hide a retained private post from fresh disco
   expect(hits).toEqual([{ object }]);
 });
 
-test("a deferred private read stays ahead of new public notices", async () => {
+test("a slow public peer cannot hold up a private deletion or start duplicate reads", async () => {
   const { graffiti, raw, session, peer, cursor } = await setup();
   const post = { actor: peer.actor, channels: ["game"], value: {} };
-  async function notify(url: string, recipient: string | null = null) {
-    const object = { ...post, url, ...(recipient && { allowed: [recipient] }) };
-    await raw.receive({ actor: peer.actor, url, size: await graffiti.sizeOf(object), tombstone: true }, recipient);
-  }
-  raw.body.request.mockImplementation(async ({ url, recipient }) => {
-    // Each page has time for one body request.
-    await new Promise(resolve => setTimeout(resolve, 75));
-    if (url === "test:first") await notify("test:private", session.actor);
-    return graffitiToCBOR({ ...post, url, channels: [], ...(recipient && { allowed: [recipient] }) });
-  });
-  await notify("test:first");
-  const page = graffiti.continueDiscover(cursor, session);
-  expect((await page.next()).value).toMatchObject({ object: { url: "test:first" } });
-  const end = await page.next();
-  if (!end.done) throw new Error("Expected a deferred body");
-  await notify("test:public");
-  const next = graffiti.continueDiscover(end.value.cursor, session);
+  const shared = { ...post, url: "test:public" };
+  const secret = { ...post, url: "test:private", allowed: [session.actor] };
+  const release = Promise.withResolvers<Uint8Array>();
+  raw.body.request.mockImplementation(({ recipient }) =>
+    recipient ? graffitiToCBOR({ ...secret, channels: [] }) : release.promise);
+  await raw.receive({ actor: peer.actor, url: shared.url, size: await graffiti.sizeOf(shared), tombstone: true });
+  await raw.receive({ actor: peer.actor, url: secret.url, size: await graffiti.sizeOf(secret), tombstone: true }, session.actor);
   try {
-    expect((await next.next()).value).toMatchObject({ tombstone: true, object: { url: "test:private" } });
-  } finally { await next.return({ cursor: "" }); }
+    const pages = [graffiti.continueDiscover(cursor, session), graffiti.continueDiscover(cursor, session)];
+    for (const result of await Promise.all(pages.map(page => page.next()))) {
+      expect(result.value).toEqual({ object: secret, tombstone: true });
+    }
+    for (const page of pages) expect((await page.next()).done).toBe(true);
+    expect(raw.body.request).toHaveBeenCalledTimes(2);
+  } finally { release.resolve(new Uint8Array()); }
 });
 
 test("a higher limit expires a storage cursor if another caller already activated the channel", async () => {

@@ -29,12 +29,14 @@ const LIVE_WINDOW = 5000;
 const STORAGE_POLL_INTERVAL = 20_000;
 const MAX_LIVE_ENTRIES = 1024;
 type Entry = Change<GraffitiObjectBase | Notice> & {
+  view: View;
   sequence: number;
   received: number;
 };
 type Subscription = { finished: number; pending: number; limits: number[]; lastLimit: number; room?: Channel };
 type View = {
   entries: Map<string, Entry>;
+  requests: Map<Entry, { channels: string[]; maxSize: number }>;
   // A cursor older than this has lost changes from the bounded live window.
   expiredThrough: number;
   changed: ReturnType<typeof Promise.withResolvers<void>>;
@@ -47,7 +49,6 @@ type Cursor = {
   schema: JSONSchema;
   actor: string | null;
   sequence: number;
-  pending?: number[];
   storage: string;
   storageRead: number;
   expires?: number;
@@ -131,9 +132,11 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     const publicEntry = publicView?.entries.get(objectUrl);
     const entry = own ?? (publicEntry?.object.actor !== session?.actor ? publicEntry : undefined);
     if (entry) {
-      const object = entry.tombstone ? null : await this.readEntry(entry, [], session?.actor, maxSize ?? Infinity);
-      if (object === null) throw new GraffitiErrorNotFound("Object not found");
-      if (object) {
+      const body = entry.tombstone ? null : await this.body(entry, [], maxSize ?? Infinity);
+      if (body === null) throw new GraffitiErrorNotFound("Object not found");
+      if (body) {
+        const object = maskGraffitiObject(body, [], session?.actor);
+        if (!await fitsMaxSize(object, maxSize ?? Infinity)) throw new GraffitiErrorNotFound("Object not found");
         const validate = await compileGraffitiObjectSchema(schema);
         if (!validate(object)) throw new GraffitiErrorSchemaMismatch("Object does not match the supplied schema");
         return structuredClone(object);
@@ -247,7 +250,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   private getView(actor: string | null) {
     let view = this.views.get(actor);
     if (!view) {
-      view = { entries: new Map(), expiredThrough: 0, changed: Promise.withResolvers<void>() };
+      view = { entries: new Map(), requests: new Map(), expiredThrough: 0, changed: Promise.withResolvers<void>() };
       this.views.set(actor, view);
     }
     // Every instance retains the public view separately from its session views.
@@ -321,7 +324,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     view.entries.delete(object.url);
     view.entries.set(object.url, {
       object: { ...source, channels }, tombstone,
-      sequence: ++this.sequence,
+      view, sequence: ++this.sequence,
       received: Date.now(),
     });
     this.trim(view);
@@ -331,16 +334,30 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     }
   }
 
-  // null means over the limit. An unavailable peer leaves the read to storage.
-  private async readEntry(entry: Entry, channels: string[], actor: string | undefined, maxSize: number) {
-    if ("read" in entry.object) {
-      const notice = entry.object;
-      const object = await notice.read(channels, maxSize, entry.tombstone);
-      if (!object) return object;
-      entry.object = object.actor === actor ? object : { ...object, channels: notice.channels };
+  // Completed requests enter discovery just like a full change from the peer.
+  private async body(entry: Entry, channels: string[], maxSize: number) {
+    const { view, object, tombstone } = entry;
+    if (!("read" in object)) return object;
+    const body = await object.read(channels, maxSize, tombstone);
+    if (body && view.entries.get(object.url) === entry && entry.received > Date.now() - LIVE_WINDOW) {
+      this.remember(view, { object: body, tombstone });
     }
-    const object = maskGraffitiObject(entry.object, channels, actor);
-    return await fitsMaxSize(object, maxSize) ? object : null;
+    return body;
+  }
+
+  // One reader per view. The first request drains the map in insertion order,
+  // including any notices added while a peer was responding.
+  private async request(entry: Entry, channels: string[], maxSize: number) {
+    const { entries, requests } = entry.view;
+    if (requests.has(entry) || requests.size >= MAX_LIVE_ENTRIES) return;
+    requests.set(entry, { channels, maxSize });
+    if (requests.size > 1) return;
+    for (const [next, options] of requests) {
+      if (entries.get(next.object.url) === next && next.received > Date.now() - LIVE_WINDOW) {
+        await this.body(next, options.channels, options.maxSize).catch(this.report);
+      }
+      requests.delete(next);
+    }
   }
 
   private send(change: Change) {
@@ -371,8 +388,6 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           typeof parsed.storage !== "string" ||
           !Number.isFinite(parsed.storageRead) ||
           !Number.isSafeInteger(parsed.sequence) ||
-          (parsed.pending !== undefined && (!Array.isArray(parsed.pending) ||
-            parsed.pending.length > MAX_LIVE_ENTRIES || !parsed.pending.every(Number.isSafeInteger))) ||
           (parsed.expires !== undefined && !Number.isFinite(parsed.expires)) ||
           ((parsed.expires !== undefined || parsed.maxSize !== undefined) && !validLimit(parsed.maxSize))) {
         throw new Error();
@@ -424,20 +439,6 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
       return false;
     };
     const current = (url: string) => view?.entries.get(url) ?? publicView?.entries.get(url);
-    const liveResult = (entry: Entry, object: GraffitiObjectBase | null | undefined) => {
-      // A deletion can overtake a slow body request.
-      if (!object || current(object.url) !== entry || !validate(object) || alreadySeen(object, !!entry.tombstone)) return;
-      return { object: structuredClone(object), ...(entry.tombstone && { tombstone: true as const }) };
-    };
-    // Only one peer body request per page at a time. Neither storage nor
-    // complete live updates should wait for a missing body.
-    // Reserve deferred reads in cursor order before scanning the public and
-    // private views. Filling a slot preserves its place ahead of new work.
-    const notices = new Map<number, { entry: Entry; matched: string[] } | undefined>();
-    for (const id of cursor?.pending ?? []) notices.set(id, undefined);
-    let resuming = notices.size > 0;
-    let fetching = false;
-    let ready: { entry: Entry; object: GraffitiObjectBase } | undefined;
     let storageReady = false;
     const readStorage = () => {
       // During storage backoff, finish a paced live page with the same storage
@@ -482,44 +483,22 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           delete subscribed.error;
           yield { error, origin: "graffiti:realtime" };
         }
-        if (ready) {
-          const result = liveResult(ready.entry, ready.object);
-          ready = undefined;
-          if (result) yield result;
-        }
-        const live = (sequence < through || resuming) && schema !== false
+        const live = sequence < through && schema !== false
           ? this.visibleEntries(view, publicView, options.session?.actor) : [];
         for (const entry of live) {
-          if (entry.sequence > through) continue;
-          if (entry.sequence <= sequence && !(resuming && notices.has(entry.sequence))) continue;
+          if (entry.sequence <= sequence || entry.sequence > through) continue;
           const matched = entry.object.channels.filter(channel => channels.includes(channel));
           if (!matched.length) continue;
           if ("read" in entry.object) {
-            if (maxSize !== Infinity && entry.object.sizeFor(matched) > maxSize) continue;
-            notices.set(entry.sequence, { entry, matched });
-            if (notices.size > MAX_LIVE_ENTRIES) throw new GraffitiErrorCursorExpired("Too many pending bodies; restart discovery");
+            if (maxSize === Infinity || entry.object.sizeFor(matched) <= maxSize) void this.request(entry, matched, maxSize);
             continue;
           }
-          if (resuming) notices.delete(entry.sequence);
-          const result = liveResult(entry, await this.readEntry(entry, matched, options.session?.actor, maxSize));
-          if (result) yield result;
+          const object = maskGraffitiObject(entry.object, matched, options.session?.actor);
+          if (!await fitsMaxSize(object, maxSize) || current(object.url) !== entry ||
+              !validate(object) || alreadySeen(object, !!entry.tombstone)) continue;
+          yield { object: structuredClone(object), ...(entry.tombstone && { tombstone: true as const }) };
         }
-        resuming = false;
         sequence = through;
-        while (view && !storageReady && !fetching && !ready && notices.size) {
-          const [id, notice] = notices.entries().next().value!;
-          notices.delete(id);
-          if (!notice) continue;
-          const { entry, matched } = notice;
-          if (current(entry.object.url) !== entry) continue;
-          fetching = true;
-          void this.readEntry(entry, matched, options.session?.actor, maxSize).then(object => {
-            if (object) ready = { entry, object };
-          }).catch(this.report).finally(() => {
-            fetching = false;
-            this.wake(view);
-          });
-        }
         // Keep receiving live changes while a finite storage page is in flight.
         // One completion callback per storage request. Repeated Promise.race
         // would retain a callback for every frame until that request finishes.
@@ -529,10 +508,6 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
         }
         const result = await next;
         if (result.done) {
-          if (changed && (fetching || ready)) {
-            await changed;
-            continue;
-          }
           return { cursor: JSON.stringify({
             realtime: 1,
             instance: this.instance,
@@ -540,8 +515,6 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
             schema,
             actor: options.session?.actor ?? null,
             sequence: view ? sequence : startSequence,
-            // Resume only the unstarted reads, without replaying newer frames.
-            pending: notices.size ? [...notices.keys()] : undefined,
             storage: result.value.cursor,
             storageRead,
             maxSize: maxSize === Infinity ? null : maxSize,
