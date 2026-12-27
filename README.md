@@ -19,7 +19,7 @@ The heart of Graffiti is its [API](./api/), which defines the methods that can b
 "Above" the API, this monorepo provides three kinds of tools to make it easier to build apps:
 - [Wrappers](./wrappers/) add layers of functionality to an existing Graffiti implementation, such as [runtime type-checking](./wrappers/runtime-types/), [inter-app synchronization](./wrappers/synchronize/) and [adaptive realtime peer-to-peer delivery](./wrappers/realtime/).
 - [Plugins](./plugins/) integrate Graffiti with frontend frameworks. Currently [Vue](./plugins/vue/) is supported, with React and Solid.js planned.
-- [Helpers](./helpers/) make common uses of the Graffiti API easier, such as [posting and displaying files](./helpers/files/).
+- [Helpers](./helpers/) make common uses of the Graffiti API easier, such as [posting and displaying files](./helpers/files/) or [streaming live audio and video](./helpers/streams/).
 
 The repository also contains three relatively simple example apps that demonstrate how the API could be used to create apps like [Twitter](./examples/glitter/), [Messenger](./examples/parallax/), and [Wikipedia](./examples/wikiffiti/).
 
@@ -32,9 +32,9 @@ The repository also contains three relatively simple example apps that demonstra
                 ▼             │             ▼
     ┌───────────────────────┐ │ ┌───────────────────────┐
     │   Framework Plugins   │ │ │        Helpers        │
-    │  ┌─────────────┐ ┌─┐  │ │ │  ┌─────────────┐ ┌─┐  │
-    │  │     Vue     │ │…│  │ │ │  │    Files    │ │…│  │
-    │  └─────────────┘ └─┘  │ │ │  └─────────────┘ └─┘  │
+    │  ┌─────────────┐ ┌─┐  │ │ │ ┌─────┐ ┌───────┐ ┌─┐ │
+    │  │     Vue     │ │…│  │ │ │ │Files│ │Streams│ │…│ │
+    │  └─────────────┘ └─┘  │ │ │ └─────┘ └───────┘ └─┘ │
     └───────────┬───────────┘ │ └───────────┬───────────┘
                 ▼             ▼             ▼
           ┌───────────────────────────────────────┐
