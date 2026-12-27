@@ -21,13 +21,14 @@ export type Change<T = GraffitiObjectBase> = { object: T; tombstone?: true };
 type Metadata = { url: string; actor: string; size: number; tombstone?: true };
 type Message = (Change | Metadata) & { recipient: string | null };
 export type Notice = Pick<GraffitiObjectBase, "url" | "actor" | "channels"> & {
+  sizeFor: (channels: string[]) => number;
   read: (channels: string[], maxSize: number, tombstone?: true) => Promise<GraffitiObjectBase | null | undefined>;
 };
 type Subscription = { proofs: string[]; maxSize: number | null };
 type BodyRequest = Omit<Metadata, "size"> & { recipient: string | null };
 type Packet = { object: GraffitiObjectBase; size: Promise<number>; body?: Promise<Uint8Array>; notice?: Uint8Array };
 
-function validLimit(limit: unknown): limit is number | null {
+export function validLimit(limit: unknown): limit is number | null {
   return limit === null || (typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0);
 }
 export interface GraffitiRealtimeOptions {
@@ -128,7 +129,7 @@ export class Channel {
             recipient === actor ? size : size - channelBytes + encode(channels).length;
           let pending: Promise<GraffitiObjectBase | undefined> | undefined;
           const notice: Notice = {
-            url, actor, channels: [channel],
+            url, actor, channels: [channel], sizeFor,
             read: async (channels, limit, deleted) => {
               if (limit !== Infinity && sizeFor(channels) > limit) return null;
               const request = { url, actor, recipient, ...(deleted ? { tombstone: deleted } : {}) };
@@ -287,7 +288,7 @@ export class Channel {
     this.onChange({ ...change, object: maskGraffitiObject(change.object, [this.channel], recipient) }, recipient);
   }
 
-  private async deliver(change: Change, peerId: string, peer: Peer, messages: Map<string | null, Packet>) {
+  private async deliver(change: Change, peerId: string, peer: Peer, messages: Map<string | null, Packet>, noticeOnly: boolean) {
     if (peer.sending || peer.maxSize === undefined) return;
     peer.sending = true;
     try {
@@ -304,7 +305,7 @@ export class Channel {
         }
         const size = await packet.size;
         let bytes: Uint8Array | undefined;
-        if (size <= peer.maxSize) {
+        if (!noticeOnly && size <= peer.maxSize) {
           bytes = await (packet.body ??= graffitiToCBOR({ ...change, object: packet.object, recipient }));
         }
         if (!bytes || size > peer.maxSize) {
@@ -324,7 +325,7 @@ export class Channel {
     }
   }
 
-  send(change: Change) {
+  send(change: Change, noticeOnly = false) {
     if (this.closed) return;
     // The backend already authenticated this write. Deliver its author view
     // locally even while the proof needed by remote peers is still publishing.
@@ -332,7 +333,7 @@ export class Channel {
     for (const recipient of this.recipients(change, actors)) this.receive(change, recipient);
     // Peers with the same recipient view can share one encoded packet.
     const messages = new Map<string | null, Packet>();
-    for (const [id, peer] of this.peers) void this.deliver(change, id, peer, messages);
+    for (const [id, peer] of this.peers) void this.deliver(change, id, peer, messages, noticeOnly);
   }
 
   async close() {
