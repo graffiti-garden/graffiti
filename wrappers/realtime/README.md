@@ -45,7 +45,7 @@ try {
 
 ## Adaptive Switching to Peer-to-Peer
 
-A `post`, `delete`, or `discover` opens a peer room if another operation on the same channel is still running or finished within the last second. A one-off or infrequent operation uses the underlying implementation. The wrapper usually returns to storage-only mode after 5 seconds of inactivity.
+A `post`, `delete`, or `discover` opens a peer room if another operation on the same channel is still running or finished within the last second. A one-off or infrequent operation uses the underlying implementation. The wrapper returns to storage-only mode after 5 seconds of inactivity. A deletion keeps a room open only if the wrapper already knows the object's channels.
 
 In realtime mode, a fresh `discover` still queries storage but subsequent `continueDiscover` calls only reach into persistent storage every 20 seconds, even when other peers aren't present. This vastly reduces load on the storage servers during continuous polling.
 

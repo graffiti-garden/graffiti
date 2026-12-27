@@ -36,7 +36,7 @@ type Entry = Change<GraffitiObjectBase | Notice> & {
 type Subscription = { finished: number; pending: number; limits: number[]; lastLimit: number; room?: Channel };
 type View = {
   entries: Map<string, Entry>;
-  requests: Map<Entry, { channels: string[]; maxSize: number }>;
+  requests: WeakMap<object, Map<Entry, { channels: string[]; maxSize: number }>>;
   // A cursor older than this has lost changes from the bounded live window.
   expiredThrough: number;
   changed: ReturnType<typeof Promise.withResolvers<void>>;
@@ -68,7 +68,6 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   private views = new Map<string | null, View>();
   private connections = new Map<string, Subscription>();
   private storageDeletions = new Map<string, { actor: string; expires: number }>();
-  private unknownDeletes = 0;
   private sequence = 0;
   private instance = crypto.randomUUID();
   private closed = false;
@@ -106,15 +105,13 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     const cached = this.localBody(session.actor, unpackObjectUrl(url));
     const activity = cached?.actor === session.actor
       ? this.subscribe(cached.channels, { session }, started) : undefined;
-    if (!activity) this.unknownDeletes++;
     try {
       const object = await this.graffiti.delete(url, session);
       if (!activity) this.subscribe(object.channels, { session }, started)?.finish();
       this.send({ object, tombstone: true });
       return object;
     } finally {
-      if (activity) activity.finish();
-      else this.unknownDeletes--;
+      activity?.finish();
     }
   };
 
@@ -250,7 +247,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   private getView(actor: string | null) {
     let view = this.views.get(actor);
     if (!view) {
-      view = { entries: new Map(), requests: new Map(), expiredThrough: 0, changed: Promise.withResolvers<void>() };
+      view = { entries: new Map(), requests: new WeakMap(), expiredThrough: 0, changed: Promise.withResolvers<void>() };
       this.views.set(actor, view);
     }
     // Every instance retains the public view separately from its session views.
@@ -264,12 +261,9 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
       if (deletion.expires > now) break;
       this.storageDeletions.delete(url);
     }
-    // A URL alone doesn't identify a room. Allow one extra live window for
-    // storage to return its channels, even if more unknown deletes keep coming.
-    const allowance = this.unknownDeletes ? LIVE_WINDOW : 0;
     for (const [channel, subscription] of this.connections) {
       const idle = subscription.room ? LIVE_WINDOW : ACTIVE_INTERVAL;
-      if (subscription.pending || now - subscription.finished <= idle + allowance) continue;
+      if (subscription.pending || now - subscription.finished <= idle) continue;
       this.connections.delete(channel);
       void subscription.room?.close().catch(console.error);
     }
@@ -345,15 +339,21 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     return body;
   }
 
-  // One reader per view. The first request drains the map in insertion order,
-  // including any notices added while a peer was responding.
+  // A slow peer must not consume another peer's whole live window.
+  // The first request drains this peer's queue in insertion order.
   private async request(entry: Entry, channels: string[], maxSize: number) {
-    const { entries, requests } = entry.view;
+    const { object, view } = entry;
+    if (!("read" in object) || (maxSize !== Infinity && object.sizeFor(channels) > maxSize)) return;
+    let requests = view.requests.get(object.peer);
+    if (!requests) {
+      requests = new Map();
+      view.requests.set(object.peer, requests);
+    }
     if (requests.has(entry) || requests.size >= MAX_LIVE_ENTRIES) return;
     requests.set(entry, { channels, maxSize });
     if (requests.size > 1) return;
     for (const [next, options] of requests) {
-      if (entries.get(next.object.url) === next && next.received > Date.now() - LIVE_WINDOW) {
+      if (view.entries.get(next.object.url) === next && next.received > Date.now() - LIVE_WINDOW) {
         await this.body(next, options.channels, options.maxSize).catch(this.report);
       }
       requests.delete(next);
@@ -490,7 +490,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           const matched = entry.object.channels.filter(channel => channels.includes(channel));
           if (!matched.length) continue;
           if ("read" in entry.object) {
-            if (maxSize === Infinity || entry.object.sizeFor(matched) <= maxSize) void this.request(entry, matched, maxSize);
+            void this.request(entry, matched, maxSize);
             continue;
           }
           const object = maskGraffitiObject(entry.object, matched, options.session?.actor);

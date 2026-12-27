@@ -523,7 +523,7 @@ test.each(["post", "delete"])("sequential slow %s calls use the gap after comple
   expect(factory).toHaveBeenCalledOnce();
 });
 
-test.each(["post", "delete"])("overlapping %s calls retain activity until both complete", async kind => {
+test.each(["post", "delete"])("overlapping %s calls retain only known channels", async kind => {
   const { graffiti, local, session } = await setup(false);
   const first = await local.post({ value: {}, channels: ["writes"] }, session);
   const second = await local.post({ value: {}, channels: ["writes"] }, session);
@@ -546,12 +546,14 @@ test.each(["post", "delete"])("overlapping %s calls retain activity until both c
     now += 6000;
     for await (const _ of graffiti.discover(["other"], {}, session)) {}
   } finally { release.resolve(); await pending; }
-  expect(factory).toHaveBeenCalledOnce();
+  // The first delete started with only a URL. The second operation's
+  // channel was already idle by the time storage identified the first.
+  expect(factory).toHaveBeenCalledTimes(kind === "post" ? 1 : 0);
 });
 
-test.each(["post", "delete"])("a room stays open during a slow %s and expires after completion", async kind => {
+test.each(["post", "delete"])("a known room stays open during a slow %s and expires after completion", async kind => {
   const { graffiti, local, raw, session } = await setup();
-  const object = await local.post({ value: {}, channels: ["game"] }, session);
+  const object = await graffiti.post({ value: {}, channels: ["game"] }, session);
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
   const started = Promise.withResolvers<void>();
@@ -571,7 +573,7 @@ test.each(["post", "delete"])("a room stays open during a slow %s and expires af
   expect(raw.leave).toHaveBeenCalledOnce();
 });
 
-test.each([true, false])("an unrelated slow delete cannot retain an idle room indefinitely (cached: %s)", async cached => {
+test.each([true, false])("an unrelated slow delete does not extend an idle room's lifetime (cached: %s)", async cached => {
   const { graffiti, local, raw, session } = await setup();
   if (cached) {
     factory.mockReturnValueOnce(transport());
@@ -586,7 +588,7 @@ test.each([true, false])("an unrelated slow delete cannot retain an idle room in
   });
   const pending = graffiti.delete(object.url, session);
   try {
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() + (cached ? 6000 : 11_000));
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6000);
     await graffiti.discover(["idle-check"], {}).next();
     expect(raw.leave).toHaveBeenCalledOnce();
   } finally { release.resolve(); await pending; }
@@ -1025,4 +1027,33 @@ test("a higher limit expires a storage cursor if another caller already activate
   await raw.receive({ object });
   const next = graffiti.continueDiscover(skipped.value.cursor, session);
   await expect(next.next()).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
+});
+
+test("a stalled public body request does not block a different room's peer", async () => {
+  const { graffiti, local, session, cursor, raw, binding, peer } = await setup();
+  const second = transport();
+  factory.mockReturnValueOnce(second);
+  const chat = await graffiti.discover(["chat"], {}, session).next();
+  if (!chat.done) throw new Error("Expected an empty room");
+  const active = await graffiti.continueDiscover(chat.value.cursor, session).next();
+  if (!active.done) throw new Error("Expected an empty page");
+  const carol = { actor: "did:example:carol" };
+  const proof = await local.post({ channels: [], value: { ...binding.value, channel: "chat" } }, carol);
+  second.bindings = [proof.url];
+  await second.connect();
+
+  const slow = { actor: peer.actor, url: "test:game", channels: ["game"], value: {} };
+  const fast = { actor: carol.actor, url: "test:chat", channels: ["chat"], value: {} };
+  const release = Promise.withResolvers<null>();
+  raw.body.request.mockReturnValue(release.promise);
+  second.body.request.mockResolvedValue(await graffitiToCBOR({ ...fast, channels: [] }));
+  await raw.receive({ actor: slow.actor, url: slow.url, tombstone: true, size: await graffiti.sizeOf(slow) });
+  await second.receive({ actor: fast.actor, url: fast.url, tombstone: true, size: await graffiti.sizeOf(fast) });
+  try {
+    expect((await graffiti.continueDiscover(cursor, session).next()).done).toBe(true);
+    expect(raw.body.request).toHaveBeenCalledOnce();
+    const page = graffiti.continueDiscover(active.value.cursor, session);
+    expect((await page.next()).value).toEqual({ object: fast, tombstone: true });
+    expect((await page.next()).done).toBe(true);
+  } finally { release.resolve(null); }
 });

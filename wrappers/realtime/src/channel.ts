@@ -21,6 +21,7 @@ export type Change<T = GraffitiObjectBase> = { object: T; tombstone?: true };
 type Metadata = { url: string; actor: string; size: number; tombstone?: true };
 type Message = (Change | Metadata) & { recipient: string | null };
 export type Notice = Pick<GraffitiObjectBase, "url" | "actor" | "channels"> & {
+  peer: object;
   sizeFor: (channels: string[]) => number;
   read: (channels: string[], maxSize: number, tombstone?: true) => Promise<GraffitiObjectBase | null | undefined>;
 };
@@ -129,7 +130,7 @@ export class Channel {
             recipient === actor ? size : size - channelBytes + encode(channels).length;
           let pending: Promise<GraffitiObjectBase | undefined> | undefined;
           const notice: Notice = {
-            url, actor, channels: [channel], sizeFor,
+            url, actor, channels: [channel], peer, sizeFor,
             read: async (channels, limit, deleted) => {
               if (limit !== Infinity && sizeFor(channels) > limit) return null;
               const request = { url, actor, recipient, ...(deleted ? { tombstone: deleted } : {}) };
