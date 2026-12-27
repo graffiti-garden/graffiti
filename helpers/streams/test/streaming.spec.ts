@@ -28,7 +28,7 @@ function stopAfterTest<T extends { stop(): Promise<void> }>(handle: T) {
 }
 
 function publish(graffiti: Graffiti, stream: MediaStream, channel: string) {
-  return stopAfterTest(postStream(graffiti, stream, { channels: [channel], value: {} }, alice));
+  return stopAfterTest(postStream(graffiti, stream, { channels: [channel] }, alice));
 }
 
 async function input(video = false) {
@@ -157,6 +157,7 @@ test("one query starts only matching players, once per publication, with inferre
   );
   const a = post("Screen"), b = post("Screen");
   post("Camera");
+  publish(graffiti, capture, channel); // No metadata, so the required label cannot match.
   post("Screen", bob);
   const reads = spy(graffiti, "discover");
   const started = new Map<string, MediaStream>();
@@ -189,7 +190,7 @@ test("one query starts only matching players, once per publication, with inferre
 test("private streams require an allowed session, including at late join", async () => {
   const graffiti = local(), channel = crypto.randomUUID(), capture = await input();
   const privatePost = stopAfterTest(postStream(graffiti, capture, {
-    channels: [channel], allowed: [bob.actor], value: { label: "private" },
+    channels: [channel], allowed: [bob.actor],
   }, alice));
   const publicStreams = closeAfterTest(discoverStreams(graffiti, [channel], {}, null));
   const first = next(publicStreams);
@@ -222,7 +223,7 @@ test("an unsupported video source reports one error while another source plays a
 test("partial native audio fails explicitly and video-only playback still works", async () => {
   const graffiti = local(), channel = crypto.randomUUID(), capture = await input(true);
   vi.stubGlobal("AudioDecoder", undefined);
-  const mic = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
+  const mic = postStream(graffiti, capture, { channels: [channel] }, alice);
   await expect(mic.done).rejects.toThrow("native audio WebCodecs");
   publish(graffiti, new MediaStream(capture.getVideoTracks()), channel);
   const { stream } = await firstStream(graffiti, channel);
@@ -409,7 +410,7 @@ test("one stalled deletion does not hold up cleanup of later frames", async () =
     if (++calls === 1) await gate.promise;
     const result = await remove(...args); deleted++; return result;
   });
-  const publication = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
+  const publication = postStream(graffiti, capture, { channels: [channel] }, alice);
   try {
     await vi.waitFor(() => expect(deleted).toBeGreaterThan(20), { timeout: 2000 });
   } finally {
@@ -421,7 +422,7 @@ test("one stalled deletion does not hold up cleanup of later frames", async () =
 test("stop works immediately during setup and leaves the caller's tracks live", async () => {
   const graffiti = local(), capture = await input(), channel = crypto.randomUUID();
   const post = spy(graffiti, "post");
-  const publication = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
+  const publication = postStream(graffiti, capture, { channels: [channel] }, alice);
   const stopping = publication.stop();
   await Promise.all([stopping, publication.stop(), publication.done]);
   expect(post).not.toHaveBeenCalled();
@@ -430,11 +431,11 @@ test("stop works immediately during setup and leaves the caller's tracks live", 
 
 test("done reports setup and publishing failures, including a storage AbortError", async () => {
   const graffiti = local(), capture = await input(), channel = crypto.randomUUID();
-  const invalid = postStream(graffiti, new MediaStream(), { channels: [channel], value: {} }, alice);
+  const invalid = postStream(graffiti, new MediaStream(), { channels: [channel] }, alice);
   await expect(invalid.done).rejects.toThrow("no live audio or video tracks");
   const failure = new DOMException("Storage unavailable", "AbortError");
   spy(graffiti, "post").mockRejectedValue(failure);
-  const publication = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
+  const publication = postStream(graffiti, capture, { channels: [channel] }, alice);
   await expect(publication.done).rejects.toBe(failure);
   expect(capture.getTracks().every(track => track.readyState === "live")).toBe(true);
   expect(await remaining(graffiti, channel)).toEqual([]);
@@ -445,7 +446,7 @@ test("unsupported video encoding rejects done before posting", async () => {
   const video = new MediaStream(capture.getVideoTracks());
   const post = spy(graffiti, "post");
   vi.spyOn(VideoEncoder, "isConfigSupported").mockResolvedValue({ supported: false });
-  const publication = postStream(graffiti, video, { channels: ["unsupported"], value: {} }, alice);
+  const publication = postStream(graffiti, video, { channels: ["unsupported"] }, alice);
   await expect(publication.done).rejects.toThrow();
   expect(post).not.toHaveBeenCalled();
   expect(video.active).toBe(true);
@@ -463,7 +464,7 @@ test("an already-ended input fails setup and ending a video-only input closes th
   await publication.done;
   expect(posting).toHaveBeenCalledTimes(attempts);
   expect(await remaining(graffiti, channel)).toEqual([]);
-  const ended = postStream(graffiti, stream, { channels: [channel], value: {} }, alice);
+  const ended = postStream(graffiti, stream, { channels: [channel] }, alice);
   await expect(ended.done).rejects.toThrow("no live audio or video tracks");
 }, 7500);
 
@@ -492,7 +493,7 @@ test.each([true, false])("stop waits for an in-flight post and reports its outco
     if (fails) throw failure;
     return write<{}>(...args);
   });
-  const publication = postStream(graffiti, capture, { channels: [channel], value: {} }, alice);
+  const publication = postStream(graffiti, capture, { channels: [channel] }, alice);
   try {
     await started.promise;
     const stopping = publication.stop();
@@ -530,7 +531,7 @@ test("a late delete error rejects both stop and done", async () => {
     await remove(...args);
     throw failure;
   });
-  const post = postStream(graffiti, await input(), { channels: [crypto.randomUUID()], value: {} }, alice);
+  const post = postStream(graffiti, await input(), { channels: [crypto.randomUUID()] }, alice);
   await entered.promise;
   const stopped = post.stop();
   release.resolve();

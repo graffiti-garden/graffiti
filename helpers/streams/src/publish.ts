@@ -7,6 +7,11 @@ import { Signal } from "@moq/signals";
 import { Lifetime, lifetimeMs, ms, name, requireAudio } from "./common.js";
 import { format, streamId, type Header } from "./schema.js";
 
+// Metadata can be omitted when the caller's schema accepts an empty value.
+type StreamPost<T extends GraffitiPostObject<{}>> =
+  | T
+  | ({} extends T["value"] ? Pick<T, "channels" | "allowed"> & { value?: T["value"] } : never);
+
 export interface PostedStream {
   /** Stable across frames, including when an actor publishes several streams. */
   id: string;
@@ -21,7 +26,7 @@ export interface PostedStream {
  * selected track ends the publication. The caller still owns the input.
  */
 export function postStream<Schema extends JSONSchema = {}>(
-  graffiti: Graffiti, input: MediaStream, object: GraffitiPostObject<Schema>, session: GraffitiSession,
+  graffiti: Graffiti, input: MediaStream, object: StreamPost<GraffitiPostObject<Schema>>, session: GraffitiSession,
 ): PostedStream {
   const id = crypto.randomUUID();
   const life = new Lifetime();
@@ -32,7 +37,7 @@ export function postStream<Schema extends JSONSchema = {}>(
   return { id: streamId(session.actor, id), done, stop: () => { life.close(); return done; } };
 
   async function publish() {
-    const { channels, allowed, value } = cloneGraffitiData(object);
+    const { channels, allowed, value = {} } = cloneGraffitiData(object);
     if ("moq" in value) throw new TypeError("value.moq is reserved for stream data");
     const audio = input.getAudioTracks().find(track => track.readyState === "live");
     const video = input.getVideoTracks().find(track => track.readyState === "live");

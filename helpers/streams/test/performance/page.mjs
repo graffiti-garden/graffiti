@@ -187,7 +187,7 @@ globalThis.lab = {
       }, 1000 / 15);
       input.addTrack(canvas.captureStream(15).getVideoTracks()[0]);
     }
-    publishing = postStream(graffiti, input, { channels: [channel], value: {} }, session);
+    publishing = postStream(graffiti, input, { channels: [channel] }, session);
     void publishing.done.catch(error => samples.errors.push(String(error)));
     return publishing.id;
   },
