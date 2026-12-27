@@ -2,13 +2,18 @@ import { GraffitiErrorNotFound, GraffitiErrorSchemaMismatch } from "@graffiti-ga
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { expect, test, vi } from "vitest";
 import {
-  postFile, getFile, sizeOfFile, defineGraffitiFile, isMediaAcceptable,
-  GraffitiErrorNotAcceptable, type GraffitiFile,
+  defineGraffitiFile, getFile, GraffitiErrorNotAcceptable, type GraffitiFile,
 } from "../src/index.js";
 
 const graffiti = new GraffitiLocal({ pouchDBOptions: { name: crypto.randomUUID() } });
 const alice = { actor: "did:example:alice" };
 const bob = { actor: "did:example:bob" };
+
+async function fileUrl(file: Blob, allowed?: string[]) {
+  const object = { value: { file, type: file.type }, channels: [], allowed };
+  const { url } = await graffiti.post(object, alice);
+  return url;
+}
 
 async function expectFile(result: GraffitiFile, original: Blob, allowed?: string[]) {
   expect(await result.file.arrayBuffer()).toEqual(await original.arrayBuffer());
@@ -17,26 +22,24 @@ async function expectFile(result: GraffitiFile, original: Blob, allowed?: string
   expect(result.allowed).toEqual(allowed);
 }
 
-test("post, read and delete a public Blob", async () => {
+test("read a public file with additional metadata", async () => {
   const file = new Blob(["hello"], { type: "text/plain" });
-  const url = await postFile(graffiti, { file }, alice);
-  expect(URL.canParse(url)).toBe(true);
+  const { url } = await graffiti.post({
+    value: { file, type: file.type, title: "Greeting" },
+    channels: [],
+  }, alice);
   await expectFile(await getFile(graffiti, url), file);
   await graffiti.delete(url, alice);
   await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorNotFound);
 });
 
-test("rejects malformed file URLs, allowed actors and session actors", async () => {
-  const invalid = "not a URL";
-  const file = new Blob();
-  await expect(getFile(graffiti, invalid)).rejects.toThrow();
-  await expect(postFile(graffiti, { file, allowed: [invalid] }, alice)).rejects.toThrow();
-  await expect(postFile(graffiti, { file }, { actor: invalid })).rejects.toThrow();
+test("rejects malformed file URLs", async () => {
+  await expect(getFile(graffiti, "not a URL")).rejects.toThrow();
 });
 
 test("only the owner can read a file with an empty allowed list", async () => {
   const file = new Blob(["personal"], { type: "text/plain" });
-  const url = await postFile(graffiti, { file, allowed: [] }, alice);
+  const url = await fileUrl(file, []);
   await expectFile(await getFile(graffiti, url, [], { session: alice }), file, []);
   await expect(getFile(graffiti, url, [], { session: bob })).rejects.toThrow(GraffitiErrorNotFound);
   await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorNotFound);
@@ -45,7 +48,7 @@ test("only the owner can read a file with an empty allowed list", async () => {
 test("allowed readers see the file and only their own entry in the allowed list", async () => {
   const file = new Blob(["private"], { type: "text/plain" });
   const allowed = [bob.actor, "did:example:carol"];
-  const url = await postFile(graffiti, { file, allowed }, alice);
+  const url = await fileUrl(file, allowed);
   await expectFile(await getFile(graffiti, url, [], { session: alice }), file, allowed);
   await expectFile(await getFile(graffiti, url, [], { session: bob }), file, [bob.actor]);
   await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorNotFound);
@@ -53,7 +56,7 @@ test("allowed readers see the file and only their own entry in the allowed list"
 
 test("accepts a positional session and layered Graffiti URL addendums", async () => {
   const file = new Blob(["private"]);
-  const url = await postFile(graffiti, { file, allowed: [] }, alice);
+  const url = await fileUrl(file, []);
   const layered = `${url}?first.layer=one#second.layer=two?third.layer=three`;
   await expectFile(await getFile(graffiti, layered, undefined, alice), file, []);
   await graffiti.delete(layered, alice);
@@ -62,7 +65,7 @@ test("accepts a positional session and layered Graffiti URL addendums", async ()
 
 test("omitting types and passing an empty list both accept an untyped file", async () => {
   const file = new Blob(["untyped"]);
-  const url = await postFile(graffiti, { file }, alice);
+  const url = await fileUrl(file);
   await expectFile(await getFile(graffiti, url), file);
   await expectFile(await getFile(graffiti, url, undefined), file);
   await expectFile(await getFile(graffiti, url, []), file);
@@ -71,28 +74,16 @@ test("omitting types and passing an empty list both accept an untyped file", asy
 
 test("matches exact types and wildcards while preserving MIME parameters", async () => {
   const file = new Blob(["abc"], { type: 'text/plain; label="a,b;c"; charset=utf-8' });
-  const url = await postFile(graffiti, { file }, alice);
+  const url = await fileUrl(file);
   for (const types of [["TEXT/PLAIN"], ["image/*", "text/*"], ["*/*"]]) {
     await expectFile(await getFile(graffiti, url, types), file);
   }
   await expect(getFile(graffiti, url, ["image/*"])).rejects.toThrow(GraffitiErrorNotAcceptable);
 });
 
-test("sizeOfFile measures the same object as postFile, including its metadata", async () => {
-  const file = new Blob(["abc"], { type: "text/plain" });
-  const allowed = [bob.actor, "did:example:carol"];
-  const input = { file, allowed };
-  const bound = await sizeOfFile(graffiti, input, alice);
-  const url = await postFile(graffiti, input, alice);
-  const { value, channels } = await graffiti.get(url, {}, alice);
-  const object = { value, channels, allowed };
-  expect(bound).toBe(await graffiti.sizeOf(object, alice));
-  expect(await sizeOfFile(graffiti, input)).toBe(await graffiti.sizeOf(object));
-});
-
 test("maxSize includes the whole object visible to the reader", async () => {
   const file = new Blob([], { type: "text/plain" });
-  const url = await postFile(graffiti, { file, allowed: [bob.actor, "did:example:carol"] }, alice);
+  const url = await fileUrl(file, [bob.actor, "did:example:carol"]);
   const maxSize = await graffiti.sizeOf(await graffiti.get(url, {}, bob));
   await expectFile(await getFile(graffiti, url, [], { session: bob, maxSize }), file, [bob.actor]);
   await expect(getFile(graffiti, url, [], { session: bob, maxSize: maxSize - 1 }))
@@ -100,23 +91,20 @@ test("maxSize includes the whole object visible to the reader", async () => {
 });
 
 test("a malformed MIME type cannot match by prefix", async () => {
-  expect(isMediaAcceptable("image/png/extra", ["image/png"])).toBe(false);
-  expect(isMediaAcceptable("image/png", ["image/png/extra"])).toBe(false);
-
-  // Ordinary posts can contain a type that a Blob would discard.
-  const { url } = await graffiti.post({
-    value: { file: new Blob(), type: "image/png;\ninvalid" },
-    channels: [],
-  }, alice);
-  await expect(getFile(graffiti, url, ["image/png"])).rejects.toThrow(GraffitiErrorNotAcceptable);
+  for (const [type, accept] of [
+    ["image/png/extra", "image/png"],
+    ["image/png", "image/png/extra"],
+    // Ordinary posts can contain a type that a Blob would discard.
+    ["image/png;\ninvalid", "image/png"],
+  ]) {
+    const { url } = await graffiti.post({ value: { file: new Blob(), type }, channels: [] }, alice);
+    await expect(getFile(graffiti, url, [accept])).rejects.toThrow(GraffitiErrorNotAcceptable);
+  }
 });
 
-test("the URL points to one ordinary object with bytes and the exact MIME type", async () => {
+test("getFile restores the MIME type and leaves the file name private", async () => {
   const file = new File([new Uint8Array(65536)], "private.txt", { type: 'text/plain; name="a,b"' });
-  const url = await postFile(graffiti, { file }, alice);
-  const object = await graffiti.get(url, {}, { session: alice });
-  expect(object.channels).toEqual([]);
-  expect(object.value).toMatchObject({ type: file.type, file: expect.any(Blob) });
+  const url = await fileUrl(file);
   const { file: received } = await getFile(graffiti, url, ["text/*"]);
   expect(received).toBeInstanceOf(Blob);
   expect(received).not.toHaveProperty("name");
@@ -130,12 +118,6 @@ test("getFile rejects an unrelated post", async () => {
   await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorSchemaMismatch);
 });
 
-test("postFile leaves flushing to the caller", async () => {
-  const flush = vi.spyOn(graffiti, "flush");
-  await postFile(graffiti, { file: new Blob(["test"]) }, alice);
-  expect(flush).not.toHaveBeenCalled();
-});
-
 const earlyElement = document.createElement("graffiti-file");
 earlyElement.session = alice;
 defineGraffitiFile(graffiti);
@@ -145,7 +127,7 @@ test("registering again keeps the first Graffiti instance", async () => {
   defineGraffitiFile(new GraffitiLocal());
 
   const element = document.createElement("graffiti-file");
-  element.url = await postFile(graffiti, { file: new Blob(["test"]) }, alice);
+  element.url = await fileUrl(new Blob(["test"]));
   document.body.append(element);
   await vi.waitUntil(() => element.querySelector("a"));
   element.remove();
@@ -153,7 +135,7 @@ test("registering again keeps the first Graffiti instance", async () => {
 
 test("clearing a session set before registration removes the private file", async () => {
   const element = earlyElement;
-  element.url = await postFile(graffiti, { file: new Blob(["private"]), allowed: [] }, alice);
+  element.url = await fileUrl(new Blob(["private"]), []);
   document.body.append(element);
   await vi.waitUntil(() => element.querySelector("a"));
 
@@ -166,7 +148,7 @@ test("clearing a session set before registration removes the private file", asyn
 
 test("an empty accept attribute and an empty list both accept any file", async () => {
   const element = document.createElement("graffiti-file");
-  element.url = await postFile(graffiti, { file: new Blob(["untyped"]) }, alice);
+  element.url = await fileUrl(new Blob(["untyped"]));
   element.setAttribute("accept", "");
   expect(element.accept).toEqual([]);
   document.body.append(element);
@@ -183,7 +165,7 @@ test("an empty accept attribute and an empty list both accept any file", async (
 
 test("the element reads again when its size limit changes", async () => {
   const element = document.createElement("graffiti-file");
-  element.url = await postFile(graffiti, { file: new Blob(["abc"]) }, alice);
+  element.url = await fileUrl(new Blob(["abc"]));
   const size = await graffiti.sizeOf(await graffiti.get(element.url, {}));
   element.setAttribute("max-size", String(size - 1));
   const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
@@ -201,7 +183,7 @@ test("the element forwards attributes and updates a private image in place", asy
     type: "image/svg+xml",
   });
   const element = document.createElement("graffiti-file");
-  element.url = await postFile(graffiti, { file, allowed: [bob.actor] }, alice);
+  element.url = await fileUrl(file, [bob.actor]);
   element.accept = ["image/*"];
   element.maxSize = 1_000_000;
   element.session = bob;
@@ -248,7 +230,7 @@ test("the element forwards attributes and updates a private image in place", asy
 test("an HTML file honors iframe attributes and changing accept removes rejected content", async () => {
   const file = new Blob(["<p>Hello</p>"], { type: "text/html; charset=utf-8" });
   const element = document.createElement("graffiti-file");
-  element.url = await postFile(graffiti, { file }, alice);
+  element.url = await fileUrl(file);
   element.setAttribute("accept", "image/*, text/html, audio/*");
   element.setAttribute("srcdoc", "Other content");
   element.setAttribute("title", "Greeting");

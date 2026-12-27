@@ -1,49 +1,42 @@
 # Graffiti Files
 
-Store files as Graffiti objects.
+Read and display files stored as ordinary Graffiti objects.
+
+## Post a file
+
+Use `graffiti.post` with a `Blob` or a `File` from a file picker. Graffiti stores
+only the bytes, so include the MIME type alongside them. File names and
+modification times stay local.
 
 ```ts
-import { postFile, getFile, sizeOfFile } from "@graffiti-garden/helper-files";
+const object = { value: { file, type: file.type }, channels: [] };
+const { url } = await graffiti.post(object, session);
 
-const input = { file: photo };
-const maxSize = await sizeOfFile(graffiti, input, session);
-const url = await postFile(graffiti, input, session);
-const { file, actor, allowed } = await getFile(
-  graffiti, url, ["image/*"], { session, maxSize },
-);
-
-// Later, when the file is no longer needed
-await graffiti.delete(url, session);
+// Make sure the file is available before sharing its URL.
+await graffiti.flush(url, session);
+await graffiti.post({ value: { photo: url }, channels: ["photos"] }, session);
 ```
 
-| Call | Result |
-| --- | --- |
-| `postFile(graffiti, { file, allowed? }, session)` | A URL you can include in another post. Accepts a `Blob` or `File`. |
-| `getFile(graffiti, url, types?, options?)` | `{ file: Blob, actor, allowed }`. The final argument accepts `{ session?, refresh?, maxSize? }` or a session directly. |
-| `sizeOfFile(graffiti, { file, allowed? }, session?)` | An upper bound in bytes on the size of the object `postFile` would post. Pass the posting session for a tighter bound. |
+For a private file, set `allowed` on both the file and the post that links to it.
+Use `await graffiti.sizeOf(object, session)` for an upper bound in bytes before
+posting and `await graffiti.delete(url, session)` to delete the file.
 
-Each file is one object with `{ value: { file, type: file.type }, channels: [], allowed }`.
-`File` extends `Blob`, so you can pass a file straight from a file picker.
-`getFile` returns a `Blob` with the original MIME type. File names and modification
-times stay local.
+## Read a file
+
+```ts
+import { getFile } from "@graffiti-garden/helper-files";
+
+const { file, actor, allowed } = await getFile(graffiti, url, ["image/*"], { session });
+```
+
+`getFile(graffiti, url, types?, options?)` returns the file as a `Blob` with its
+original MIME type, along with the object's `actor` and `allowed` list.
+The final argument accepts `{ session?, refresh?, maxSize? }` or a session directly.
 
 Omit `types`, pass `undefined` or pass `[]` to accept any file, including one
 without a MIME type. For example, `getFile(graffiti, url, [], { session })`
 reads a private file of any type. If you supply a nonempty list and none
 of the types match, `getFile` throws `GraffitiErrorNotAcceptable`.
-
-## Flushing
-
-Like `graffiti.post`, `postFile` does not flush automatically. Use
-`await graffiti.flush(url, session)` as usual to confirm a write.
-For example, to make sure a file is available before sharing its URL,
-flush the file before posting the link.
-
-```ts
-const url = await postFile(graffiti, { file: photo }, session);
-await graffiti.flush(url, session);
-await graffiti.post({ value: { photo: url }, channels: ["photos"] }, session);
-```
 
 ## Display a file
 

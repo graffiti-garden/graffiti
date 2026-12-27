@@ -5,16 +5,12 @@ import {
   type GraffitiSession,
   type JSONSchema,
 } from "@graffiti-garden/api";
-import { isGraffitiByteString } from "@graffiti-garden/api/utilities";
 import { GraffitiErrorNotAcceptable, isMediaAcceptable } from "./accept.js";
 
-export interface GraffitiPostFile {
+export interface GraffitiFile {
   file: Blob;
-  allowed?: string[] | null;
-}
-
-export interface GraffitiFile extends GraffitiPostFile {
   actor: string;
+  allowed?: string[] | null;
 }
 
 // Graffiti byte strings preserve only the bytes. Keep the MIME type alongside them.
@@ -26,33 +22,6 @@ const fileSchema = {
     },
   },
 } as const satisfies JSONSchema;
-
-function fileObject({ file, allowed }: GraffitiPostFile) {
-  if (!isGraffitiByteString(file)) throw new TypeError("Expected a Blob or File");
-  return { value: { file, type: file.type }, channels: [], allowed };
-}
-
-/** Post a file as an ordinary Graffiti object and return its URL. */
-export async function postFile(
-  graffiti: Graffiti,
-  input: GraffitiPostFile,
-  session: GraffitiSession,
-): Promise<string> {
-  const { url } = await graffiti.post<typeof fileSchema>(fileObject(input), session);
-  return url;
-}
-
-/**
- * Return an upper bound on the size in bytes of the object postFile would post.
- * Pass the posting session for a tighter bound, as with graffiti.sizeOf.
- */
-export async function sizeOfFile(
-  graffiti: Graffiti,
-  input: GraffitiPostFile,
-  session?: GraffitiSession,
-): Promise<number> {
-  return graffiti.sizeOf(fileObject(input), session);
-}
 
 /** Read a file by URL and check its MIME type. */
 export async function getFile(
