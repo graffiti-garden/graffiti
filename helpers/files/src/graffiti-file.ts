@@ -1,193 +1,134 @@
-import type { Graffiti, GraffitiSession } from "@graffiti-garden/api";
-import { mimeType } from "./accept.js";
-import { getFile, type GraffitiFile } from "./files.js";
+import type { GraffitiObject } from "@graffiti-garden/api";
+import { type fileSchema, mimeType } from "./file-schema.js";
 
 // Node callers can use the file helpers without including DOM types.
 type BrowserHTMLElement = typeof globalThis extends { HTMLElement: { prototype: infer T } }
   ? T
   : never;
 
+type FileObject = GraffitiObject<ReturnType<typeof fileSchema>>;
+
 declare global {
   interface HTMLElementTagNameMap {
-    "graffiti-file": BrowserHTMLElement & {
-      url: string;
-      get accept(): string[];
-      set accept(value: readonly string[] | string | undefined);
-      session?: GraffitiSession | null;
-      maxSize?: number;
-      refresh: boolean;
-    };
+    "graffiti-file": BrowserHTMLElement & { object: FileObject | null | undefined };
   }
 }
 
-const readAttributes = ["url", "accept", "max-size", "refresh"];
-// The file determines the native element's source and MIME type.
-const fileAttributes = ["src", "srcset", "srcdoc", "href", "data", "type"];
+// Only set URLs on elements intended to display or download files. In particular,
+// an HTML file mustn't run scripts with the permissions of the embedding page.
+function fileAttribute(child: Element, requested: string | null, type: string) {
+  if (child instanceof HTMLVideoElement && requested === "poster") return "poster";
 
-function setAttribute(element: Element, name: string, value?: string | null) {
-  if (value == null) element.removeAttribute(name);
-  else element.setAttribute(name, value);
+  let target: string;
+  if (child instanceof HTMLImageElement || child instanceof HTMLMediaElement) {
+    target = "src";
+  } else if (child instanceof HTMLIFrameElement) {
+    const sandbox = child.getAttribute("sandbox")?.toLowerCase().split(/\s+/);
+    if (!sandbox || (sandbox.includes("allow-scripts") && sandbox.includes("allow-same-origin"))) return;
+    target = "src";
+  } else if (child instanceof HTMLAnchorElement && child.hasAttribute("download")) {
+    target = "href";
+  } else if (child instanceof HTMLObjectElement && type === "application/pdf" && child.type === type) {
+    target = "data";
+  } else return;
+
+  if (requested === null || requested === target) return target;
 }
 
-function forwardAttributes(host: HTMLElement, child: HTMLElement) {
-  // Removing an override restores the native element's initial value.
-  const defaults = new Map(Array.from(child.attributes, attr => [attr.name, attr.value]));
-  function forward(name: string) {
-    if (readAttributes.includes(name) || fileAttributes.includes(name)) return;
-    // Keep IDs unique and avoid handling a bubbling event twice.
-    if (name === "id" || name.startsWith("on")) return;
-    const value = host.getAttribute(name) ?? defaults.get(name);
+/** Give the children one browser URL for this file. Return a function to release it. */
+function displayFile(host: HTMLElement, { file, type }: FileObject["value"]) {
+  // Graffiti stores only the bytes of a Blob. Restore its MIME type for the browser.
+  const blob = file.slice(0, file.size, type);
+  const url = URL.createObjectURL(blob);
+  const mime = mimeType(blob.type);
+  let targets = new Map<Element, string>();
 
-    // An iframe applies new sandbox permissions only when it navigates.
-    const reloadFrame = name === "sandbox" && child instanceof HTMLIFrameElement &&
-      child.isConnected && child.getAttribute(name) !== value;
-    setAttribute(child, name, value);
-    if (reloadFrame) child.src = child.src;
-
-    // The muted attribute alone only sets the initial playback state.
-    if (name === "muted" && child instanceof HTMLMediaElement) child.muted = value != null;
+  function remove(child: Element, attribute: string) {
+    if (child.getAttribute(attribute) !== url) return;
+    child.removeAttribute(attribute);
+    // Removing src alone can leave the previous recording playing.
+    if (attribute === "src" && child instanceof HTMLMediaElement) child.load();
   }
 
-  host.getAttributeNames().forEach(forward);
-  const observer = new MutationObserver(changes => {
-    for (const { attributeName } of changes) {
-      if (attributeName) forward(attributeName);
+  function update(changes: MutationRecord[] = []) {
+    const next = new Map<Element, string>();
+    const attribute = host.getAttribute("attribute");
+
+    function collect(parent: Element) {
+      for (const child of parent.children) {
+        // Nested files can supply different attributes of the same element,
+        // e.g. the src and poster of a video. Each file owns only its attribute.
+        if (child.localName === "graffiti-file") {
+          collect(child);
+          continue;
+        }
+        const target = fileAttribute(child, attribute, mime);
+        if (target) next.set(child, target);
+      }
     }
+    collect(host);
+
+    // Adding a download link or changing a poster mustn't restart the video.
+    for (const [child, target] of targets) {
+      if (next.get(child) !== target) remove(child, target);
+    }
+    for (const [child, target] of next) {
+      // An iframe applies new sandbox permissions only when it navigates.
+      const reload = child instanceof HTMLIFrameElement &&
+        changes.some(change => change.target === child && change.attributeName === "sandbox");
+      if (targets.get(child) !== target || reload) child.setAttribute(target, url);
+    }
+    targets = next;
+  }
+
+  // Children can arrive after the file or be replaced without changing it.
+  const observer = new MutationObserver(update);
+  observer.observe(host, {
+    childList: true, subtree: true, attributeFilter: ["attribute", "sandbox", "download", "type"],
   });
-  observer.observe(host, { attributes: true });
-  return observer;
+  update();
+  return () => {
+    observer.disconnect();
+    for (const [child, target] of targets) remove(child, target);
+    URL.revokeObjectURL(url);
+  };
 }
 
-function render({ file, actor }: GraffitiFile, url: string) {
-  const type = mimeType(file.type);
-  const [kind] = type.split("/");
-  if (kind === "image") {
-    const image = document.createElement("img");
-    image.alt = `An image by ${actor}`;
-    image.src = url;
-    return image;
-  }
-  if (kind === "audio" || kind === "video") {
-    const player = document.createElement(kind);
-    player.controls = true;
-    player.src = url;
-    return player;
-  }
-  if (type === "text/html") {
-    const frame = document.createElement("iframe");
-    frame.setAttribute("sandbox", "");
-    frame.src = url;
-    return frame;
-  }
-  if (type === "application/pdf") {
-    const pdf = document.createElement("object");
-    pdf.type = type;
-    pdf.data = url;
-    return pdf;
-  }
-  const link = document.createElement("a");
-  link.textContent = "Download file";
-  link.download = "";
-  link.href = url;
-  return link;
-}
-
-/** Register <graffiti-file>. Later calls keep the original Graffiti instance. */
-export function defineGraffitiFile(graffiti: Graffiti) {
+/**
+ * Register <graffiti-file> to display an object matching fileSchema().
+ * Set its object property to null or undefined to clear the file.
+ */
+export function defineGraffitiFile() {
   if (customElements.get("graffiti-file")) return;
 
   class GraffitiFileElement extends HTMLElement {
-    static observedAttributes = readAttributes;
-    #session?: GraffitiSession | null;
+    #object?: FileObject | null;
     #release?: () => void;
-    #version = 0;
 
-    get url() { return this.getAttribute("url") ?? ""; }
-    set url(url: string) { this.setAttribute("url", url); }
-
-    get maxSize() {
-      const limit = this.getAttribute("max-size");
-      return limit === null ? undefined : Number(limit);
-    }
-    set maxSize(value: number | undefined) {
-      setAttribute(this, "max-size", value?.toString());
-    }
-
-    get refresh() { return this.hasAttribute("refresh"); }
-    set refresh(refresh: boolean) { this.toggleAttribute("refresh", refresh); }
-
-    // Sessions stay in JavaScript, never in the DOM.
-    get session() { return this.#session; }
-    set session(session: GraffitiSession | null | undefined) {
-      if (session === this.#session) return;
-      this.#session = session;
-      if (this.isConnected) this.#update();
-    }
-
-    get accept(): string[] {
-      const accept = this.getAttribute("accept")?.trim();
-      return accept ? accept.split(",").map(type => type.trim()) : [];
-    }
-    set accept(accept: readonly string[] | string | undefined) {
-      if (typeof accept === "string") {
-        this.setAttribute("accept", accept);
-        return;
-      }
-      // MIME parameters don't participate in matching and may contain commas.
-      // An invalid pattern mustn't become an empty attribute, which accepts any file.
-      const types = accept?.map(type => mimeType(type) || "invalid");
-      setAttribute(this, "accept", types?.join(",") || undefined);
+    get object() { return this.#object; }
+    set object(object: FileObject | null | undefined) {
+      if (object === this.#object) return;
+      this.#object = object;
+      if (this.isConnected) this.#render();
     }
 
     connectedCallback() {
-      // Properties set before registration hide the setters above. Reassign
-      // them through the setters so later changes also update the file.
-      for (const name of ["url", "accept", "session", "maxSize", "refresh"] as const) {
-        if (!Object.hasOwn(this, name)) continue;
-        const value = this[name];
-        Reflect.deleteProperty(this, name);
-        Reflect.set(this, name, value);
+      // An object assigned before registration hides the setter above.
+      if (Object.hasOwn(this, "object")) {
+        this.#object = this.object;
+        Reflect.deleteProperty(this, "object");
       }
-      this.#update();
-    }
-    disconnectedCallback() { this.#update(); }
-
-    attributeChangedCallback(_name: string, previous: string | null, value: string | null) {
-      if (this.isConnected && previous !== value) this.#update();
+      this.#render();
     }
 
-    async #update() {
-      // Immediately clear the previous file, including when the session changes.
-      const version = ++this.#version;
+    disconnectedCallback() {
       this.#release?.();
       this.#release = undefined;
-      const url = this.isConnected && this.url;
-      this.textContent = url ? "Loading…" : "";
-      if (!url) return;
+    }
 
-      // Group changes made together, and ignore superseded reads.
-      await Promise.resolve();
-      if (version !== this.#version) return;
-      try {
-        const result = await getFile(graffiti, url, this.accept, {
-          session: this.session,
-          refresh: this.refresh,
-          maxSize: this.maxSize,
-        });
-        if (version !== this.#version) return;
-        const objectUrl = URL.createObjectURL(result.file);
-        const child = render(result, objectUrl);
-        const observer = forwardAttributes(this, child);
-        this.#release = () => {
-          observer.disconnect();
-          URL.revokeObjectURL(objectUrl);
-        };
-        this.replaceChildren(child);
-      } catch (error) {
-        if (version !== this.#version) return;
-        this.textContent = "Could not load file";
-        this.dispatchEvent(new CustomEvent("error", { detail: error }));
-      }
+    #render() {
+      this.#release?.();
+      this.#release = this.#object ? displayFile(this, this.#object.value) : undefined;
     }
   }
 

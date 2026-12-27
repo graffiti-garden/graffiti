@@ -1,9 +1,7 @@
-import { GraffitiErrorNotFound, GraffitiErrorSchemaMismatch } from "@graffiti-garden/api";
+import { GraffitiErrorSchemaMismatch } from "@graffiti-garden/api";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
-import { expect, test, vi } from "vitest";
-import {
-  defineGraffitiFile, getFile, GraffitiErrorNotAcceptable, type GraffitiFile,
-} from "../src/index.js";
+import { beforeAll, expect, expectTypeOf, test, vi } from "vitest";
+import { defineGraffitiFile, fileSchema } from "../src/index.js";
 
 const graffiti = new GraffitiLocal({ pouchDBOptions: { name: crypto.randomUUID() } });
 const alice = { actor: "did:example:alice" };
@@ -15,242 +13,226 @@ async function fileUrl(file: Blob, allowed?: string[]) {
   return url;
 }
 
-async function expectFile(result: GraffitiFile, original: Blob, allowed?: string[]) {
-  expect(await result.file.arrayBuffer()).toEqual(await original.arrayBuffer());
-  expect(result.file.type).toBe(original.type);
-  expect(result.actor).toBe(alice.actor);
-  expect(result.allowed).toEqual(allowed);
-}
-
-test("read a public file with additional metadata", async () => {
-  const file = new Blob(["hello"], { type: "text/plain" });
+test("get reads the file bytes, MIME type and any additional metadata", async () => {
+  const file = new File(["hello"], "private.txt", { type: "text/plain" });
   const { url } = await graffiti.post({
     value: { file, type: file.type, title: "Greeting" },
     channels: [],
   }, alice);
-  await expectFile(await getFile(graffiti, url), file);
-  await graffiti.delete(url, alice);
-  await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorNotFound);
+
+  const { value } = await graffiti.get(url, fileSchema(["text/*"]));
+  expectTypeOf(value.file).toEqualTypeOf<Blob>();
+  expectTypeOf(value.type).toEqualTypeOf<string>();
+  expect(await value.file.text()).toBe("hello");
+  expect(value.file).not.toHaveProperty("name");
+  expect(value.type).toBe(file.type);
+  expect(value.title).toBe("Greeting");
 });
 
-test("rejects malformed file URLs", async () => {
-  await expect(getFile(graffiti, "not a URL")).rejects.toThrow();
-});
-
-test("only the owner can read a file with an empty allowed list", async () => {
-  const file = new Blob(["personal"], { type: "text/plain" });
-  const url = await fileUrl(file, []);
-  await expectFile(await getFile(graffiti, url, [], { session: alice }), file, []);
-  await expect(getFile(graffiti, url, [], { session: bob })).rejects.toThrow(GraffitiErrorNotFound);
-  await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorNotFound);
-});
-
-test("allowed readers see the file and only their own entry in the allowed list", async () => {
-  const file = new Blob(["private"], { type: "text/plain" });
-  const allowed = [bob.actor, "did:example:carol"];
-  const url = await fileUrl(file, allowed);
-  await expectFile(await getFile(graffiti, url, [], { session: alice }), file, allowed);
-  await expectFile(await getFile(graffiti, url, [], { session: bob }), file, [bob.actor]);
-  await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorNotFound);
-});
-
-test("accepts a positional session and layered Graffiti URL addendums", async () => {
-  const file = new Blob(["private"]);
-  const url = await fileUrl(file, []);
-  const layered = `${url}?first.layer=one#second.layer=two?third.layer=three`;
-  await expectFile(await getFile(graffiti, layered, undefined, alice), file, []);
-  await graffiti.delete(layered, alice);
-  await expect(getFile(graffiti, url, [], alice)).rejects.toThrow(GraffitiErrorNotFound);
+test("fileSchema requires both the bytes and a string type", async () => {
+  for (const value of [
+    { file: new Blob() },
+    { type: "image/png" },
+    { file: "image.png", type: "image/png" },
+    { file: new Blob(), type: 1 },
+  ]) {
+    const { url } = await graffiti.post({ value, channels: [] }, alice);
+    await expect(graffiti.get(url, fileSchema())).rejects.toThrow(GraffitiErrorSchemaMismatch);
+  }
 });
 
 test("omitting types and passing an empty list both accept an untyped file", async () => {
-  const file = new Blob(["untyped"]);
-  const url = await fileUrl(file);
-  await expectFile(await getFile(graffiti, url), file);
-  await expectFile(await getFile(graffiti, url, undefined), file);
-  await expectFile(await getFile(graffiti, url, []), file);
-  await expect(getFile(graffiti, url, ["image/*"])).rejects.toThrow(GraffitiErrorNotAcceptable);
+  const url = await fileUrl(new Blob(["untyped"]));
+  for (const schema of [fileSchema(), fileSchema([])]) {
+    const { value } = await graffiti.get(url, schema);
+    expect(value.type).toBe("");
+  }
+  await expect(graffiti.get(url, fileSchema(["image/*"]))).rejects.toThrow(GraffitiErrorSchemaMismatch);
 });
 
 test("matches exact types and wildcards while preserving MIME parameters", async () => {
   const file = new Blob(["abc"], { type: 'text/plain; label="a,b;c"; charset=utf-8' });
   const url = await fileUrl(file);
   for (const types of [["TEXT/PLAIN"], ["image/*", "text/*"], ["*/*"]]) {
-    await expectFile(await getFile(graffiti, url, types), file);
+    const { value } = await graffiti.get(url, fileSchema(types));
+    expect(value.type).toBe(file.type);
   }
-  await expect(getFile(graffiti, url, ["image/*"])).rejects.toThrow(GraffitiErrorNotAcceptable);
+  await expect(graffiti.get(url, fileSchema(["image/*"]))).rejects.toThrow(GraffitiErrorSchemaMismatch);
 });
 
-test("maxSize includes the whole object visible to the reader", async () => {
-  const file = new Blob([], { type: "text/plain" });
-  const url = await fileUrl(file, [bob.actor, "did:example:carol"]);
-  const maxSize = await graffiti.sizeOf(await graffiti.get(url, {}, bob));
-  await expectFile(await getFile(graffiti, url, [], { session: bob, maxSize }), file, [bob.actor]);
-  await expect(getFile(graffiti, url, [], { session: bob, maxSize: maxSize - 1 }))
-    .rejects.toThrow(GraffitiErrorNotFound);
+test("MIME types match literally, regardless of case", async () => {
+  const { url } = await graffiti.post({
+    value: { file: new Blob(), type: "IMAGE/SVG+XML" },
+    channels: [],
+  }, alice);
+  await graffiti.get(url, fileSchema(["image/svg+xml"]));
+  for (const type of ["image/svg.xml", "image/.*", "image/(.*)", "image/["]) {
+    await expect(graffiti.get(url, fileSchema([type]))).rejects.toThrow(GraffitiErrorSchemaMismatch);
+  }
 });
 
 test("a malformed MIME type cannot match by prefix", async () => {
   for (const [type, accept] of [
     ["image/png/extra", "image/png"],
+    ["image/png/extra", "image/*"],
     ["image/png", "image/png/extra"],
     // Ordinary posts can contain a type that a Blob would discard.
     ["image/png;\ninvalid", "image/png"],
   ]) {
     const { url } = await graffiti.post({ value: { file: new Blob(), type }, channels: [] }, alice);
-    await expect(getFile(graffiti, url, [accept])).rejects.toThrow(GraffitiErrorNotAcceptable);
+    await expect(graffiti.get(url, fileSchema([accept]))).rejects.toThrow(GraffitiErrorSchemaMismatch);
   }
 });
 
-test("getFile restores the MIME type and leaves the file name private", async () => {
-  const file = new File([new Uint8Array(65536)], "private.txt", { type: 'text/plain; name="a,b"' });
-  const url = await fileUrl(file);
-  const { file: received } = await getFile(graffiti, url, ["text/*"]);
-  expect(received).toBeInstanceOf(Blob);
-  expect(received).not.toHaveProperty("name");
-  expect(received.type).toBe(file.type);
-  expect(received.size).toBe(file.size);
-  await expect(getFile(graffiti, url, [], { maxSize: file.size })).rejects.toThrow(GraffitiErrorNotFound);
+test("discover can combine fileSchema with another schema", async () => {
+  for (const [type, session] of [
+    ["image/png", alice],
+    ["text/plain", alice],
+    ["image/png", bob],
+  ] as const) {
+    const file = new Blob([session.actor], { type });
+    await graffiti.post({ value: { file, type }, channels: ["gallery"] }, session);
+  }
+
+  const schema = {
+    allOf: [fileSchema(["image/*"]), { properties: { actor: { const: alice.actor } } }],
+  } as const;
+  const matches = [];
+  for await (const result of graffiti.discover(["gallery"], schema)) {
+    if (result.error) throw result.error;
+    if (result.tombstone) continue;
+    const { file, type } = result.object.value;
+    matches.push([await file.text(), type]);
+  }
+  expect(matches).toEqual([[alice.actor, "image/png"]]);
 });
 
-test("getFile rejects an unrelated post", async () => {
-  const { url } = await graffiti.post({ value: { text: "Keep me" }, channels: [] }, alice);
-  await expect(getFile(graffiti, url)).rejects.toThrow(GraffitiErrorSchemaMismatch);
-});
-
-const earlyElement = document.createElement("graffiti-file");
-earlyElement.session = alice;
-defineGraffitiFile(graffiti);
-
-test("registering again keeps the first Graffiti instance", async () => {
-  defineGraffitiFile(graffiti);
-  defineGraffitiFile(new GraffitiLocal());
-
-  const element = document.createElement("graffiti-file");
-  element.url = await fileUrl(new Blob(["test"]));
-  document.body.append(element);
-  await vi.waitUntil(() => element.querySelector("a"));
-  element.remove();
-});
-
-test("clearing a session set before registration removes the private file", async () => {
-  const element = earlyElement;
-  element.url = await fileUrl(new Blob(["private"]), []);
-  document.body.append(element);
-  await vi.waitUntil(() => element.querySelector("a"));
-
-  const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
-  element.session = null;
-  expect(element.firstElementChild).toBeNull();
-  await expect(error).resolves.toMatchObject({ detail: expect.any(GraffitiErrorNotFound) });
-  element.remove();
-});
-
-test("an empty accept attribute and an empty list both accept any file", async () => {
-  const element = document.createElement("graffiti-file");
-  element.url = await fileUrl(new Blob(["untyped"]));
-  element.setAttribute("accept", "");
-  expect(element.accept).toEqual([]);
-  document.body.append(element);
-  await vi.waitUntil(() => element.querySelector("a"));
-
-  const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
-  element.accept = ["image/png/extra"];
-  await expect(error).resolves.toMatchObject({ detail: expect.any(GraffitiErrorNotAcceptable) });
-
-  element.accept = [];
-  await vi.waitUntil(() => element.querySelector("a"));
-  element.remove();
-});
-
-test("the element reads again when its size limit changes", async () => {
-  const element = document.createElement("graffiti-file");
-  element.url = await fileUrl(new Blob(["abc"]));
-  const size = await graffiti.sizeOf(await graffiti.get(element.url, {}));
-  element.setAttribute("max-size", String(size - 1));
-  const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
-  document.body.append(element);
-  await expect(error).resolves.toMatchObject({ detail: expect.any(GraffitiErrorNotFound) });
-
-  element.maxSize = size;
-  await vi.waitUntil(() => element.querySelector("a"));
-  expect(element.getAttribute("max-size")).toBe(String(size));
-  element.remove();
-});
-
-test("the element forwards attributes and updates a private image in place", async () => {
-  const file = new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'], {
+function image(width = 1) {
+  return new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="1"/>'], {
     type: "image/svg+xml",
   });
-  const element = document.createElement("graffiti-file");
-  element.url = await fileUrl(file, [bob.actor]);
-  element.accept = ["image/*"];
-  element.maxSize = 1_000_000;
-  element.session = bob;
-  element.refresh = true;
-  element.id = "photo";
-  element.setAttribute("onclick", "");
-  element.setAttribute("src", "data:,other");
-  element.setAttribute("alt", "A tiny square");
-  element.setAttribute("width", "100");
-  element.setAttribute("fetchpriority", "high");
-  element.dataset.credit = "Alice";
-  document.body.append(element);
-  const image = await vi.waitUntil(() => element.querySelector("img"));
-  expect(image.src).toMatch(/^blob:/);
-  await image.decode();
-  expect(image.alt).toBe("A tiny square");
-  expect(image.width).toBe(100);
-  expect(image.getAttribute("fetchpriority")).toBe("high");
-  expect(image.dataset.credit).toBe("Alice");
-  for (const name of ["url", "accept", "max-size", "refresh", "id", "onclick"]) {
-    expect(image.hasAttribute(name)).toBe(false);
-  }
+}
 
-  const src = image.src;
-  element.setAttribute("srcset", "data:,other");
-  element.setAttribute("alt", "");
-  element.dataset.credit = "Bob";
-  element.removeAttribute("fetchpriority");
-  element.setAttribute("aria-details", "description");
-  await Promise.resolve();
-  expect(image.hasAttribute("srcset")).toBe(false);
-  expect(image.alt).toBe("");
-  expect(image.dataset.credit).toBe("Bob");
-  expect(image.hasAttribute("fetchpriority")).toBe(false);
-  expect(image.getAttribute("aria-details")).toBe("description");
-  expect(element.firstElementChild).toBe(image);
-  expect(image.src).toBe(src);
+async function readFile(file: Blob) {
+  return graffiti.get(await fileUrl(file), fileSchema());
+}
+
+const earlyElement = document.createElement("graffiti-file");
+beforeAll(async () => {
+  earlyElement.object = await readFile(image());
+  defineGraffitiFile();
+});
+
+test("an object set before registration can be displayed and cleared", async () => {
+  defineGraffitiFile();
+  const img = document.createElement("img");
+  earlyElement.append(img);
+  document.body.append(earlyElement);
+  await img.decode();
+  expect(img.naturalWidth).toBe(1);
+
+  earlyElement.object = null;
+  expect(img.hasAttribute("src")).toBe(false);
+  earlyElement.remove();
+});
+
+test("a preview and download share one browser URL for the retrieved object", async () => {
+  const url = await fileUrl(image(), [bob.actor]);
+  const object = await graffiti.get(url, fileSchema(["image/*"]), { session: bob });
+  const element = document.createElement("graffiti-file");
+  const img = document.createElement("img");
+  img.alt = "A tiny square";
+  element.append(img);
+  element.object = object;
+  document.body.append(element);
+  await img.decode();
+  const src = img.src;
+  expect(img.alt).toBe("A tiny square");
+  expect((await fetch(src)).headers.get("Content-Type")).toBe("image/svg+xml");
+
+  const link = document.createElement("a");
+  link.download = "square.svg";
+  element.append(link);
+  await vi.waitUntil(() => link.href === src);
+  element.setAttribute("attribute", "href");
+  await vi.waitUntil(() => !img.hasAttribute("src"));
+  expect(link.href).toBe(src);
+  element.removeAttribute("attribute");
+  await vi.waitUntil(() => img.src === src);
+  img.remove();
+  await vi.waitUntil(() => !img.hasAttribute("src"));
+  expect(link.href).toBe(src);
 
   const revoke = vi.spyOn(URL, "revokeObjectURL");
   element.remove();
+  expect(link.hasAttribute("href")).toBe(false);
   expect(revoke).toHaveBeenCalledWith(src);
 });
 
-test("an HTML file honors iframe attributes and changing accept removes rejected content", async () => {
-  const file = new Blob(["<p>Hello</p>"], { type: "text/html; charset=utf-8" });
+test("replacing or clearing the object releases its URL and keeps the children", async () => {
   const element = document.createElement("graffiti-file");
-  element.url = await fileUrl(file);
-  element.setAttribute("accept", "image/*, text/html, audio/*");
-  element.setAttribute("srcdoc", "Other content");
-  element.setAttribute("title", "Greeting");
-  element.setAttribute("sandbox", "allow-same-origin");
-  const get = vi.spyOn(graffiti, "get");
+  const img = document.createElement("img");
+  element.append(img);
   document.body.append(element);
-  const frame = await vi.waitUntil(() => element.querySelector("iframe"));
-  expect(frame.hasAttribute("srcdoc")).toBe(false);
-  expect(frame.title).toBe("Greeting");
-  // Only a same-origin document is accessible through contentDocument.
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+
+  element.object = await readFile(image());
+  await img.decode();
+  const first = img.src;
+  element.object = await readFile(image(2));
+  await img.decode();
+  expect(img.naturalWidth).toBe(2);
+  expect(revoke).toHaveBeenCalledWith(first);
+  const second = img.src;
+  element.object = undefined;
+  expect(img.hasAttribute("src")).toBe(false);
+  expect(revoke).toHaveBeenCalledWith(second);
+  expect(element.firstElementChild).toBe(img);
+  element.remove();
+});
+
+test("nested files supply a video and its poster independently", async () => {
+  const movie = document.createElement("graffiti-file");
+  const cover = document.createElement("graffiti-file");
+  cover.setAttribute("attribute", "poster");
+  const video = document.createElement("video");
+  video.preload = "none";
+  cover.append(video);
+  movie.append(cover);
+  document.body.append(movie);
+
+  movie.object = await readFile(new Blob(["movie"], { type: "video/webm" }));
+  cover.object = await readFile(image());
+  const { src, poster } = video;
+  expect(await (await fetch(src)).text()).toBe("movie");
+  expect((await fetch(poster)).headers.get("Content-Type")).toBe("image/svg+xml");
+
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  cover.object = await readFile(image(2));
+  expect(video.poster).not.toBe(poster);
+  expect(revoke).toHaveBeenCalledWith(poster);
+  cover.object = null;
+  expect(video.hasAttribute("poster")).toBe(false);
+  expect(revoke).not.toHaveBeenCalledWith(src);
+  expect(video.src).toBe(src);
+  movie.remove();
+});
+
+test("HTML requires a sandboxed iframe", async () => {
+  const element = document.createElement("graffiti-file");
+  element.object = await readFile(new Blob(["<p>Hello</p>"], { type: "text/html; charset=utf-8" }));
+  const frame = document.createElement("iframe");
+  const link = document.createElement("a");
+  element.append(frame, link);
+  document.body.append(element);
+  expect(frame.hasAttribute("src")).toBe(false);
+  expect(link.hasAttribute("href")).toBe(false);
+
+  frame.setAttribute("sandbox", "allow-same-origin");
   await vi.waitUntil(() => frame.contentDocument?.body?.textContent === "Hello");
-  element.removeAttribute("sandbox");
+  frame.setAttribute("sandbox", "");
   await vi.waitUntil(() => frame.contentDocument === null);
-  expect(frame.getAttribute("sandbox")).toBe("");
-  expect(get).toHaveBeenCalledTimes(1);
-
-  const error = new Promise(resolve => element.addEventListener("error", resolve, { once: true }));
-  element.setAttribute("accept", "image/*");
-  expect(await error).toMatchObject({ detail: expect.any(GraffitiErrorNotAcceptable) });
-  expect(element.firstElementChild).toBeNull();
-
+  frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+  await vi.waitUntil(() => !frame.hasAttribute("src"));
   element.remove();
 });

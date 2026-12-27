@@ -9,8 +9,8 @@ only the bytes, so include the MIME type alongside them. File names and
 modification times stay local.
 
 ```ts
-const object = { value: { file, type: file.type }, channels: [] };
-const { url } = await graffiti.post(object, session);
+const post = { value: { file, type: file.type }, channels: [] };
+const { url } = await graffiti.post(post, session);
 
 // Make sure the file is available before sharing its URL.
 await graffiti.flush(url, session);
@@ -18,64 +18,102 @@ await graffiti.post({ value: { photo: url }, channels: ["photos"] }, session);
 ```
 
 For a private file, set `allowed` on both the file and the post that links to it.
-Use `await graffiti.sizeOf(object, session)` for an upper bound in bytes before
+Use `await graffiti.sizeOf(post, session)` for an upper bound in bytes before
 posting and `await graffiti.delete(url, session)` to delete the file.
 
 ## Read a file
 
-```ts
-import { getFile } from "@graffiti-garden/helper-files";
+`fileSchema(types?)` returns a JSON Schema that requires the file bytes in
+`value.file` and the MIME type in `value.type`.
 
-const { file, actor, allowed } = await getFile(graffiti, url, ["image/*"], { session });
+```ts
+import { fileSchema } from "@graffiti-garden/helper-files";
+
+const object = await graffiti.get(url, fileSchema(["image/*"]), { session });
+const { value } = object;
 ```
 
-`getFile(graffiti, url, types?, options?)` returns the file as a `Blob` with its
-original MIME type, along with the object's `actor` and `allowed` list.
-The final argument accepts `{ session?, refresh?, maxSize? }` or a session directly.
+Use exact MIME types or wildcards, e.g. `fileSchema(["image/*", "application/pdf"])`.
+Matching ignores case and parameters such as `charset=utf-8`. Omit the list
+or pass `[]` to accept any file, including one without a MIME type.
+If the object doesn't match, `graffiti.get` throws `GraffitiErrorSchemaMismatch`.
 
-Omit `types`, pass `undefined` or pass `[]` to accept any file, including one
-without a MIME type. For example, `getFile(graffiti, url, [], { session })`
-reads a private file of any type. If you supply a nonempty list and none
-of the types match, `getFile` throws `GraffitiErrorNotAcceptable`.
+`value.file` is a `Blob`. You can read it directly with `await value.file.text()`
+or `await value.file.arrayBuffer()`. If you need a `Blob` with its original MIME
+type, use `value.file.slice(0, value.file.size, value.type)`.
+
+Use `graffiti.discover(channels, fileSchema(["image/*"]))` to find images
+posted directly to those channels. In the posting example above, only the
+link was posted to `"photos"`. Read the image using the URL in `value.photo`.
 
 ## Display a file
 
-The helper comes with a web component to make it easy to display Graffiti files in HTML.
-Register it like this:
+Put the elements that display the file inside `<graffiti-file>`. Set attributes,
+styles and event listeners directly on those elements.
+
+```html
+<graffiti-file id="photo">
+  <img alt="A heron in the reeds" width="320">
+  <a download="heron.jpg">Download photo</a>
+</graffiti-file>
+```
+
+Register the web component and set its `object` property to the object
+you got from `graffiti.get` or from a `graffiti.discover` result. The component
+displays that object without fetching it again.
 
 ```js
 import { defineGraffitiFile } from "@graffiti-garden/helper-files";
-defineGraffitiFile(graffiti);
+
+defineGraffitiFile();
+document.querySelector("#photo").object = object;
 ```
 
-Then use it in your HTML with the Graffiti object URL of some posted file:
+The component restores the MIME type and creates one browser URL for all
+its children. It releases the URL when you replace the object, clear it
+with `null` or `undefined`, or remove the component.
+
+| Child | Attribute set by `<graffiti-file>` |
+| --- | --- |
+| `<img>`, `<audio>`, `<video>` | `src` |
+| `<a download>` | `href` |
+| `<iframe sandbox>` | `src` |
+| `<object type="application/pdf">` | `data` for PDF files |
+
+An iframe must have a `sandbox` attribute. Leave it empty for untrusted HTML.
+The helper won't set `src` if both `allow-scripts` and `allow-same-origin` are enabled.
+
+### Video with a poster
+
+Nest two components to supply different files to the same element. The outer
+component sets the video's `src`. The inner one sets its `poster`.
 
 ```html
-<graffiti-file
-  url="…"
-  accept="image/*, video/mp4, audio/*"
-  max-size="1000000"
-  alt="A heron in the reeds"
-  width="320"
-></graffiti-file>
+<graffiti-file id="movie">
+  <graffiti-file id="cover" attribute="poster">
+    <video controls playsinline></video>
+  </graffiti-file>
+</graffiti-file>
 ```
 
-The element renders images, audio, video, HTML, and PDFs.
-Other types are rendered with a download link.
-You can use the arguments `url`, `accept`, `max-size`, and `refresh`,
-corresponding to their arguments in `getFile`.
-Omit `accept` or use `accept=""` to accept any file.
+```js
+const [movie, cover] = await Promise.all([
+  graffiti.get(movieUrl, fileSchema(["video/*"])),
+  graffiti.get(coverUrl, fileSchema(["image/*"])),
+]);
+document.querySelector("#movie").object = movie;
+document.querySelector("#cover").object = cover;
+```
 
-Most other attributes, like `alt` and `width`, pass through to the native element, with some exceptions.
-The ID and inline event handlers stay on `<graffiti-file>`. The file itself
-determines the source and MIME type, so `src`, `srcset`, `srcdoc`, `href`,
-`data` and `type` stay on `<graffiti-file>` too.
+### With Vue
 
-HTML files open in an iframe with `sandbox=""` by default.
-Set `sandbox` on `<graffiti-file>` to choose the
-permissions. Changing them reloads the iframe using the same file.
+Register `<graffiti-file>` before mounting your app. With the
+[Graffiti Vue plugin](../../plugins/vue), pass it the object from `<graffiti-get>`.
 
-`el.session` can be set in JavaScript for private files, and
-`el.accept` can be given an actual list as with `getFile` rather than
-just a comma-separated string.
-Read failures dispatch an `error` event with the exception in `event.detail`.
+```html
+<graffiti-get :url="url" :schema="fileSchema(['image/*'])" v-slot="{ object }">
+  <graffiti-file :object="object">
+    <img alt="A heron in the reeds" loading="lazy">
+  </graffiti-file>
+</graffiti-get>
+```

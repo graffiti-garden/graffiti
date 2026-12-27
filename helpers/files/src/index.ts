@@ -1,3 +1,2 @@
-export { getFile, type GraffitiFile } from "./files.js";
-export { GraffitiErrorNotAcceptable } from "./accept.js";
+export { fileSchema } from "./file-schema.js";
 export { defineGraffitiFile } from "./graffiti-file.js";
