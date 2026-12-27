@@ -51,7 +51,7 @@ In realtime mode, a fresh `discover` still queries storage but subsequent `conti
 
 When discovering across multiple channels, you may see the same `object.url` more than once with different `channels`.
 
-To increase `maxSize`, start a new `discover`. Increasing it on a live cursor throws `GraffitiErrorCursorExpired`.
+To increase `maxSize`, start a new `discover`. Increasing it when the cursor or any queried channel is already live throws `GraffitiErrorCursorExpired`.
 
 For explicit storage confirmation, such as before sharing a link outside the app, [`flush`](https://api.graffiti.garden/classes/Graffiti.html#flush) the `post` or `delete`. Flushing a post skips its grace period. Deletions have no grace period.
 

@@ -752,7 +752,7 @@ test.each(["post", "deletion"])("a higher limit expires a live cursor before sto
   expect(read).not.toHaveBeenCalled();
 });
 
-test("only live cursors restrict increases, using the last page's effective maxSize", async () => {
+test("a read can raise maxSize when opening a room, then uses the last page's effective limit", async () => {
   const { graffiti, cursor, session } = await setup(false);
   async function advance(cursor: string, maxSize?: number) {
     const end = await graffiti.continueDiscover(cursor, { session, maxSize }).next();
@@ -987,4 +987,44 @@ test("public cache eviction cannot hide a retained private post from fresh disco
   const schema = { properties: { url: { const: object.url } } };
   for await (const entry of graffiti.discover(["game"], schema, session)) hits.push(entry);
   expect(hits).toEqual([{ object }]);
+});
+
+test("a deferred private read stays ahead of new public notices", async () => {
+  const { graffiti, raw, session, peer, cursor } = await setup();
+  const post = { actor: peer.actor, channels: ["game"], value: {} };
+  async function notify(url: string, recipient: string | null = null) {
+    const object = { ...post, url, ...(recipient && { allowed: [recipient] }) };
+    await raw.receive({ actor: peer.actor, url, size: await graffiti.sizeOf(object), tombstone: true }, recipient);
+  }
+  raw.body.request.mockImplementation(async ({ url, recipient }) => {
+    // Each page has time for one body request.
+    await new Promise(resolve => setTimeout(resolve, 75));
+    if (url === "test:first") await notify("test:private", session.actor);
+    return graffitiToCBOR({ ...post, url, channels: [], ...(recipient && { allowed: [recipient] }) });
+  });
+  await notify("test:first");
+  const page = graffiti.continueDiscover(cursor, session);
+  expect((await page.next()).value).toMatchObject({ object: { url: "test:first" } });
+  const end = await page.next();
+  if (!end.done) throw new Error("Expected a deferred body");
+  await notify("test:public");
+  const next = graffiti.continueDiscover(end.value.cursor, session);
+  try {
+    expect((await next.next()).value).toMatchObject({ tombstone: true, object: { url: "test:private" } });
+  } finally { await next.return({ cursor: "" }); }
+});
+
+test("a higher limit expires a storage cursor if another caller already activated the channel", async () => {
+  const { graffiti, local, peer, session, raw } = await setup(false);
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1500);
+  const object = await local.post({ channels: ["game"], value: {} }, peer);
+  const skipped = await graffiti.discover(["game"], {}, { session, maxSize: 0 }).next();
+  if (!skipped.done) throw new Error("Expected an empty page");
+  expect(factory).not.toHaveBeenCalled();
+
+  for await (const entry of graffiti.discover(["game"], {}, session)) expect(entry).toMatchObject({ object });
+  await raw.connect();
+  await raw.receive({ object });
+  const next = graffiti.continueDiscover(skipped.value.cursor, session);
+  await expect(next.next()).rejects.toBeInstanceOf(GraffitiErrorCursorExpired);
 });

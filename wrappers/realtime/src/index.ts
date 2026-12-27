@@ -50,8 +50,8 @@ type Cursor = {
   pending?: number[];
   storage: string;
   storageRead: number;
-  // Live cursors only. As in peer subscriptions, null represents Infinity.
   expires?: number;
+  // The channel can go live between reads. As on the wire, null means Infinity.
   maxSize?: number | null;
 };
 
@@ -373,7 +373,8 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           !Number.isSafeInteger(parsed.sequence) ||
           (parsed.pending !== undefined && (!Array.isArray(parsed.pending) ||
             parsed.pending.length > MAX_LIVE_ENTRIES || !parsed.pending.every(Number.isSafeInteger))) ||
-          (parsed.expires !== undefined && (!Number.isFinite(parsed.expires) || !validLimit(parsed.maxSize)))) {
+          (parsed.expires !== undefined && !Number.isFinite(parsed.expires)) ||
+          ((parsed.expires !== undefined || parsed.maxSize !== undefined) && !validLimit(parsed.maxSize))) {
         throw new Error();
       }
     } catch { throw new GraffitiErrorCursorExpired("Invalid realtime cursor"); }
@@ -393,7 +394,8 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     const maxSize = options.maxSize ?? DEFAULT_DISCOVER_MAX_SIZE;
     const liveCursor = cursor?.expires !== undefined;
     // Storage can lag behind live delivery and replay a previously skipped change.
-    if (liveCursor && maxSize > (cursor.maxSize ?? Infinity)) {
+    if (cursor && maxSize > (cursor.maxSize ?? Infinity) &&
+        (liveCursor || channels.some(channel => this.connections.get(channel)?.room))) {
       throw new GraffitiErrorCursorExpired("Increasing maxSize requires a new discovery");
     }
     const validate = await compileGraffitiObjectSchema(schema);
@@ -429,8 +431,11 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     };
     // Only one peer body request per page at a time. Neither storage nor
     // complete live updates should wait for a missing body.
-    const notices = new Map<string, { entry: Entry; matched: string[] }>();
-    const pending = cursor?.pending && new Set(cursor.pending);
+    // Reserve deferred reads in cursor order before scanning the public and
+    // private views. Filling a slot preserves its place ahead of new work.
+    const notices = new Map<number, { entry: Entry; matched: string[] } | undefined>();
+    for (const id of cursor?.pending ?? []) notices.set(id, undefined);
+    let resuming = notices.size > 0;
     let fetching = false;
     let ready: { entry: Entry; object: GraffitiObjectBase } | undefined;
     let storageReady = false;
@@ -482,26 +487,30 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           ready = undefined;
           if (result) yield result;
         }
-        const live = (sequence < through || pending?.size) && schema !== false
+        const live = (sequence < through || resuming) && schema !== false
           ? this.visibleEntries(view, publicView, options.session?.actor) : [];
         for (const entry of live) {
-          if (entry.sequence > through || (entry.sequence <= sequence && !pending?.has(entry.sequence))) continue;
+          if (entry.sequence > through) continue;
+          if (entry.sequence <= sequence && !(resuming && notices.has(entry.sequence))) continue;
           const matched = entry.object.channels.filter(channel => channels.includes(channel));
           if (!matched.length) continue;
           if ("read" in entry.object) {
             if (maxSize !== Infinity && entry.object.sizeFor(matched) > maxSize) continue;
-            notices.set(entry.object.url, { entry, matched });
+            notices.set(entry.sequence, { entry, matched });
             if (notices.size > MAX_LIVE_ENTRIES) throw new GraffitiErrorCursorExpired("Too many pending bodies; restart discovery");
             continue;
           }
+          if (resuming) notices.delete(entry.sequence);
           const result = liveResult(entry, await this.readEntry(entry, matched, options.session?.actor, maxSize));
           if (result) yield result;
         }
-        pending?.clear();
+        resuming = false;
         sequence = through;
         while (view && !storageReady && !fetching && !ready && notices.size) {
-          const { entry, matched } = notices.values().next().value!;
-          notices.delete(entry.object.url);
+          const [id, notice] = notices.entries().next().value!;
+          notices.delete(id);
+          if (!notice) continue;
+          const { entry, matched } = notice;
           if (current(entry.object.url) !== entry) continue;
           fetching = true;
           void this.readEntry(entry, matched, options.session?.actor, maxSize).then(object => {
@@ -532,10 +541,11 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
             actor: options.session?.actor ?? null,
             sequence: view ? sequence : startSequence,
             // Resume only the unstarted reads, without replaying newer frames.
-            pending: notices.size ? Array.from(notices.values(), ({ entry }) => entry.sequence) : undefined,
+            pending: notices.size ? [...notices.keys()] : undefined,
             storage: result.value.cursor,
             storageRead,
-            ...(view ? { expires: Date.now() + LIVE_WINDOW, maxSize: maxSize === Infinity ? null : maxSize } : {}),
+            maxSize: maxSize === Infinity ? null : maxSize,
+            expires: view ? Date.now() + LIVE_WINDOW : undefined,
           } satisfies Cursor) };
         }
         next = readStorage();
