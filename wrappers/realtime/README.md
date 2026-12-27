@@ -45,13 +45,9 @@ try {
 
 ## Adaptive Switching to Peer-to-Peer
 
-A `post`, `delete`, or `discover` opens a peer room if another operation on the same channel is still running or finished within the last second. A one-off or infrequent operation uses the underlying implementation. The wrapper returns to storage-only mode after 5 seconds of inactivity. A deletion keeps a room open only if the wrapper already knows the object's channels.
+Repeating an operation on a channel, whether it is repeated `post`, `delete`, or `discover`, within one second of its previous completion opens a peer room. Overlapping operations also count. A one-off or infrequent operation uses the underlying implementation. After 5 seconds of inactivity, the wrapper closes the room and returns to storage-only mode.
 
 In realtime mode, a fresh `discover` still queries storage but subsequent `continueDiscover` calls only reach into persistent storage every 20 seconds, even when other peers aren't present. This vastly reduces load on the storage servers during continuous polling.
-
-When discovering across multiple channels, you may see the same `object.url` more than once with different `channels`.
-
-To increase `maxSize`, start a new `discover`. Increasing it when the cursor or any queried channel is already live throws `GraffitiErrorCursorExpired`.
 
 For explicit storage confirmation, such as before sharing a link outside the app, [`flush`](https://api.graffiti.garden/classes/Graffiti.html#flush) the `post` or `delete`. Flushing a post skips its grace period. Deletions have no grace period.
 

@@ -354,10 +354,9 @@ export abstract class Graffiti {
    * changes already obtained locally since the cursor.
    *
    * The same per-object 32 KiB default size limit as {@link discover} applies,
-   * including to tombstones. Increasing {@link GraffitiReadOptions.maxSize | `options.maxSize`}
-   * may expire the cursor. A continuation must not return objects or tombstones
-   * previously skipped for exceeding the limit. To include those objects, start
-   * a new {@link discover} with the larger limit.
+   * including to tombstones. Previously skipped options are not returned in the
+   * continuation, even if they are now under the size limit with a newly
+   * supplied {@link GraffitiReadOptions.maxSize | `options.maxSize`}.
    *
    * @throws {@link GraffitiErrorCursorExpired} upon iteration
    * if the cursor is invalid or expired.
