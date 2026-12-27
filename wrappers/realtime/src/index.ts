@@ -16,6 +16,7 @@ import {
   compileGraffitiObjectSchema,
   maskGraffitiObject,
   fitsMaxSize,
+  limitObjectSize,
   DEFAULT_DISCOVER_MAX_SIZE,
   normalizeGraffitiReadOptions,
   unpackObjectUrl,
@@ -36,7 +37,7 @@ type Entry = Change<GraffitiObjectBase | Notice> & {
 type Subscription = { finished: number; pending: number; limits: number[]; lastLimit: number; room?: Channel };
 type View = {
   entries: Map<string, Entry>;
-  requests: WeakMap<object, Map<Entry, { channels: string[]; maxSize: number }>>;
+  requests: WeakMap<object, Set<Entry>>;
   // A cursor older than this has lost changes from the bounded live window.
   expiredThrough: number;
   changed: ReturnType<typeof Promise.withResolvers<void>>;
@@ -118,7 +119,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   get = async <Schema extends JSONSchema>(
     ...[url, schema, options]: Parameters<typeof Graffiti.prototype.get<Schema>>
   ): Promise<GraffitiObject<Schema>> => {
-    const { session, refresh = false, maxSize } = normalizeGraffitiReadOptions(options);
+    const { session, refresh = false, maxSize = Infinity } = normalizeGraffitiReadOptions(options);
     if (refresh) return this.graffiti.get<Schema>(url, schema, options);
     const view = this.views.get(session?.actor ?? null);
     const publicView = this.views.get(null);
@@ -129,11 +130,12 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     const publicEntry = publicView?.entries.get(objectUrl);
     const entry = own ?? (publicEntry?.object.actor !== session?.actor ? publicEntry : undefined);
     if (entry) {
-      const body = entry.tombstone ? null : await this.body(entry, [], maxSize ?? Infinity);
-      if (body === null) throw new GraffitiErrorNotFound("Object not found");
+      if (entry.tombstone || ("read" in entry.object && !entry.object.fits([], maxSize))) {
+        throw new GraffitiErrorNotFound("Object not found");
+      }
+      const body = await this.body(entry);
       if (body) {
-        const object = maskGraffitiObject(body, [], session?.actor);
-        if (!await fitsMaxSize(object, maxSize ?? Infinity)) throw new GraffitiErrorNotFound("Object not found");
+        const object = await limitObjectSize(maskGraffitiObject(body, [], session?.actor), maxSize);
         const validate = await compileGraffitiObjectSchema(schema);
         if (!validate(object)) throw new GraffitiErrorSchemaMismatch("Object does not match the supplied schema");
         return structuredClone(object);
@@ -308,6 +310,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
     if (previous && previous.object.actor !== object.actor) return;
     // Keep a body once we've received it, even if another room sends only a notice.
     const source = previous && "value" in previous.object ? previous.object : object;
+    // Channels are an unordered set. Merging room notices can change their order.
     const channels = previous
       ? [...new Set([...previous.object.channels, ...object.channels])]
       : object.channels;
@@ -329,10 +332,10 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
   }
 
   // Completed requests enter discovery just like a full change from the peer.
-  private async body(entry: Entry, channels: string[], maxSize: number) {
+  private async body(entry: Entry) {
     const { view, object, tombstone } = entry;
     if (!("read" in object)) return object;
-    const body = await object.read(channels, maxSize, tombstone);
+    const body = await object.read(tombstone);
     if (body && view.entries.get(object.url) === entry && entry.received > Date.now() - LIVE_WINDOW) {
       this.remember(view, { object: body, tombstone });
     }
@@ -341,20 +344,19 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
 
   // A slow peer must not consume another peer's whole live window.
   // The first request drains this peer's queue in insertion order.
-  private async request(entry: Entry, channels: string[], maxSize: number) {
-    const { object, view } = entry;
-    if (!("read" in object) || (maxSize !== Infinity && object.sizeFor(channels) > maxSize)) return;
-    let requests = view.requests.get(object.peer);
+  private async request(entry: Entry, peer: object) {
+    const { view } = entry;
+    let requests = view.requests.get(peer);
     if (!requests) {
-      requests = new Map();
-      view.requests.set(object.peer, requests);
+      requests = new Set();
+      view.requests.set(peer, requests);
     }
     if (requests.has(entry) || requests.size >= MAX_LIVE_ENTRIES) return;
-    requests.set(entry, { channels, maxSize });
+    requests.add(entry);
     if (requests.size > 1) return;
-    for (const [next, options] of requests) {
+    for (const next of requests) {
       if (view.entries.get(next.object.url) === next && next.received > Date.now() - LIVE_WINDOW) {
-        await this.body(next, options.channels, options.maxSize).catch(this.report);
+        await this.body(next).catch(this.report);
       }
       requests.delete(next);
     }
@@ -490,7 +492,7 @@ export class GraffitiRealtime extends GraffitiRuntimeTypes {
           const matched = entry.object.channels.filter(channel => channels.includes(channel));
           if (!matched.length) continue;
           if ("read" in entry.object) {
-            void this.request(entry, matched, maxSize);
+            if (entry.object.fits(matched, maxSize)) void this.request(entry, entry.object.peer);
             continue;
           }
           const object = maskGraffitiObject(entry.object, matched, options.session?.actor);

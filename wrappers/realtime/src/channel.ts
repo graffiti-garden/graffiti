@@ -22,8 +22,8 @@ type Metadata = { url: string; actor: string; size: number; tombstone?: true };
 type Message = (Change | Metadata) & { recipient: string | null };
 export type Notice = Pick<GraffitiObjectBase, "url" | "actor" | "channels"> & {
   peer: object;
-  sizeFor: (channels: string[]) => number;
-  read: (channels: string[], maxSize: number, tombstone?: true) => Promise<GraffitiObjectBase | null | undefined>;
+  fits: (channels: string[], limit: number) => boolean;
+  read: (tombstone?: true) => Promise<GraffitiObjectBase | undefined>;
 };
 type Subscription = { proofs: string[]; maxSize: number | null };
 type BodyRequest = Omit<Metadata, "size"> & { recipient: string | null };
@@ -130,9 +130,9 @@ export class Channel {
             recipient === actor ? size : size - channelBytes + encode(channels).length;
           let pending: Promise<GraffitiObjectBase | undefined> | undefined;
           const notice: Notice = {
-            url, actor, channels: [channel], peer, sizeFor,
-            read: async (channels, limit, deleted) => {
-              if (limit !== Infinity && sizeFor(channels) > limit) return null;
+            url, actor, channels: [channel], peer,
+            fits: (channels, limit) => limit === Infinity || sizeFor(channels) <= limit,
+            read: deleted => {
               const request = { url, actor, recipient, ...(deleted ? { tombstone: deleted } : {}) };
               pending ??= this.requestBody(peerId, peer, request, sizeFor([]))
                 .catch(() => undefined) // The sender may leave before the read.
