@@ -1,7 +1,7 @@
 import { GraffitiErrorSchemaMismatch } from "@graffiti-garden/api";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
-import { beforeAll, expect, expectTypeOf, test, vi } from "vitest";
-import { defineGraffitiFile, fileSchema } from "../src/index.js";
+import { expect, expectTypeOf, test } from "vitest";
+import { fileObjectUrl, fileSchema } from "../src/index.js";
 
 const graffiti = new GraffitiLocal({ pouchDBOptions: { name: crypto.randomUUID() } });
 const alice = { actor: "did:example:alice" };
@@ -107,132 +107,38 @@ test("discover can combine fileSchema with another schema", async () => {
   expect(matches).toEqual([[alice.actor, "image/png"]]);
 });
 
-function image(width = 1) {
-  return new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="1"/>'], {
+test("a preview and download share a browser URL for the same file", async () => {
+  const image = new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'], {
     type: "image/svg+xml",
   });
-}
-
-async function readFile(file: Blob) {
-  return graffiti.get(await fileUrl(file), fileSchema());
-}
-
-const earlyElement = document.createElement("graffiti-file");
-beforeAll(async () => {
-  earlyElement.object = await readFile(image());
-  defineGraffitiFile();
-});
-
-test("an object set before registration can be displayed and cleared", async () => {
-  defineGraffitiFile();
-  const img = document.createElement("img");
-  earlyElement.append(img);
-  document.body.append(earlyElement);
+  const url = await fileUrl(image, [bob.actor]);
+  const object = await graffiti.get(url, fileSchema(["image/*"]), { session: bob });
+  const img = new Image();
+  img.src = fileObjectUrl(object);
   await img.decode();
   expect(img.naturalWidth).toBe(1);
 
-  earlyElement.object = null;
-  expect(img.hasAttribute("src")).toBe(false);
-  earlyElement.remove();
-});
-
-test("a preview and download share one browser URL for the retrieved object", async () => {
-  const url = await fileUrl(image(), [bob.actor]);
-  const object = await graffiti.get(url, fileSchema(["image/*"]), { session: bob });
-  const element = document.createElement("graffiti-file");
-  const img = document.createElement("img");
-  img.alt = "A tiny square";
-  element.append(img);
-  element.object = object;
-  document.body.append(element);
-  await img.decode();
-  const src = img.src;
-  expect(img.alt).toBe("A tiny square");
-  expect((await fetch(src)).headers.get("Content-Type")).toBe("image/svg+xml");
-
   const link = document.createElement("a");
-  link.download = "square.svg";
-  element.append(link);
-  await vi.waitUntil(() => link.href === src);
-  element.setAttribute("attribute", "href");
-  await vi.waitUntil(() => !img.hasAttribute("src"));
-  expect(link.href).toBe(src);
-  element.removeAttribute("attribute");
-  await vi.waitUntil(() => img.src === src);
-  img.remove();
-  await vi.waitUntil(() => !img.hasAttribute("src"));
-  expect(link.href).toBe(src);
-
-  const revoke = vi.spyOn(URL, "revokeObjectURL");
-  element.remove();
-  expect(link.hasAttribute("href")).toBe(false);
-  expect(revoke).toHaveBeenCalledWith(src);
+  link.href = fileObjectUrl({ ...object, value: { ...object.value } });
+  expect(link.href).toBe(img.src);
+  const response = await fetch(link.href);
+  expect(response.headers.get("Content-Type")).toBe("image/svg+xml");
+  expect(await response.text()).toBe(await object.value.file.text());
 });
 
-test("replacing or clearing the object releases its URL and keeps the children", async () => {
-  const element = document.createElement("graffiti-file");
-  const img = document.createElement("img");
-  element.append(img);
-  document.body.append(element);
-  const revoke = vi.spyOn(URL, "revokeObjectURL");
-
-  element.object = await readFile(image());
-  await img.decode();
-  const first = img.src;
-  element.object = await readFile(image(2));
-  await img.decode();
-  expect(img.naturalWidth).toBe(2);
-  expect(revoke).toHaveBeenCalledWith(first);
-  const second = img.src;
-  element.object = undefined;
-  expect(img.hasAttribute("src")).toBe(false);
-  expect(revoke).toHaveBeenCalledWith(second);
-  expect(element.firstElementChild).toBe(img);
-  element.remove();
+test("the same Blob can be displayed with different MIME types", async () => {
+  const url = await fileUrl(new Blob(["{}"], { type: "text/plain" }));
+  const object = await graffiti.get(url, fileSchema());
+  const json = { ...object, value: { ...object.value, type: "application/json" } };
+  const textUrl = fileObjectUrl(object);
+  const jsonUrl = fileObjectUrl(json);
+  expect((await fetch(textUrl)).headers.get("Content-Type")).toBe("text/plain");
+  expect((await fetch(jsonUrl)).headers.get("Content-Type")).toBe("application/json");
+  expect(fileObjectUrl(object)).toBe(textUrl);
+  expect(fileObjectUrl(json)).toBe(jsonUrl);
 });
 
-test("nested files supply a video and its poster independently", async () => {
-  const movie = document.createElement("graffiti-file");
-  const cover = document.createElement("graffiti-file");
-  cover.setAttribute("attribute", "poster");
-  const video = document.createElement("video");
-  video.preload = "none";
-  cover.append(video);
-  movie.append(cover);
-  document.body.append(movie);
-
-  movie.object = await readFile(new Blob(["movie"], { type: "video/webm" }));
-  cover.object = await readFile(image());
-  const { src, poster } = video;
-  expect(await (await fetch(src)).text()).toBe("movie");
-  expect((await fetch(poster)).headers.get("Content-Type")).toBe("image/svg+xml");
-
-  const revoke = vi.spyOn(URL, "revokeObjectURL");
-  cover.object = await readFile(image(2));
-  expect(video.poster).not.toBe(poster);
-  expect(revoke).toHaveBeenCalledWith(poster);
-  cover.object = null;
-  expect(video.hasAttribute("poster")).toBe(false);
-  expect(revoke).not.toHaveBeenCalledWith(src);
-  expect(video.src).toBe(src);
-  movie.remove();
-});
-
-test("HTML requires a sandboxed iframe", async () => {
-  const element = document.createElement("graffiti-file");
-  element.object = await readFile(new Blob(["<p>Hello</p>"], { type: "text/html; charset=utf-8" }));
-  const frame = document.createElement("iframe");
-  const link = document.createElement("a");
-  element.append(frame, link);
-  document.body.append(element);
-  expect(frame.hasAttribute("src")).toBe(false);
-  expect(link.hasAttribute("href")).toBe(false);
-
-  frame.setAttribute("sandbox", "allow-same-origin");
-  await vi.waitUntil(() => frame.contentDocument?.body?.textContent === "Hello");
-  frame.setAttribute("sandbox", "");
-  await vi.waitUntil(() => frame.contentDocument === null);
-  frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
-  await vi.waitUntil(() => !frame.hasAttribute("src"));
-  element.remove();
+test("there is no browser URL while loading or when the object is unavailable", () => {
+  expect(fileObjectUrl(undefined)).toBeUndefined();
+  expect(fileObjectUrl(null)).toBeUndefined();
 });

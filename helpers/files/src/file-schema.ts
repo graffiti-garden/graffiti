@@ -1,7 +1,7 @@
 import { GraffitiBytesJSONSchema, type JSONSchema } from "@graffiti-garden/api";
 
-/** Ignore parameters for matching and display, but keep them on the stored type. */
-export function mimeType(type: string) {
+/** Ignore parameters for matching, but keep them on the stored type. */
+function mimeType(type: string) {
   const name = type.split(";", 1)[0].trim().toLowerCase();
   return /^[^/\s,]+\/[^/\s,]+$/.test(name) ? name : "";
 }
