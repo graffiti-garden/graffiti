@@ -1,6 +1,2 @@
-export {
-  postFile, getFile, sizeOfFile,
-  type GraffitiPostFile, type GraffitiFile,
-} from "./files.js";
-export { GraffitiErrorNotAcceptable, isMediaAcceptable } from "./accept.js";
-export { defineGraffitiFile } from "./graffiti-file.js";
+export { fileSchema } from "./file-schema.js";
+export { fileBlobUrl } from "./file-blob-url.js";

@@ -1,88 +1,89 @@
 # Graffiti Files
 
-Store files as Graffiti objects.
+Read and display files stored as Graffiti objects.
 
-```ts
-import { postFile, getFile, sizeOfFile } from "@graffiti-garden/helper-files";
+## Post a file
 
-const input = { file: photo };
-const maxSize = await sizeOfFile(graffiti, input, session);
-const url = await postFile(graffiti, input, session);
-const { file, actor, allowed } = await getFile(
-  graffiti, url, ["image/*"], { session, maxSize },
-);
+By convention, a file is a Graffiti object with value `{ file, type }`, where `file`
+is a [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) or a
+[`File`](https://developer.mozilla.org/en-US/docs/Web/API/File), which might be received from a file picker.
 
-// Later, when the file is no longer needed
-await graffiti.delete(url, session);
+```js
+const file = input.files[0]; // Get file from <input type="file">
+
+// Graffiti only maintains bytes in a Blob/File, so type must be kept explicitly
+const post = { value: { file, type: file.type }, channels: [] };
+const { url } = await graffiti.post(post, session);
+
+// Flush so the file is available before sharing its URL.
+await graffiti.flush(url, session);
+
+// Another smaller object points to the file by its URL
+await graffiti.post({ value: { photo: url, alt: "A picture of..." }, channels: ["photos"] }, session);
 ```
 
-| Call | Result |
-| --- | --- |
-| `postFile(graffiti, { file, allowed? }, session)` | A URL you can include in another post. Accepts a `Blob` or `File`. |
-| `getFile(graffiti, url, types?, options?)` | `{ file: Blob, actor, allowed }`. The final argument accepts `{ session?, refresh?, maxSize? }` or a session directly. |
-| `sizeOfFile(graffiti, { file, allowed? }, session?)` | An upper bound in bytes on the size of the object `postFile` would post. Pass the posting session for a tighter bound. |
+## Read a file
 
-Each file is one object with `{ value: { file, type: file.type }, channels: [], allowed }`.
-`File` extends `Blob`, so you can pass a file straight from a file picker.
-`getFile` returns a `Blob` with the original MIME type. File names and modification
-times stay local.
-
-Omit `types`, pass `undefined` or pass `[]` to accept any file, including one
-without a MIME type. For example, `getFile(graffiti, url, [], { session })`
-reads a private file of any type. If you supply a nonempty list and none
-of the types match, `getFile` throws `GraffitiErrorNotAcceptable`.
-
-## Flushing
-
-Like `graffiti.post`, `postFile` does not flush automatically. Use
-`await graffiti.flush(url, session)` as usual to confirm a write.
-For example, to make sure a file is available before sharing its URL,
-flush the file before posting the link.
+`fileSchema(types?)` returns a JSON Schema for Graffiti files.
+The file type is matched against the list of MIME types, if provided, otherwise any file is accepted.
 
 ```ts
-const url = await postFile(graffiti, { file: photo }, session);
-await graffiti.flush(url, session);
-await graffiti.post({ value: { photo: url }, channels: ["photos"] }, session);
+import { fileSchema } from "@graffiti-garden/helper-files";
+
+const object = await graffiti.get(url, fileSchema(["image/*", "application/pdf"]), { session });
+const { value } = object;
 ```
 
 ## Display a file
 
-The helper comes with a web component to make it easy to display Graffiti files in HTML.
-Register it like this:
+`fileBlobUrl(object)` returns a temporary browser URL for the file, or
+`undefined` if the object is `null` or `undefined`.
 
 ```js
-import { defineGraffitiFile } from "@graffiti-garden/helper-files";
-defineGraffitiFile(graffiti);
+import { fileBlobUrl } from "@graffiti-garden/helper-files";
+
+const link = document.querySelector("a[download]");
+link.graffitiFile = object.value.file; // Keep the Blob alive with the link.
+link.href = fileBlobUrl(object);
 ```
 
-Then use it in your HTML with the Graffiti object URL of some posted file:
+Keep the object or its original `Blob` for as long as you use the browser URL,
+otherwise the URL will be revoked by the garbage collector.
+
+### With Vue
+
+With the [Graffiti Vue plugin](../../plugins/vue), simply do:
 
 ```html
-<graffiti-file
-  url="…"
-  accept="image/*, video/mp4, audio/*"
-  max-size="1000000"
-  alt="A heron in the reeds"
-  width="320"
-></graffiti-file>
+<graffiti-get :url="url" :schema="fileSchema(['image/*'])" v-slot="{ object }">
+  <img :src="fileBlobUrl(object)" alt="A heron in the reeds" loading="lazy">
+</graffiti-get>
 ```
 
-The element renders images, audio, video, HTML, and PDFs.
-Other types are rendered with a download link.
-You can use the arguments `url`, `accept`, `max-size`, and `refresh`,
-corresponding to their arguments in `getFile`.
-Omit `accept` or use `accept=""` to accept any file.
+Vue handles the lifecycle work of keeping the object alive itself.
 
-Most other attributes, like `alt` and `width`, pass through to the native element, with some exceptions.
-The ID and inline event handlers stay on `<graffiti-file>`. The file itself
-determines the source and MIME type, so `src`, `srcset`, `srcdoc`, `href`,
-`data` and `type` stay on `<graffiti-file>` too.
+With `v-if` you can display multiple file types:
 
-HTML files open in an iframe with `sandbox=""` by default.
-Set `sandbox` on `<graffiti-file>` to choose the
-permissions. Changing them reloads the iframe using the same file.
+```html
+<graffiti-get
+  :url="url"
+  :schema="fileSchema(['image/*', 'application/pdf'])"
+  v-slot="{ object }"
+>
+  <template v-if="object">
+    <img
+      v-if="object.value.type.trimStart().toLowerCase().startsWith('image/')"
+      :src="fileBlobUrl(object)"
+      alt="Preview"
+    >
+    <object v-else :data="fileBlobUrl(object)" type="application/pdf"></object>
+    <a :href="fileBlobUrl(object)" download>Download</a>
+  </template>
+</graffiti-get>
+```
 
-`el.session` can be set in JavaScript for private files, and
-`el.accept` can be given an actual list as with `getFile` rather than
-just a comma-separated string.
-Read failures dispatch an `error` event with the exception in `event.detail`.
+And you can bind to multiple properties to different file URLs:
+
+```html
+<video :src="fileBlobUrl(movie)" :poster="fileBlobUrl(cover)" controls></video>
+```
