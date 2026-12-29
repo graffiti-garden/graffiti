@@ -1,7 +1,7 @@
 {
   "name": "@graffiti-garden/helper-files",
   "version": "0.0.0",
-  "description": "Find and display files stored as ordinary Graffiti objects",
+  "description": "Read and display files stored as Graffiti objects",
   "type": "module",
   "types": "./dist/index.d.ts",
   "module": "./dist/esm/index.js",
