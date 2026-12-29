@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { effectScope, ref, shallowRef, type EffectScope } from "vue";
+import { effectScope, ref, shallowRef, watch, type EffectScope } from "vue";
 import type { GraffitiSession } from "@graffiti-garden/api";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { GraffitiSynchronize } from "@graffiti-garden/wrapper-synchronize";
@@ -51,6 +51,24 @@ it.each(["options", "legacy"])("reacts to session changes in all read composable
     await local.delete(object.url, { actor: object.actor });
     await local.deleteMedia(mediaUrl, { actor: object.actor });
   }
+});
+
+it("can refresh from a watcher when the first poll finishes", async () => {
+  const continuation = vi.spyOn(local, "continueDiscover");
+  let refresh: Promise<void> | undefined;
+  const discovery = scope.run(() => {
+    const result = useGraffitiDiscover([], {}, { refresh: false });
+    watch(result.isFirstPoll, first => {
+      if (!first) refresh = result.poll();
+    });
+    return result;
+  })!;
+
+  await discovery.poll();
+  await refresh;
+  expect(continuation).toHaveBeenCalledExactlyOnceWith(
+    expect.any(String), expect.objectContaining({ refresh: true }),
+  );
 });
 
 it.each(["options", "legacy"])("reacts to autopoll without restarting discovery (%s)", async (shape) => {
