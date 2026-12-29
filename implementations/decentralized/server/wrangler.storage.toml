@@ -13,10 +13,6 @@ enabled = false
 binding = "STORAGE"
 bucket_name = "graffiti-bucket-v2"
 
-[[durable_objects.bindings]]
-name = "DESTINATION"
-class_name = "StorageBucketDO"
-
 [[migrations]]
 tag = "migration-storage-1"
 new_sqlite_classes = ["StorageBucketDO"]

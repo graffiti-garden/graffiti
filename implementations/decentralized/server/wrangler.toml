@@ -7,7 +7,6 @@ main = "worker/index.ts"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "graffiti-db-v2"
 database_id = "32c51f9e-fabe-41ea-9ad6-5a6436a67cc7"
 
 # The private Worker owns the active buckets and their R2 storage.
@@ -21,18 +20,12 @@ class_name = "StorageBucketDO"
 binding = "STORAGE"
 bucket_name = "graffiti-bucket"
 
-[[durable_objects.bindings]]
-name = "ORIGINAL_BUCKETS"
-class_name = "StorageBucketDO"
-
 [[migrations]]
 tag = "storage-buckets-v1"
 new_sqlite_classes = ["StorageBucketDO"]
 
 [vars]
 BASE_HOST = "graffiti.actor"
-# Keep old clients from publishing announcements that current clients cannot read.
-REJECT_LEGACY_ANNOUNCEMENTS = true
 
 [[routes]]
 pattern = "graffiti.actor"

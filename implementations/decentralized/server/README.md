@@ -44,20 +44,16 @@ reload.
 
 ### graffiti.actor
 
-The public Worker (`wrangler.toml`) uses `graffiti-db-v2` and calls the
-private storage Worker through `BUCKETS`. Despite its name,
-`graffiti-migration-storage` owns the active Durable Objects and uses
-`graffiti-bucket-v2` (`wrangler.storage.toml`). Keep that Worker and its name.
-The original namespace and R2 bucket remain paired on the public Worker.
+The public Worker calls `graffiti-migration-storage` through `BUCKETS`. That
+Worker owns the live storage buckets. Keep both Worker names and migration
+histories. The public Worker's R2 bucket belongs to the original namespace.
 
-`npm run build` checks both Workers with a dry run. `npm run deploy`
-deploys the storage Worker first, then the public Worker.
+`npm run deploy` deploys the storage Worker first, then the public Worker.
 
 ### First time deployments
 
 For a new installation, one Worker is enough. In `wrangler.toml`, remove
-the external `BUCKETS` binding, rename `ORIGINAL_BUCKETS` to `BUCKETS` and
-remove `REJECT_LEGACY_ANNOUNCEMENTS`.
+`script_name` from `BUCKETS`.
 
 1. [Create a D1 database](https://developers.cloudflare.com/d1/get-started/#2-create-a-database) either
    using the Cloudflare dashboard or the `wrangler` CLI:
@@ -66,12 +62,11 @@ remove `REJECT_LEGACY_ANNOUNCEMENTS`.
    npx wrangler d1 create graffiti-db
    ```
 
-   Copy the database name, and ID into your `wrangler.toml` file:
+   Copy the database ID into your `wrangler.toml` file:
 
    ```toml
    [[d1_databases]]
    binding = "DB"
-   database_name = "graffiti-db"
    database_id = "12345678-YOUR-DATA-BASE-ID0000000000"
    ```
 

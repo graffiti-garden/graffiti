@@ -8,7 +8,6 @@ export type Bindings = {
   STORAGE: R2Bucket;
   BUCKETS: DurableObjectNamespace<StorageBucketDO>;
   BASE_HOST: string;
-  REJECT_LEGACY_ANNOUNCEMENTS?: boolean;
 };
 
 export function getOrigin(context: Context) {
