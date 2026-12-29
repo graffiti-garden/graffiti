@@ -38,7 +38,7 @@
     "@graffiti-garden/implementation-local": "^1.8.0",
     "@vitest/browser-playwright": "^4.0.17",
     "esbuild": "^0.28.2",
-    "playwright": "1.65.2",
+    "playwright": "1.66.1",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vitest": "^4.0.17"
