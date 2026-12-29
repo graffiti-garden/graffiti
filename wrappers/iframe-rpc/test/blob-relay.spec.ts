@@ -18,9 +18,10 @@ it("forwards object and media Blobs across three iframe boundaries without readi
   } as const;
   const post = vi.fn(async (object: GraffitiPostObject<typeof schema>, { actor }: GraffitiSession) =>
     ({ ...object, url: "graffiti:test", actor }));
+  const flush = vi.fn();
   const postMedia = vi.fn(async (_media: GraffitiPostMedia) => "graffiti:media");
   const root = serveGraffiti({
-    sessionEvents: new EventTarget(), post, postMedia,
+    sessionEvents: new EventTarget(), post, flush, postMedia,
   } as unknown as Graffiti);
   type RelayWindow = Window & typeof globalThis & {
     client: GraffitiRpcClient;
@@ -61,6 +62,9 @@ it("forwards object and media Blobs across three iframe boundaries without readi
     expect(stored).not.toBeInstanceOf(File);
     expect(stored.size).toBe(data.size);
     expect(post.mock.calls[0][1]).toEqual(session);
+
+    await leaf.client.flush(object, session);
+    expect(flush).toHaveBeenCalledWith(object.url, session);
 
     await expect(leaf.client.postMedia({ data }, session)).resolves.toBe("graffiti:media");
     const upload = postMedia.mock.calls[0][0].data;

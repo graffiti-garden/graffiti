@@ -126,7 +126,7 @@ export class GraffitiRpcClient extends Graffiti {
 
     for (const method of simpleMethods) {
       (this as any)[method] = async (...args: unknown[]) => {
-        if (method === "get" || method === "delete") {
+        if (method === "get" || method === "delete" || method === "flush") {
           args[0] = unpackObjectUrl(args[0] as string | GraffitiObjectUrl);
         }
         const snapshot = cloneArgs(args);

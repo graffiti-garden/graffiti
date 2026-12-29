@@ -325,7 +325,7 @@ test("the grace period delays new posts but lets deletions through", async () =>
   const read = (url: string) => reader.get(url, {}, { session: author, refresh: true });
 
   const published = await writer.post(draft(), author);
-  await writer.flush(published.url, author);
+  await writer.flush(published, author);
   expect(await read(published.url)).toEqual(published);
 
   const pending = await writer.post(draft(), author);

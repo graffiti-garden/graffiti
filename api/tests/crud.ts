@@ -377,7 +377,7 @@ export const graffitiCRUDTests = (
 
         // Flush before getting from graffiti2 to ensure that
         // the post has propagated to the other instance.
-        await graffiti1.flush(posted.url, session1);
+        await graffiti1.flush(posted, session1);
         const gotten2 = await graffiti2.get(posted, {}, { session: session1 });
         expect(gotten1).toEqual(posted);
         expect(gotten2).toEqual(posted);
@@ -389,7 +389,7 @@ export const graffitiCRUDTests = (
         );
 
         // Flush to ensure that the delete has propagated to the other instance.
-        await graffiti1.flush(posted.url, session1);
+        await graffiti1.flush({ url: posted.url }, session1);
         // Since these are different graffiti instances, a refresh may
         // be needed to see the deletion.
         await expect(graffiti2.get(posted, {}, { session: session1, refresh: true })).rejects.toThrow(
@@ -425,7 +425,7 @@ export const graffitiCRUDTests = (
 
         // Adding the session tightens the estimate
         const estimateWithoutSession =
-          await graffiti.sizeOf(draft);
+          await graffiti.sizeOf(draft, null);
         const estimateWithSession =
           await graffiti.sizeOf(draft, session);
         expect(estimateWithSession).toBeLessThanOrEqual(estimateWithoutSession);

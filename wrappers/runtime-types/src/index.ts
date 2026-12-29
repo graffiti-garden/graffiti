@@ -126,14 +126,17 @@ export class GraffitiRuntimeTypes implements Graffiti {
   };
 
   flush: Graffiti["flush"] = (...args) => {
-    const typedArgs = tuple([url(), GraffitiSessionSchema]).parse(args);
+    const typedArgs = tuple([
+      GraffitiObjectUrlSchema,
+      GraffitiSessionSchema,
+    ]).parse(args);
     return this.graffiti.flush(...typedArgs);
   };
 
   sizeOf: Graffiti["sizeOf"] = (...args) => {
     const typedArgs = tuple([
       GraffitiPostObjectSchema,
-      optional(GraffitiSessionSchema),
+      GraffitiOptionalSessionSchema,
     ]).parse(args);
     return this.graffiti.sizeOf(...typedArgs);
   };
