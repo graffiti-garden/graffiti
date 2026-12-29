@@ -249,9 +249,9 @@ export abstract class Graffiti {
    */
   abstract flush(
     /**
-     * The URL returned by the post or deletion to confirm.
+     * The object returned by {@link post} or {@link delete}, or its URL.
      */
-    url: string,
+    url: string | GraffitiObjectUrl,
     /**
      * An implementation-specific object with information to authenticate the
      * {@link GraffitiObjectBase.actor | `actor`}.
@@ -279,7 +279,7 @@ export abstract class Graffiti {
    */
   abstract sizeOf(
     object: GraffitiObjectBase | GraffitiPostObject<{}>,
-    session?: GraffitiSession,
+    session?: GraffitiSession | null,
   ): Promise<number>;
 
   /**

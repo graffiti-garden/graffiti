@@ -655,7 +655,7 @@ export class Protocol implements Graffiti {
 
   flush: Graffiti["flush"] = async (url, session) => {
     this.sessions.resolveSession(session);
-    await this.outbox.flush(url, session);
+    await this.outbox.flush(unpackObjectUrl(url), session);
   };
   // ── END    Publication ─────────────────────────────────────────────────────
 

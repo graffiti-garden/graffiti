@@ -74,6 +74,7 @@ describe("GraffitiRuntimeTypes", () => {
       ["flush", methods.flush, [{}, session]],
       ["flush", methods.flush, [[objectUrl], session]],
       ["flush", methods.flush, ["not a URL", session]],
+      ["flush", methods.flush, [{ url: "not a URL" }, session]],
       ["flush", methods.flush, [objectUrl, {}]],
       ["login", methods.login, [actor]],
       ["login", methods.login, [{ actor: "not a URL" }]],
