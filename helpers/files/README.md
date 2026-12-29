@@ -34,7 +34,7 @@ const { value } = object;
 
 ## Display a file
 
-`fileObjectUrl(object)` returns a temporary browser URL for the file, or
+`fileBlobUrl(object)` returns a temporary browser URL for the file, or
 `undefined` if the object is `null` or `undefined`. Use `object.url` to share
 the file with others.
 
@@ -42,12 +42,16 @@ Keep the object or its original `Blob` for as long as you use the browser URL.
 The URL string alone doesn't keep the file alive. The helper can revoke the
 URL once the browser garbage collects the Blob.
 
+Calls with the same `Blob` and MIME type share a URL. Calling
+`URL.revokeObjectURL` yourself would break other previews and downloads
+that use it.
+
 ```js
-import { fileObjectUrl } from "@graffiti-garden/helper-files";
+import { fileBlobUrl } from "@graffiti-garden/helper-files";
 
 const link = document.querySelector("a[download]");
 link.graffitiFile = object.value.file; // Keep the Blob alive with the link.
-link.href = fileObjectUrl(object);
+link.href = fileBlobUrl(object);
 ```
 
 ### With Vue
@@ -56,7 +60,7 @@ The [Graffiti Vue plugin](../../plugins/vue) keeps the object for you.
 
 ```html
 <graffiti-get :url="url" :schema="fileSchema(['image/*'])" v-slot="{ object }">
-  <img :src="fileObjectUrl(object)" alt="A heron in the reeds" loading="lazy">
+  <img :src="fileBlobUrl(object)" alt="A heron in the reeds" loading="lazy">
 </graffiti-get>
 ```
 
@@ -71,12 +75,12 @@ Here an image and a PDF have different previews but share the same download link
 >
   <template v-if="object">
     <img
-      v-if="object.value.type.toLowerCase().startsWith('image/')"
-      :src="fileObjectUrl(object)"
+      v-if="object.value.type.trimStart().toLowerCase().startsWith('image/')"
+      :src="fileBlobUrl(object)"
       alt="Preview"
     >
-    <object v-else :data="fileObjectUrl(object)" type="application/pdf"></object>
-    <a :href="fileObjectUrl(object)" download>Download</a>
+    <object v-else :data="fileBlobUrl(object)" type="application/pdf"></object>
+    <a :href="fileBlobUrl(object)" download>Download</a>
   </template>
 </graffiti-get>
 ```
@@ -84,5 +88,5 @@ Here an image and a PDF have different previews but share the same download link
 For a video with a poster, use a different file for each attribute.
 
 ```html
-<video :src="fileObjectUrl(movie)" :poster="fileObjectUrl(cover)" controls></video>
+<video :src="fileBlobUrl(movie)" :poster="fileBlobUrl(cover)" controls></video>
 ```

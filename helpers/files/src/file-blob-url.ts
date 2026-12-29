@@ -11,11 +11,12 @@ const release = new FinalizationRegistry<string>(url => URL.revokeObjectURL(url)
  * is null or undefined. The same Blob and MIME type share a URL.
  *
  * Keep the object or its original Blob for as long as you use the URL.
- * Once the Blob is garbage collected, the helper can revoke the URL.
+ * Leave revocation to the helper so other callers can keep using the URL.
+ * The helper can revoke it once the Blob is garbage collected.
  */
-export function fileObjectUrl(object: FileObject): string;
-export function fileObjectUrl(object: FileObject | null | undefined): string | undefined;
-export function fileObjectUrl(object: FileObject | null | undefined) {
+export function fileBlobUrl(object: FileObject): string;
+export function fileBlobUrl(object: FileObject | null | undefined): string | undefined;
+export function fileBlobUrl(object: FileObject | null | undefined) {
   if (!object) return;
 
   const { file, type } = object.value;

@@ -1,7 +1,7 @@
 import { GraffitiErrorSchemaMismatch } from "@graffiti-garden/api";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { expect, expectTypeOf, test } from "vitest";
-import { fileObjectUrl, fileSchema } from "../src/index.js";
+import { fileBlobUrl, fileSchema } from "../src/index.js";
 
 const graffiti = new GraffitiLocal({ pouchDBOptions: { name: crypto.randomUUID() } });
 const alice = { actor: "did:example:alice" };
@@ -114,12 +114,12 @@ test("a preview and download share a browser URL for the same file", async () =>
   const url = await fileUrl(image, [bob.actor]);
   const object = await graffiti.get(url, fileSchema(["image/*"]), { session: bob });
   const img = new Image();
-  img.src = fileObjectUrl(object);
+  img.src = fileBlobUrl(object);
   await img.decode();
   expect(img.naturalWidth).toBe(1);
 
   const link = document.createElement("a");
-  link.href = fileObjectUrl({ ...object, value: { ...object.value } });
+  link.href = fileBlobUrl({ ...object, value: { ...object.value } });
   expect(link.href).toBe(img.src);
   const response = await fetch(link.href);
   expect(response.headers.get("Content-Type")).toBe("image/svg+xml");
@@ -130,15 +130,15 @@ test("the same Blob can be displayed with different MIME types", async () => {
   const url = await fileUrl(new Blob(["{}"], { type: "text/plain" }));
   const object = await graffiti.get(url, fileSchema());
   const json = { ...object, value: { ...object.value, type: "application/json" } };
-  const textUrl = fileObjectUrl(object);
-  const jsonUrl = fileObjectUrl(json);
+  const textUrl = fileBlobUrl(object);
+  const jsonUrl = fileBlobUrl(json);
   expect((await fetch(textUrl)).headers.get("Content-Type")).toBe("text/plain");
   expect((await fetch(jsonUrl)).headers.get("Content-Type")).toBe("application/json");
-  expect(fileObjectUrl(object)).toBe(textUrl);
-  expect(fileObjectUrl(json)).toBe(jsonUrl);
+  expect(fileBlobUrl(object)).toBe(textUrl);
+  expect(fileBlobUrl(json)).toBe(jsonUrl);
 });
 
 test("there is no browser URL while loading or when the object is unavailable", () => {
-  expect(fileObjectUrl(undefined)).toBeUndefined();
-  expect(fileObjectUrl(null)).toBeUndefined();
+  expect(fileBlobUrl(undefined)).toBeUndefined();
+  expect(fileBlobUrl(null)).toBeUndefined();
 });
