@@ -7,9 +7,11 @@ Read and display files stored as Graffiti objects.
 By convention, a file is a Graffiti object with value `{ file, type }`, where `file`
 is a [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) or a
 [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File), which might be received from a file picker.
-To post:
 
-```ts
+```js
+const file = input.files[0]; // Get file from <input type="file">
+
+// Graffiti only maintains bytes in a Blob/File, so type must be kept explicitly
 const post = { value: { file, type: file.type }, channels: [] };
 const { url } = await graffiti.post(post, session);
 
@@ -35,16 +37,7 @@ const { value } = object;
 ## Display a file
 
 `fileBlobUrl(object)` returns a temporary browser URL for the file, or
-`undefined` if the object is `null` or `undefined`. Use `object.url` to share
-the file with others.
-
-Keep the object or its original `Blob` for as long as you use the browser URL.
-The URL string alone doesn't keep the file alive. The helper can revoke the
-URL once the browser garbage collects the Blob.
-
-Calls with the same `Blob` and MIME type share a URL. Calling
-`URL.revokeObjectURL` yourself would break other previews and downloads
-that use it.
+`undefined` if the object is `null` or `undefined`.
 
 ```js
 import { fileBlobUrl } from "@graffiti-garden/helper-files";
@@ -54,9 +47,12 @@ link.graffitiFile = object.value.file; // Keep the Blob alive with the link.
 link.href = fileBlobUrl(object);
 ```
 
+Keep the object or its original `Blob` for as long as you use the browser URL,
+otherwise the URL will be revoked by the garbage collector.
+
 ### With Vue
 
-The [Graffiti Vue plugin](../../plugins/vue) keeps the object for you.
+With the [Graffiti Vue plugin](../../plugins/vue), simply do:
 
 ```html
 <graffiti-get :url="url" :schema="fileSchema(['image/*'])" v-slot="{ object }">
@@ -64,8 +60,9 @@ The [Graffiti Vue plugin](../../plugins/vue) keeps the object for you.
 </graffiti-get>
 ```
 
-If you accept multiple file types, use `v-if` to choose how to display each one.
-Here an image and a PDF have different previews but share the same download link.
+Vue handles the lifecycle work of keeping the object alive itself.
+
+With `v-if` you can display multiple file types:
 
 ```html
 <graffiti-get
@@ -85,7 +82,7 @@ Here an image and a PDF have different previews but share the same download link
 </graffiti-get>
 ```
 
-For a video with a poster, use a different file for each attribute.
+And you can bind to multiple properties to different file URLs:
 
 ```html
 <video :src="fileBlobUrl(movie)" :poster="fileBlobUrl(cover)" controls></video>
