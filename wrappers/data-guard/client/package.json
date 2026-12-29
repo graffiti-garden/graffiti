@@ -1,6 +1,6 @@
 {
   "name": "@graffiti-garden/wrapper-data-guard",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Ask for permission before a site accesses Graffiti",
   "types": "./dist/index.d.ts",
   "module": "./dist/esm/index.js",
@@ -43,8 +43,8 @@
     "url": "https://github.com/graffiti-garden/graffiti/issues"
   },
   "dependencies": {
-    "@graffiti-garden/api": "^1.9.0",
-    "@graffiti-garden/wrapper-iframe-rpc": "^0.5.0"
+    "@graffiti-garden/api": "^1.11.0",
+    "@graffiti-garden/wrapper-iframe-rpc": "^0.5.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.2",

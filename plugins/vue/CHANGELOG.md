@@ -1,5 +1,14 @@
 # @graffiti-garden/wrapper-vue
 
+## 1.6.1
+
+### Patch Changes
+
+- 2a5060c: Allow a watcher to call `poll()` as soon as `isFirstPoll` becomes `false`.
+- Updated dependencies [1e9de93]
+- Updated dependencies [0bf737b]
+  - @graffiti-garden/api@1.11.0
+
 ## 1.6.0
 
 ### Minor Changes

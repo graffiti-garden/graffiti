@@ -1,5 +1,19 @@
 # @graffiti-garden/api
 
+## 1.11.0
+
+### Minor Changes
+
+- 1e9de93: Like `get` and `delete`, `flush` now accepts either a URL or an object with a `url` property. You can pass the object returned by `post` or `delete` directly to `flush`.
+  
+  `sizeOf` now accepts `null` for the session.
+
+### Patch Changes
+
+- 0bf737b: Keep live discovery responsive while peers fetch missing updates. Prevent delayed posts from undoing recent deletions and preserve private results when public history fills up.
+  
+  Increasing `maxSize` now throws `GraffitiErrorCursorExpired` if the cursor or any queried channel is already live. Start a new `discover` with the larger limit. The API conformance tests accept cursor expiry on an increase and still reject replayed results.
+
 ## 1.10.0
 
 ### Minor Changes
