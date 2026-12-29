@@ -1,8 +1,8 @@
 import type { Graffiti, JSONSchema } from "@graffiti-garden/api";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
-import { GraffitiLocalIdentity } from "./identity";
-import { GraffitiLocalObjects, type GraffitiLocalOptions } from "./objects";
-import { GraffitiLocalMedia } from "./media";
+import { GraffitiLocalIdentity } from "./identity.js";
+import { GraffitiLocalObjects, type GraffitiLocalOptions } from "./objects.js";
+import { GraffitiLocalMedia } from "./media.js";
 
 export type { GraffitiLocalOptions };
 

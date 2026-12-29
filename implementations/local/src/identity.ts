@@ -4,7 +4,7 @@ import type {
   GraffitiLogoutEvent,
   GraffitiSessionInitializedEvent,
 } from "@graffiti-garden/api";
-import { decodeBase64, encodeBase64 } from "./utilities";
+import { decodeBase64, encodeBase64 } from "./utilities.js";
 
 const DID_LOCAL_PREFIX = "did:local:";
 const PENDING_LOGIN_KEY = "graffiti-local-pending-login";
