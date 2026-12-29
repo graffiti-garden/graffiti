@@ -168,8 +168,8 @@ export function useGraffitiDiscover<Schema extends JSONSchema>(
         if (pollPromise) return pollPromise;
 
         if (!syncFailure) error.value = null;
-        let completed = false;
         pollPromise = (async () => {
+          let completed = false;
           let retryDelay: number | undefined;
           try {
             try {
@@ -220,19 +220,19 @@ export function useGraffitiDiscover<Schema extends JSONSchema>(
             // for the render batch window. This prevents an unnecessary
             // wait if all the listener wants is for the poll to finish.
             flushBatch?.();
+            // A watcher can start the next poll as soon as isFirstPoll changes.
+            pollPromise = undefined;
             if (active) {
               if (completed && !syncFailure) {
                 if (restartTimer !== undefined) clearTimeout(restartTimer);
                 restartTimer = undefined;
                 isFirstPoll.value = false;
+                if (autopoll_()) void poll_();
               }
               if (retryDelay !== undefined) restartWatch(retryDelay);
             }
           }
-        })().finally(() => {
-          pollPromise = undefined;
-          if (active && completed && !syncFailure && autopoll_()) void poll_();
-        });
+        })();
         return pollPromise;
       };
       void poll();
