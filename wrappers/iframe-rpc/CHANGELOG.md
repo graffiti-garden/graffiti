@@ -1,5 +1,16 @@
 # @graffiti-garden/wrapper-iframe-rpc
 
+## 0.5.1
+
+### Patch Changes
+
+- 1e9de93: Like `get` and `delete`, `flush` now accepts either a URL or an object with a `url` property. You can pass the object returned by `post` or `delete` directly to `flush`.
+  
+  `sizeOf` now accepts `null` for the session.
+- Updated dependencies [1e9de93]
+- Updated dependencies [0bf737b]
+  - @graffiti-garden/api@1.11.0
+
 ## 0.5.0
 
 ### Minor Changes

@@ -1,5 +1,18 @@
 # @graffiti-garden/implementation-local
 
+## 1.9.1
+
+### Patch Changes
+
+- 1e9de93: Like `get` and `delete`, `flush` now accepts either a URL or an object with a `url` property. You can pass the object returned by `post` or `delete` directly to `flush`.
+  
+  `sizeOf` now accepts `null` for the session.
+- 7e3d439: Fix Node.js ESM imports of Graffiti Local, including the `/identity` and `/media` entry points.
+- Updated dependencies [1e9de93]
+- Updated dependencies [0bf737b]
+  - @graffiti-garden/api@1.11.0
+  - @graffiti-garden/wrapper-runtime-types@0.4.1
+
 ## 1.9.0
 
 ### Minor Changes
