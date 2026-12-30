@@ -8,7 +8,6 @@ import {
   type GraffitiObject,
   type GraffitiObjectBase,
   type GraffitiObjectStream,
-  type GraffitiObjectUrl,
   type GraffitiPostObject,
   type GraffitiReadOptions,
   type GraffitiSession,
@@ -283,7 +282,7 @@ export class Protocol implements Graffiti {
   }
 
   /** Get an actor's bucket */
-  async bucketFor(actor: string) {
+  private async bucketFor(actor: string) {
     let document: DIDDocument;
     try {
       document = await this.dids.resolve(actor);
@@ -673,7 +672,7 @@ export class Protocol implements Graffiti {
 
   /** Check that an announcement matches a storage record. */
   private async verifyAnnouncement(
-    /** Decoded announcement from {@link decodeAnnouncementPayload} */
+    /** Decoded announcement from {@link decodeAnnouncement} */
     decoded: DecodedAnnouncement,
     /** The bytes retrieved from the author's storage bucket */
     recordBytes: Uint8Array,
@@ -1084,52 +1083,40 @@ export class Protocol implements Graffiti {
     if (!deleting && shouldCheckDeletion) await this.resolveDeletion(url, session);
   }
 
-  private async getRecord<Schema extends JSONSchema>(
-    urlOrObject: string | GraffitiObjectUrl,
-    schema: Schema,
-    options: GraffitiReadOptions,
-  ) {
-    const { session, maxSize } = options;
-    const matchesSchema = await compileGraffitiObjectSchema(schema);
-    const url = unpackObjectUrl(urlOrObject);
-
-    // Check the session before serving even a local result.
-    if (session) this.sessions.resolveSession(session);
-
-    // See if the post is in our outbox. If it is, we can use it directly,
-    // otherwise we need to look it up in the inboxes with lookupRecord
-    const pending = await this.outbox.changes.get(url, session);
-    const found = pending
-      ? { object: pending }
-      : await this.lookupRecord("get", url, options);
-    if (!found) throw new GraffitiErrorNotFound("Object not found");
-
-    // Mask the Graffiti channels and allowed lists per the spec
-    const visible = maskGraffitiObject(found.object, [], session?.actor);
-    // And make sure the object isn't exceeding its max size
-    await limitObjectSize(visible, maxSize);
-
-    // Pin the object now that it is all verified but before we do
-    // a final schema match. This ensures that we are not revealing
-    // information to the inboxes about the schema
-    if ("inbox" in found) await this.pinPersonalMessages(found.inbox, found.sources);
-
-    if (!matchesSchema(visible))
-      throw new GraffitiErrorSchemaMismatch(
-        "Object exists but does not match the supplied schema",
-      );
-    return structuredClone(visible);
-  }
-
-  get = <Schema extends JSONSchema>(
-    url: string | GraffitiObjectUrl,
-    schema: Schema,
-    options?: GraffitiReadOptions | GraffitiSession | null,
-  ) => {
+  get: Graffiti["get"] = (urlOrObject, schema, options) => {
     const readOptions = normalizeGraffitiReadOptions(options);
-    return this.sessions.withSessionErrors(readOptions.session, () =>
-      this.getRecord<Schema>(url, schema, readOptions),
-    );
+    const { session, maxSize } = readOptions;
+    return this.sessions.withSessionErrors(session, async () => {
+      const matchesSchema = await compileGraffitiObjectSchema(schema);
+      const url = unpackObjectUrl(urlOrObject);
+
+      // Check the session before serving even a local result.
+      if (session) this.sessions.resolveSession(session);
+
+      // See if the post is in our outbox. If it is, we can use it directly,
+      // otherwise we need to look it up in the inboxes with lookupRecord
+      const pending = await this.outbox.changes.get(url, session);
+      const found = pending
+        ? { object: pending }
+        : await this.lookupRecord("get", url, readOptions);
+      if (!found) throw new GraffitiErrorNotFound("Object not found");
+
+      // Mask the Graffiti channels and allowed lists per the spec
+      const visible = maskGraffitiObject(found.object, [], session?.actor);
+      // And make sure the object isn't exceeding its max size
+      await limitObjectSize(visible, maxSize);
+
+      // Pin the object now that it is all verified but before we do
+      // a final schema match. This ensures that we are not revealing
+      // information to the inboxes about the schema
+      if ("inbox" in found) await this.pinPersonalMessages(found.inbox, found.sources);
+
+      if (!matchesSchema(visible))
+        throw new GraffitiErrorSchemaMismatch(
+          "Object exists but does not match the supplied schema",
+        );
+      return structuredClone(visible);
+    });
   };
 
   /**
@@ -1151,11 +1138,9 @@ export class Protocol implements Graffiti {
     }
 
     // Check if storage was already deleted.
-    // If thats the case, only the failed announcements need to be retried
-    if (deliveryProgress.retryingSends) {
-      await this.announce({ object }, storedSession, deliveryProgress);
-      return object;
-    }
+    // If that's the case, only the failed announcements need to be retried
+    if (deliveryProgress.retryingSends)
+      return this.announce({ object }, storedSession, deliveryProgress);
 
     // 1. Find the storage keys in our own inbox. During a rotation,
     // several keys can hold the same object. Each announcement is
@@ -1223,16 +1208,13 @@ export class Protocol implements Graffiti {
 
     // 4. Announce the deletion hint (an object with no storage reference)
     await this.announce({ object }, storedSession, deliveryProgress);
-    return object;
   }
 
-  delete: Graffiti["delete"] = (url, session) =>
-    this.sessions.withSessionErrors(session, () => {
-      this.sessions.resolveSession(session);
-      return this.outbox.delete(unpackObjectUrl(url), session, () =>
-        this.getRecord(url, {}, { session }),
-      );
-    });
+  delete: Graffiti["delete"] = async (urlOrObject, session) => {
+    this.sessions.resolveSession(session);
+    const url = unpackObjectUrl(urlOrObject);
+    return this.outbox.delete(url, session, () => this.get(url, {}, { session }));
+  };
 
   // ── END    URL lookup and deletion ─────────────────────────────────────────
 
