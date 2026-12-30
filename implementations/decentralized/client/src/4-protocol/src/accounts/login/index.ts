@@ -3,10 +3,19 @@ import { GraffitiModal } from "@graffiti-garden/modal";
 import type { LoginAttempt } from "../sessions/login-attempt.js";
 import type { Sessions } from "../sessions/index.js";
 
-const LOCAL_STORAGE_REMEMBERED_HANDLE_KEY = "graffiti-login-remembered-handle";
+const REMEMBERED_HANDLE_KEY = "graffiti-login-remembered-handle";
+// "default", "handle", or a custom provider's HTTPS URL.
+const LOGIN_METHOD_KEY = "graffiti-login-method";
+
+function parseProvider(address: string) {
+  const endpoint = URL.parse(address);
+  if (endpoint?.protocol === "https:" && !endpoint.username && !endpoint.password)
+    return endpoint;
+}
 
 /** Present login on the current platform and resume the same attempt after redirects. */
 export class Login {
+  private readonly unsavedPreferences = new Map<string, string>();
   private readonly modal: GraffitiModal | undefined =
     typeof window === "undefined"
       ? undefined
@@ -23,16 +32,19 @@ export class Login {
           },
         });
 
-  private getRememberedHandleFromBrowserStorage() {
-    if (typeof window === "undefined") return undefined;
-
+  private readPreference(key: string) {
     try {
-      return (
-        window.localStorage.getItem(LOCAL_STORAGE_REMEMBERED_HANDLE_KEY) ?? undefined
-      );
-    } catch (error) {
-      console.error("Failed to load handle from browser storage:", error);
-      return undefined;
+      return this.unsavedPreferences.get(key) ?? window.localStorage.getItem(key);
+    } catch {}
+  }
+
+  private writePreference(key: string, value: string) {
+    try {
+      window.localStorage.setItem(key, value);
+      this.unsavedPreferences.delete(key);
+    } catch {
+      // Keep the choice for the next login even when storage is blocked.
+      this.unsavedPreferences.set(key, value);
     }
   }
 
@@ -69,35 +81,34 @@ export class Login {
 
     const view = await this.modal?.displayTemplate("graffiti-login");
     if (!view || this.sessions.loginAttempts.current !== attempt) return;
+
     const welcome = view.querySelector<HTMLElement>("#login-welcome")!;
     const provider = view.querySelector<HTMLElement>("#login-provider")!;
     const handle = view.querySelector<HTMLElement>("#login-handle")!;
+    const create = view.querySelector<HTMLButtonElement>("#login-create")!;
     const choose = view.querySelector<HTMLButtonElement>("#login-choose")!;
-    const changeProvider = view.querySelector<HTMLAnchorElement>("#change-provider")!;
     const providerHost = view.querySelector<HTMLElement>("#provider-host")!;
-    const useHandle = view.querySelector<HTMLAnchorElement>("#use-handle")!;
+    const back = provider.querySelector("a")!;
     const picker = provider.querySelector<HTMLSelectElement>("select")!;
     const address = provider.querySelector<HTMLInputElement>("input")!;
     const username = handle.querySelector<HTMLInputElement>("input")!;
     const handleError = view.querySelector<HTMLElement>("#handle-error")!;
     const notice = view.querySelector<HTMLElement>("#login-notice")!;
+
+    const savedMethod = this.readPreference(LOGIN_METHOD_KEY);
+    if (savedMethod) attempt.providerEndpoint ??= parseProvider(savedMethod)?.href;
+    let choice = attempt.providerEndpoint ? "custom" : "default";
+    if (savedMethod === "handle") choice = "handle";
     const defaultProvider = new URL(this.defaultAccountProviderEndpoint);
     const selectedProvider = () =>
       attempt.providerEndpoint ?? this.defaultAccountProviderEndpoint;
-    const updateWelcome = () => {
-      const { host } = new URL(selectedProvider());
-      providerHost.textContent = host;
-      username.placeholder = `you.${host}`;
-    };
     picker.options[0].textContent = defaultProvider.host;
+    providerHost.textContent = new URL(selectedProvider()).host;
     username.value =
-      proposedHandle ?? this.getRememberedHandleFromBrowserStorage() ?? "";
-    updateWelcome();
+      proposedHandle ?? this.readPreference(REMEMBERED_HANDLE_KEY) ?? "";
 
-    const customField = provider.querySelector<HTMLElement>("#custom-provider")!;
     const updateCustomField = () => {
       address.disabled = picker.value !== "custom";
-      customField.hidden = address.disabled;
       address.setCustomValidity("");
     };
     const clearFeedback = () => {
@@ -105,28 +116,29 @@ export class Login {
       handleError.hidden = true;
       username.removeAttribute("aria-invalid");
     };
-    const show = (screen: HTMLElement, focus: HTMLElement) => {
-      if (screen === provider) {
-        picker.value = attempt.providerEndpoint ? "custom" : "default";
-        address.value = attempt.providerEndpoint ?? "";
-        updateCustomField();
-      }
+    const show = (screen: HTMLElement, focus: HTMLElement, options?: FocusOptions) => {
       for (const panel of [welcome, provider, handle]) panel.hidden = panel !== screen;
       clearFeedback();
-      focus.focus();
-      if (screen === handle) username.select();
+      focus.focus(options);
     };
-    const go = (link: HTMLAnchorElement, screen: HTMLElement, focus: HTMLElement) => {
+
+    let returnTo = welcome;
+    for (const link of view.querySelectorAll('a[href="#login-provider"]')) {
       link.addEventListener("click", (event) => {
         event.preventDefault();
-        if (!choose.disabled) show(screen, focus);
+        if (choose.disabled) return;
+        returnTo = link.closest("section")!;
+        back.hash = returnTo.id;
+        picker.value = choice;
+        address.value = attempt.providerEndpoint ?? "";
+        updateCustomField();
+        show(provider, picker, { focusVisible: link.matches(":focus-visible") });
       });
-    };
-    go(changeProvider, provider, picker);
-    go(useHandle, handle, username);
-    go(provider.querySelector("a")!, welcome, changeProvider);
-    go(handle.querySelector(".login-back a")!, welcome, useHandle);
-    go(handleError.querySelector("a")!, welcome, choose);
+    }
+    back.addEventListener("click", (event) => {
+      event.preventDefault();
+      show(returnTo, returnTo.querySelector(".login-option")!);
+    });
 
     const buttons = view.querySelectorAll("button");
     const run = async (action: () => Promise<void>) => {
@@ -143,37 +155,51 @@ export class Login {
     };
     const select = (action: "choose" | "create") =>
       run(() => this.sessions.selectIdentity(action, selectedProvider(), attempt));
+    create.addEventListener("click", () => void select("create"));
     choose.addEventListener("click", () => void select("choose"));
-    view
-      .querySelector("#login-create")!
-      .addEventListener("click", () => void select("create"));
 
+    picker.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.target !== picker) return;
+      event.preventDefault();
+      picker.showPicker?.();
+    });
     picker.addEventListener("change", () => {
       updateCustomField();
-      if (!address.disabled) address.focus();
+      if (address.disabled) return;
+      // An open option menu returns focus to the select after the change event.
+      if (picker.querySelector("option:focus")) {
+        picker.addEventListener("focus", () => address.focus(), { once: true });
+      } else address.focus();
     });
     address.addEventListener("input", () => address.setCustomValidity(""));
     provider.querySelector("form")!.addEventListener("submit", (event) => {
       event.preventDefault();
-      let endpoint = defaultProvider;
-      if (picker.value === "custom") {
-        try {
-          const input = address.value.trim();
-          endpoint = new URL(input.includes("://") ? input : `https://${input}`);
-          if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password)
-            throw new Error();
-        } catch {
-          address.setCustomValidity(
-            "Enter an HTTPS provider address, such as provider.example.",
-          );
-          address.reportValidity();
-          return;
-        }
+      if (picker.value === "handle") {
+        choice = "handle";
+        this.writePreference(LOGIN_METHOD_KEY, choice);
+        show(handle, username);
+        username.select();
+        return;
+      }
+
+      const input = address.value.trim();
+      const endpoint =
+        picker.value === "custom"
+          ? parseProvider(input.includes("://") ? input : `https://${input}`)
+          : defaultProvider;
+      if (!endpoint) {
+        address.setCustomValidity(
+          "Enter an HTTPS provider address, such as provider.example.",
+        );
+        address.reportValidity();
+        return;
       }
       attempt.providerEndpoint =
         endpoint.href === defaultProvider.href ? undefined : endpoint.href;
-      updateWelcome();
-      show(welcome, choose);
+      choice = attempt.providerEndpoint ? "custom" : "default";
+      this.writePreference(LOGIN_METHOD_KEY, attempt.providerEndpoint ?? "default");
+      providerHost.textContent = endpoint.host;
+      show(welcome, create);
     });
 
     username.addEventListener("input", clearFeedback);
@@ -181,13 +207,7 @@ export class Login {
       event.preventDefault();
       void run(async () => {
         const submitted = username.value;
-        const input = submitted.trim().replace(/^@/, "");
-        // A bare username assumes the provider's host is the handle suffix.
-        // A full handle can name a different domain.
-        const name =
-          input.includes(".") || input.startsWith("localhost")
-            ? input
-            : `${input}.${new URL(selectedProvider()).host}`;
+        const name = submitted.trim().replace(/^@/, "");
         let actor: string;
         try {
           actor = await this.handles.handleToActor(name);
@@ -201,10 +221,13 @@ export class Login {
         if (username.value === submitted) await this.sessions.login(actor, attempt);
       });
     });
-    await this.modal?.open();
-    if (proposedHandle) show(handle, username);
-    else choose.focus();
+    const useHandle = !!proposedHandle || choice === "handle";
+    const initialFocus = useHandle ? username : create;
+    initialFocus.autofocus = true;
+    show(useHandle ? handle : welcome, initialFocus);
     notice.textContent = message ?? "";
+    await this.modal?.open();
+    if (useHandle) username.select();
   }
 
   private async showLogin(
@@ -219,16 +242,6 @@ export class Login {
       this.sessions.loginAttempts.finish(attempt, {
         error: error instanceof Error ? error : new Error(String(error)),
       });
-    }
-  }
-
-  private rememberHandleInBrowserStorage(handle: string) {
-    if (typeof window === "undefined") return;
-
-    try {
-      window.localStorage.setItem(LOCAL_STORAGE_REMEMBERED_HANDLE_KEY, handle);
-    } catch (error) {
-      console.error("Failed to remember handle in browser storage:", error);
     }
   }
 
@@ -263,9 +276,7 @@ export class Login {
         console.error("Failed to load handle from actor:", error);
       }
 
-      if (handle) {
-        this.rememberHandleInBrowserStorage(handle);
-      }
+      if (this.modal && handle) this.writePreference(REMEMBERED_HANDLE_KEY, handle);
     });
   }
 
