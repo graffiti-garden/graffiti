@@ -53,7 +53,7 @@ async function remove() {
   error.value = "";
   try {
     if (current.value.value.attachment) {
-      await graffiti.deleteMedia(
+      await graffiti.delete(
         current.value.value.attachment.url,
         props.session,
       );

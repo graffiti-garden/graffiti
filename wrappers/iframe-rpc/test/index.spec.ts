@@ -1,7 +1,6 @@
 import {
   graffitiCRUDTests,
   graffitiDiscoverTests,
-  graffitiMediaTests,
 } from "@graffiti-garden/api/tests";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -31,7 +30,6 @@ const useSession2 = () => ({ actor: "did:example:someoneelse" });
 
 graffitiCRUDTests(useGraffiti, useSession1, useSession2);
 graffitiDiscoverTests(useGraffiti, useSession1, useSession2);
-graffitiMediaTests(useGraffiti, useSession1, useSession2);
 
 it("gives oversized and missing objects the same error across the iframe", async () => {
   const session = useSession1();

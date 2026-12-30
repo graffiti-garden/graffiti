@@ -22,12 +22,12 @@ const props = withDefaults(
 
 const approveLabel = computed(() => {
   if (props.request.mode === "confirm") return "Post";
-  if (props.request.mode === "delete") return props.request.method === "deleteMedia" ? "Delete this file" : "Delete this item";
+  if (props.request.mode === "delete") return "Delete this item";
   if (props.request.mode === "read") return "Approve";
   return "Allow";
 });
 const denyLabel = computed(() => {
-  if (props.request.mode === "delete") return props.request.method === "deleteMedia" ? "Keep file" : "Keep item";
+  if (props.request.mode === "delete") return "Keep item";
   if (props.request.mode === "confirm") return "Cancel";
   return "Deny";
 });

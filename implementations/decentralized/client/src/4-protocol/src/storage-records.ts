@@ -1,7 +1,6 @@
 import type { GraffitiPostObject } from "@graffiti-garden/api";
 import {
   MAX_STORAGE_OVERHEAD,
-  type RecordKind,
   type StorageReference,
 } from "../../3-encodings/index.js";
 
@@ -12,7 +11,6 @@ import {
 export interface PostData {
   recordBytes?: Uint8Array;
   storageReference: StorageReference;
-  kind?: RecordKind;
   allowedTickets?: Uint8Array[];
 }
 

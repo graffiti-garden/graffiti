@@ -2,6 +2,7 @@
 import { computed, ref, useTemplateRef } from "vue";
 import { isGraffitiByteString } from "@graffiti-garden/api/utilities";
 import StructuredValue from "../values/StructuredValue.vue";
+import { fileFromValue } from "../files.js";
 import FileView from "./FileView.vue";
 
 const props = withDefaults(
@@ -17,12 +18,7 @@ const table = useTemplateRef<HTMLElement>("table");
 const propertyColumn = ref(28);
 const resizing = ref(false);
 
-// Graffiti stores only the bytes of a Blob. Restore the type for the preview.
-const file = computed(() => {
-  const { file, type } = props.value;
-  if (isGraffitiByteString(file) && typeof type === "string")
-    return file.slice(0, file.size, type);
-});
+const file = computed(() => fileFromValue(props.value));
 
 function entries(value: any) {
   return Array.isArray(value) ? [...value.entries()] : Object.entries(value);

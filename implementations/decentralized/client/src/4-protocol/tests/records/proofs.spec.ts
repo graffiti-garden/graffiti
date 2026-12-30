@@ -1,6 +1,6 @@
 import { afterEach, assert, beforeEach, describe, expect, test, vi } from "vitest";
 
-import type { InboxPayload, RecordKind } from "../../../3-encodings/index.js";
+import type { InboxPayload } from "../../../3-encodings/index.js";
 import { Protocol } from "../../index.js";
 import { InvalidAnnouncement } from "../../src/announcements/index.js";
 import { randomBytes } from "@noble/hashes/utils.js";
@@ -63,7 +63,6 @@ describe("record preparation and announcement verification", async () => {
 
   function payloadFor(
     { object, recordBytes, allowedTickets }: typeof prepared,
-    kind?: RecordKind,
   ) {
     return {
       objectUrl: object.url,
@@ -73,7 +72,6 @@ describe("record preparation and announcement verification", async () => {
         actor,
         ticket: allowedTickets![i],
       })),
-      kind,
     } satisfies InboxPayload;
   }
   const payload = payloadFor(prepared);
@@ -92,7 +90,7 @@ describe("record preparation and announcement verification", async () => {
         messageId: "post",
       },
       "https://example.test/inbox",
-      { recipient, kind: announcement.kind },
+      { recipient },
     );
     assert(result);
     if ("error" in result) throw result.error;
@@ -141,25 +139,6 @@ describe("record preparation and announcement verification", async () => {
     );
     await verify(payloadFor(encoded), encoded.recordBytes);
     expect(match).toHaveBeenCalledWith(attestation, actor, channels);
-  });
-
-  test("binds the announced record kind to the stored kind", async () => {
-    const encoded = await protocol.prepareForStorage<{}>(
-      { value: {}, channels: [] },
-      actor,
-      "media",
-    );
-    expect(storageRecords.decode(encoded.recordBytes).kind).toBe("media");
-    await expect(
-      verify(payloadFor(encoded, "media"), encoded.recordBytes),
-    ).resolves.toEqual(encoded.object);
-    for (const kind of [undefined, "object"] as const) {
-      await expect(
-        verify(payloadFor(encoded, kind), encoded.recordBytes),
-      ).rejects.toMatchObject({
-        cause: { message: "Announced kind does not match the stored record" },
-      });
-    }
   });
 
   test("reads the announced key from the author's bucket and restores the value", async () => {
@@ -314,7 +293,7 @@ describe("record preparation and announcement verification", async () => {
     async (actor) => {
       const draft = { value, channels: [...channels, channels[0]], allowed };
       const predicted = await protocol.sizeOf(draft, { actor });
-      const prepared = await protocol.prepareForStorage(draft, actor, "object");
+      const prepared = await protocol.prepareForStorage(draft, actor);
       expect(predicted).toBe(await protocol.sizeOf(prepared.object));
     },
   );

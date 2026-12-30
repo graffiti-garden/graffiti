@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
 import { GraffitiLocalObjects } from "@graffiti-garden/implementation-local/objects";
-import { graffitiCRUDTests, graffitiDiscoverTests, graffitiMediaTests } from "@graffiti-garden/api/tests";
+import { graffitiCRUDTests, graffitiDiscoverTests } from "@graffiti-garden/api/tests";
 import { GraffitiRealtime } from "./index.js";
 
 // The normal API must also work without WebRTC, including anonymous reads.
@@ -16,7 +16,6 @@ const alice = () => ({ actor: "did:example:alice" });
 const bob = () => ({ actor: "did:example:bob" });
 graffitiCRUDTests(useGraffiti, alice, bob);
 graffitiDiscoverTests(useGraffiti, alice, bob);
-graffitiMediaTests(useGraffiti, alice, bob);
 afterAll(async () => {
   await graffiti.close();
   await (await new GraffitiLocalObjects(options).db).destroy();

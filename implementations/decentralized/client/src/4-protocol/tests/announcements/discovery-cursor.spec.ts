@@ -25,8 +25,8 @@ describe("Discovery cursors", () => {
 
   test("snapshots channels and a reactive schema for the stream and its continuation", async () => {
     const graffiti = new ValidationGraffiti();
-    const first = await graffiti.announcement("first", undefined, [channel]);
-    const next = await graffiti.announcement("next", undefined, [channel]);
+    const first = await graffiti.announcement("first", [channel]);
+    const next = await graffiti.announcement("next", [channel]);
     serveMessages(graffiti, [first.message]);
     vi.spyOn(graffiti.buckets, "get")
       .mockResolvedValueOnce(first.bytes)
@@ -61,7 +61,7 @@ describe("Discovery cursors", () => {
   test("keeps the same reader across an in-flight query and its continuation", async () => {
     const graffiti = new ValidationGraffiti();
     mockSession(graffiti);
-    const { object, message, bytes } = await graffiti.announcement("first", undefined, [
+    const { object, message, bytes } = await graffiti.announcement("first", [
       channel,
     ]);
     serveMessages(graffiti, [message]);

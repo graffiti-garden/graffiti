@@ -37,16 +37,6 @@
         "default": "./dist/cjs/identity.js"
       }
     },
-    "./media": {
-      "import": {
-        "types": "./dist/media.d.ts",
-        "default": "./dist/esm/media.js"
-      },
-      "require": {
-        "types": "./dist/media.d.ts",
-        "default": "./dist/cjs/media.js"
-      }
-    },
     "./utilities": {
       "import": {
         "types": "./dist/utilities.d.ts",

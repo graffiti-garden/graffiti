@@ -2,7 +2,6 @@ import type { App, Plugin, Ref } from "vue";
 import { ref } from "vue";
 import Discover from "./components/Discover.vue";
 import Get from "./components/Get.vue";
-import GetMedia from "./components/GetMedia.vue";
 import ActorToHandle from "./components/ActorToHandle.vue";
 import HandleToActor from "./components/HandleToActor.vue";
 import ObjectInfo from "./components/ObjectInfo.vue";
@@ -51,7 +50,6 @@ declare module "vue" {
   export interface GlobalComponents {
     GraffitiDiscover: typeof Discover;
     GraffitiGet: typeof Get;
-    GraffitiGetMedia: typeof GetMedia;
     GraffitiActorToHandle: typeof ActorToHandle;
     GraffitiHandleToActor: typeof HandleToActor;
     GraffitiObjectInfo: typeof ObjectInfo;
@@ -91,7 +89,6 @@ export interface GraffitiPluginOptions {
  * | --- | --- | --- |
  * | [discover](https://api.graffiti.garden/classes/Graffiti.html#discover) | {@link useGraffitiDiscover} | {@link GraffitiDiscover} |
  * | [get](https://api.graffiti.garden/classes/Graffiti.html#get) | {@link useGraffitiGet} | {@link GraffitiGet} |
- * | [getMedia](https://api.graffiti.garden/classes/Graffiti.html#getmedia) | {@link useGraffitiGetMedia} | {@link GraffitiGetMedia} |
  * | [actorToHandle](https://api.graffiti.garden/classes/Graffiti.html#actortohandle) | {@link useGraffitiActorToHandle} | {@link GraffitiActorToHandle} |
  * | [handleToActor](https://api.graffiti.garden/classes/Graffiti.html#handletoactor) | {@link useGraffitiHandleToActor} | {@link GraffitiHandleToActor} |
  *
@@ -213,7 +210,6 @@ export const GraffitiPlugin: Plugin<GraffitiPluginOptions> = {
 
     app.component("GraffitiDiscover", Discover);
     app.component("GraffitiGet", Get);
-    app.component("GraffitiGetMedia", GetMedia);
     app.component("GraffitiActorToHandle", ActorToHandle);
     app.component("GraffitiHandleToActor", HandleToActor);
     app.component("GraffitiObjectInfo", ObjectInfo);
@@ -226,7 +222,6 @@ export { useGraffitiActorToHandle } from "./composables/actor-to-handle";
 export { useGraffitiHandleToActor } from "./composables/handle-to-actor";
 export { useGraffitiDiscover } from "./composables/discover";
 export { useGraffitiGet } from "./composables/get";
-export { useGraffitiGetMedia } from "./composables/get-media";
 export {
   useGraffiti,
   useGraffitiSynchronize,
@@ -257,18 +252,6 @@ export const GraffitiDiscover = Discover;
  * will display the object using {@link GraffitiObjectInfo} for debugging.
  */
 export const GraffitiGet = Get;
-/**
- * The [Graffiti.getMedia](https://api.graffiti.garden/classes/Graffiti.html#getmedia)
- * method as a reactive [renderless component](https://vuejs.org/guide/components/slots#renderless-components)
- * for use in Vue templates.
- *
- * Its props and [slots props](https://vuejs.org/guide/components/slots.html#scoped-slots)
- * correspond to the arguments, options, and return values of
- * the composable {@link useGraffitiGetMedia}. If no template is provided to
- * the default slot, [fallback content](https://vuejs.org/guide/components/slots.html#fallback-content)
- * will display the media in an appropriate container based on its media type.
- */
-export const GraffitiGetMedia = GetMedia;
 /**
  * The [Graffiti.actorToHandle](https://api.graffiti.garden/classes/Graffiti.html#actortohandle)
  * method as a reactive [renderless component](https://vuejs.org/guide/components/slots#renderless-components)

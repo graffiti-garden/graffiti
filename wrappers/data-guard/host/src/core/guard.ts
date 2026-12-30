@@ -2,17 +2,14 @@ import {
   GraffitiErrorForbidden,
   type GraffitiReadOptions,
   type Graffiti,
-  type GraffitiMediaAccept,
   type GraffitiObject,
   type GraffitiObjectStream,
-  type GraffitiPostMedia,
   type GraffitiSession,
 } from "@graffiti-garden/api";
 import { isPostedObject, normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import type { GuardDB, Permission, Request } from "./db.js";
 import type { GraffitiArgs, GraffitiMethod } from "./graffiti.js";
 import { encodeGuardSiteId } from "../../../client/src/source.js";
-import { readMedia, stampMedia } from "./media-provenance.js";
 import { LoginAccess } from "./login-access.js";
 import { latestDecision } from "./permissions.js";
 import { isWithinSource, stampPost, viaSite, type SiteProvenance } from "./provenance.js";
@@ -31,11 +28,8 @@ export type GuardPromptContext = { queue: GuardQueueStatus; privateResult?: numb
 type Prepared = {
   /** Forward these arguments after approval, even if the caller mutates theirs. */
   args: unknown[];
-  /** Data shown if the operation needs a prompt; media bytes live in preview/args. */
+  /** Data shown if the operation needs a prompt. */
   subject: unknown;
-  preview?: unknown;
-  /** A media read already fetched for inspection; release only after approval. */
-  result?: unknown;
   /** Permission needed for this operation. Omit when access is automatic. */
   mode?: Request["mode"];
   /** Present only when a remembered decision could cover this operation. */
@@ -59,7 +53,6 @@ export class Guard {
     private readonly ask: (
       request: Request,
       canRemember: boolean,
-      preview?: unknown,
       context?: GuardPromptContext,
     ) => Promise<GuardAnswer>,
     private readonly loginAccess?: LoginAccess,
@@ -88,12 +81,8 @@ export class Guard {
     const prepared = await this.prepare(method, args as unknown[], source);
     if (!prepared) return undefined;
     const logout = actor ? await this.authorizePrepared(source, actor, method, prepared) : undefined;
-    if (method === "getMedia" && actor && prepared.itemKey) {
-      // Remember files already disclosed to this site for this page session.
-      this.itemReads.add(`${actor}\n${source.key}\n${prepared.itemKey}`);
-    }
     // Execute the snapshotted inputs, never the caller's possibly mutated data.
-    return { source, args: prepared.args, result: prepared.result, logout };
+    return { source, args: prepared.args, logout };
   }
 
   /** Filter both live objects and deletion notices without changing the cursor. */
@@ -215,7 +204,7 @@ export class Guard {
       originSite: prepared.grant?.match,
     };
     const canRemember = Boolean(prepared.grant);
-    const answer = await this.ask(request, canRemember, prepared.preview, {
+    const answer = await this.ask(request, canRemember, {
       queue: this.queue,
       privateResult,
     });
@@ -260,7 +249,7 @@ export class Guard {
     source: Source,
   ): Promise<Prepared | undefined> {
     const session = snapshotSession(sessionFromArgs(args, method));
-    const options = method === "get" || method === "getMedia"
+    const options = method === "get"
       ? { ...normalizeGraffitiReadOptions(args[2] as GraffitiReadOptions | GraffitiSession | undefined), session }
       : { session, refresh: true };
     if (method === "post") {
@@ -279,44 +268,18 @@ export class Guard {
       if (method === "get") {
         return this.prepareObjectRead(object, source, [url, args[1], options]);
       }
-      return this.prepareDelete(
-        { kind: "object", object },
-        viaSite(object),
-        source,
-        [url, session],
-      );
-    }
-    if (method === "postMedia") {
-      const media = snapshotMedia(args[0]);
-      return {
-        args: [{ ...media, data: stampMedia(media.data, source) }, session],
-        subject: mediaSubject(media),
+      const prepared: Prepared = {
+        args: [url, session],
+        subject: { kind: "object", object },
       };
-    }
-    if (method === "getMedia" || method === "deleteMedia") {
-      const url = objectUrl(args[0]);
-      const accept = method === "getMedia"
-        ? structuredClone(args[1] ?? {}) as GraffitiMediaAccept
-        : {};
-      // Preserve the caller's limits: the stamp changes neither bytes nor the
-      // base MIME type. This one read supplies both provenance and file bytes.
-      const { media, from } = readMedia(await this.graffiti.getMedia(url, accept, options));
-      const subject = mediaSubject(media, url);
-      if (method === "getMedia") {
-        const prepared: Prepared = {
-          args: [url, accept, options],
-          subject,
-          preview: { media },
-          result: media,
-          itemKey: `media:${url}`,
-        };
-        if (media.allowed != null && from && !isWithinSource(source, from.id)) {
-          prepared.mode = "read";
-          prepared.grant = { method: "get", match: siteMatch(from) };
-        }
-        return prepared;
+      const from = viaSite(object);
+      // Unstamped objects are allowed. Provenance is stored with the
+      // data, so editing the URL cannot remove it.
+      if (from && !isWithinSource(source, from.id)) {
+        prepared.mode = "delete";
+        prepared.grant = { method: "delete", match: siteMatch(from) };
       }
-      return this.prepareDelete(subject, from, source, [url, session], { media });
+      return prepared;
     }
     // Synchronization completes writes which have already passed authorization.
     if (method === "flush") return { args: [objectUrl(args[0]), session], subject: {} };
@@ -344,61 +307,14 @@ export class Guard {
     if (object.allowed != null && from && !isWithinSource(source, from.id)) {
       prepared.mode = "read";
       prepared.grant = { method: "get", match: siteMatch(from) };
-      prepared.itemKey = `object:${object.url}`;
-    }
-    return prepared;
-  }
-
-  private prepareDelete(
-    subject: unknown,
-    from: SiteProvenance | undefined,
-    source: Source,
-    args: unknown[],
-    preview?: unknown,
-  ): Prepared {
-    const prepared: Prepared = {
-      args,
-      subject,
-      preview,
-    };
-    // Unstamped objects and media are allowed. Provenance is stored with the
-    // data, so editing the URL cannot remove it.
-    if (from && !isWithinSource(source, from.id)) {
-      prepared.mode = "delete";
-      prepared.grant = { method: "delete", match: siteMatch(from) };
+      prepared.itemKey = object.url;
     }
     return prepared;
   }
 }
-
 
 function siteMatch(from: SiteProvenance): Permission["match"] {
   return { kind: "site", site: encodeGuardSiteId(from.id), ...(from.name ? { name: from.name } : {}) };
-}
-
-function snapshotMedia(value: unknown): GraffitiPostMedia {
-  if (!value || typeof value !== "object" || !("data" in value) || !(value.data instanceof Blob)) {
-    throw new TypeError("A media upload needs Blob data.");
-  }
-  const original = value as GraffitiPostMedia;
-  // Blob and File bytes are immutable; only the surrounding metadata needs a copy.
-  return {
-    data: original.data,
-    ...(original.allowed !== undefined
-      ? { allowed: original.allowed == null ? null : [...original.allowed] }
-      : {}),
-  };
-}
-
-function mediaSubject(media: { data: Blob; actor?: string; allowed?: string[] | null }, url?: string) {
-  return {
-    kind: "media", ...(url ? { url } : {}),
-    type: media.data.type || "application/octet-stream",
-    size: media.data.size,
-    ...(typeof File !== "undefined" && media.data instanceof File ? { name: media.data.name } : {}),
-    ...(media.actor ? { actor: media.actor } : {}),
-    ...(media.allowed !== undefined ? { allowed: media.allowed } : {}),
-  };
 }
 
 function objectUrl(value: unknown) {

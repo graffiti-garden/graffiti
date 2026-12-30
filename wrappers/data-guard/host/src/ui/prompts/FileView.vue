@@ -1,21 +1,18 @@
 <script setup lang="ts">
 import { mimeData } from "human-filetypes";
 import { computed, defineAsyncComponent, ref, watch } from "vue";
-import { formatBytes } from "../media.js";
+import { fileLabels, formatBytes } from "../files.js";
 
 const PdfView = defineAsyncComponent(() => import("./PdfView.vue"));
 
 const props = defineProps<{
   file: Blob;
-  name?: string;
-  description?: string;
 }>();
 const url = ref("");
 const type = computed(() => props.file.type);
+const description = computed(() => fileLabels(type.value).description);
 const filename = computed(
   () =>
-    props.name ||
-    (props.file instanceof File && props.file.name) ||
     `download${mimeData[type.value]?.extensions?.[0] ?? ""}`,
 );
 const textPreview = ref<string>();
@@ -44,13 +41,13 @@ watch(
   },
   { immediate: true },
 );
-const previewLabel = computed(() => `${props.description || type.value || "File"}: ${filename.value}`);
+const previewLabel = computed(() => `${description.value}: ${filename.value}`);
 
 </script>
 
 <template>
   <div
-    class="media"
+    class="file"
     :class="{ image: url && type.startsWith('image/') }"
   >
     <img v-if="url && type.startsWith('image/')" :src="url" :alt="`Preview of ${previewLabel}`" />
@@ -69,7 +66,7 @@ const previewLabel = computed(() => `${props.description || type.value || "File"
     />
     <a v-else-if="url" class="download" :href="url" :download="filename">
       <span class="download-title">
-        <strong>{{ description || 'File' }}</strong>
+        <strong>{{ description }}</strong>
         <span class="download-size">
           ({{ formatBytes(file.size) }})
         </span>
@@ -80,8 +77,8 @@ const previewLabel = computed(() => `${props.description || type.value || "File"
 </template>
 
 <style scoped>
-.media { display: flex; width: 100%; margin-top: 0.5rem; flex-direction: column; align-items: center; cursor: default; }
-.media.image { width: fit-content; max-width: 100%; margin-right: auto; margin-left: auto; }
+.file { display: flex; width: 100%; margin-top: 0.5rem; flex-direction: column; align-items: center; cursor: default; }
+.file.image { width: fit-content; max-width: 100%; margin-right: auto; margin-left: auto; }
 img { display: block; width: auto; max-width: 100%; height: auto; max-height: min(45dvh, 22rem); border: 1px solid var(--border-color); border-radius: 0.4rem; background: var(--background-color); object-fit: contain; }
 video { display: block; width: 100%; max-height: min(45dvh, 22rem); border: 1px solid var(--border-color); border-radius: 0.4rem; background: var(--background-color); object-fit: contain; }
 audio { display: block; width: 100%; }

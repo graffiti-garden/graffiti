@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@graffiti-garden/api": "^1.11.0",
+    "@graffiti-garden/helper-files": "^0.1.0",
     "@graffiti-garden/wrapper-data-guard": "^0.5.1",
     "@graffiti-garden/wrapper-vue": "^1.6.1",
     "@picocss/pico": "^2.1.1",

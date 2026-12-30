@@ -2,9 +2,7 @@ import type {
   Graffiti,
   GraffitiLoginEvent,
   GraffitiLogoutEvent,
-  GraffitiMedia,
   GraffitiObjectStream,
-  GraffitiPostMedia,
   GraffitiSession,
 } from "@graffiti-garden/api";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
@@ -24,16 +22,11 @@ type ConnectionState = {
   destroy(): Promise<void>;
 };
 
-type SerializedPostMedia = Omit<GraffitiPostMedia, "data"> & {
-  data: { buffer: Blob | ArrayBuffer; type: string };
-};
-
 const simpleMethods = [
   "post",
   "delete",
   "flush",
   "sizeOf",
-  "deleteMedia",
   "actorToHandle",
   "handleToActor",
 ] as const;
@@ -152,18 +145,6 @@ export function serveGraffiti(graffiti: Graffiti) {
             }
             throw error;
           }
-        },
-        async postMedia(media: SerializedPostMedia, session: GraffitiSession) {
-          const data = new Blob([media.data.buffer], { type: media.data.type });
-          return graffiti.postMedia({ ...media, data }, session);
-        },
-        async getMedia(...args: Parameters<Graffiti["getMedia"]>) {
-          const result = await graffiti.getMedia(...args);
-          return {
-            ...result,
-            // Preserve media bytes and type while keeping File names and timestamps local.
-            data: new Blob([result.data], { type: result.data.type }),
-          } satisfies GraffitiMedia;
         },
         async discover(id: string, ...args: Parameters<Graffiti["discover"]>) {
           await replaceStream(id, graffiti.discover<{}>(...args));

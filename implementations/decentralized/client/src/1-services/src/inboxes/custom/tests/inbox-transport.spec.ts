@@ -102,7 +102,7 @@ describe("Inbox HTTP API", () => {
     // Cleanup invalidates old histories, even before their age limit.
     const { version, ...legacy } = decoded;
     const oldCursor = Buffer.from(dagCborEncode({ ...legacy, waitTil: 0 })).toString("base64url");
-    const beforeMigration = Buffer.from(dagCborEncode({ ...decoded, version: 1, waitTil: 0 })).toString("base64url");
+    const beforeMigration = Buffer.from(dagCborEncode({ ...decoded, version: 2, waitTil: 0 })).toString("base64url");
     const expired = Buffer.from(dagCborEncode({ ...decoded, createdAt: 0, waitTil: 0 }))
       .toString("base64url");
     for (const [body, status] of [
@@ -119,7 +119,7 @@ describe("Inbox HTTP API", () => {
       });
       expect(response.status).toBe(status);
     }
-    expect(version).toBe(2);
+    expect(version).toBe(3);
     const unauthorized = await fetch(`${inboxEndpoint}/query`, {
       method: "POST", headers: { ...headers, Authorization: "Bearer invalid-token" },
       body: dagCborEncode({ cursor }).slice(),
@@ -137,12 +137,12 @@ describe("Inbox HTTP API", () => {
       "Content-Type": "application/cbor",
       Authorization: `Bearer ${inboxToken}`,
     };
-    const encodeCursor = (createdAt: number, waitTil: number, version: number | null = 2) =>
+    const encodeCursor = (createdAt: number, waitTil: number, version: number | null = 3) =>
       Buffer.from(dagCborEncode({ ...(version === null ? {} : { version }), sinceSeq: 0, createdAt, waitTil })).toString("base64url");
     for (const [body, status] of [
       [{ cursor: "invalid-cursor" }, 410],
       [{ cursor: encodeCursor(Date.now(), 0, null) }, 410],
-      [{ cursor: encodeCursor(Date.now(), 0, 1) }, 410],
+      [{ cursor: encodeCursor(Date.now(), 0, 2) }, 410],
       [{ cursor: encodeCursor(0, 0) }, 410],
       [{ cursor: encodeCursor(Date.now(), Date.now() + 60_000) }, 429],
       [{ cursor: "" }, 400],

@@ -54,7 +54,6 @@ describe("Object publication", () => {
     const { object, recordBytes } = await new Protocol().prepareForStorage<{}>(
       { value, channels: [crypto.randomUUID()] },
       author.actor,
-      "object",
     );
     const buckets = new StorageBuckets();
     const { serviceEndpoint, token } =
@@ -67,7 +66,6 @@ describe("Object publication", () => {
       const payload = inboxPayloads.encode(encodingMethods.inboxPayload, {
         objectUrl: object.url,
         storageReference: { key, size: recordBytes.byteLength },
-        kind: "object",
       });
       await new Inboxes().send(
         decentralizedSharedInbox,
@@ -92,7 +90,6 @@ describe("Object publication", () => {
       const { object, recordBytes } = await client.prepareForStorage<{}>(
         { value: {}, channels: [] },
         author.actor,
-        "object",
       );
 
       // During rotation the same bytes may be available under both keys.
@@ -109,7 +106,6 @@ describe("Object publication", () => {
           {
             objectUrl: object.url,
             storageReference: { key, size: recordBytes.byteLength },
-            kind: "object",
           },
         );
         await client.inboxes.send(personalInbox.serviceEndpoint, object, payload);

@@ -27,8 +27,7 @@
         personal inbox or the shared inbox.
     </p>
     <p v-else>
-        Your bucket is a simple file hosting service where your posts, images,
-        and other media are stored.
+        Your bucket stores your Graffiti objects, including posts and files.
     </p>
 
     <p v-if="services === undefined">

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { h } from "vue";
 import { renderToString } from "vue/server-renderer";
-import { mediaLabels } from "../src/ui/media.js";
+import { fileLabels } from "../src/ui/files.js";
 import ObjectValue from "../src/ui/prompts/ObjectValue.vue";
 
 it("previews the file alongside the other fields in an object", async () => {
@@ -12,7 +12,7 @@ it("previews the file alongside the other fields in an object", async () => {
   expect(html).toContain("Sunrise");
 });
 
-describe("mediaLabels", () => {
+describe("fileLabels", () => {
   it.each([
     "text/html",
     "application/xhtml+xml",
@@ -20,13 +20,13 @@ describe("mediaLabels", () => {
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ])("classifies %s as a document", (type) => {
-    expect(mediaLabels(type).item).toBe("document");
+    expect(fileLabels(type).item).toBe("document");
   });
 
   it.each(["text/plain", "application/json", "text/css"])(
     "keeps %s classified as text",
     (type) => {
-      expect(mediaLabels(type).item).toBe("text");
+      expect(fileLabels(type).item).toBe("text");
     },
   );
 });

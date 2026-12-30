@@ -14,7 +14,7 @@ import { UnloadWarning } from "./unload-warning.js";
 import { PendingChanges } from "./view.js";
 import { AlreadyDeleted, type Write } from "./types.js";
 import { DeliveryProgress } from "./delivery-progress.js";
-export { AlreadyDeleted, DeliveryProgress };
+export { AlreadyDeleted, type DeliveryProgress };
 
 // With the backoff below, 34 attempts take about a day of continuous retries.
 // Closing the app doesn't use up any attempts.
@@ -48,7 +48,7 @@ export class Outbox<T> {
         deletion: { object: GraffitiObjectBase; data?: T },
         session: GraffitiSession,
         deliveryProgress: DeliveryProgress<T>,
-      ): Promise<GraffitiObjectBase>;
+      ): Promise<void>;
     },
     private readonly gracePeriod = 0,
   ) {
@@ -99,7 +99,7 @@ export class Outbox<T> {
     // Without persistent storage, wait for the write and try every inbox now.
     // Keep any missed sends in memory so flush can still retry them in this tab.
     if (!store.persistent) {
-      const progress = new DeliveryProgress<T>(undefined, async (data) => {
+      const progress = new DeliveryProgress<T>(async (data) => {
         write.data = data;
       });
       if (write.tombstone) await this.deliver.delete(write, session, progress);
@@ -146,8 +146,8 @@ export class Outbox<T> {
       }
 
       const deliveryProgress = new DeliveryProgress<T>(
-        pending.remainingDestinations,
         (data) => store.checkpoint(pending, data),
+        pending.remainingDestinations,
       );
       this.writes.remove(url);
       try {

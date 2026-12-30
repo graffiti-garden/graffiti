@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "vitest";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
-import { graffitiCRUDTests, graffitiDiscoverTests, graffitiMediaTests } from "@graffiti-garden/api/tests";
+import { graffitiCRUDTests, graffitiDiscoverTests } from "@graffiti-garden/api/tests";
 import { GraffitiRealtime } from "../src/index.js";
 import { testServers } from "./options.js";
 
@@ -13,13 +13,11 @@ const alice = () => ({ actor: "did:example:alice" });
 const bob = () => ({ actor: "did:example:bob" });
 graffitiCRUDTests(useGraffiti, alice, bob);
 graffitiDiscoverTests(useGraffiti, alice, bob);
-graffitiMediaTests(useGraffiti, alice, bob);
 afterAll(async () => {
   // Guard against accidentally running these suites only through the fallback.
   expect([...Reflect.get(graffiti, "connections").values()].some(subscription => subscription.room)).toBe(true);
   await graffiti.close();
 });
-
 
 test("empty channel names can also activate realtime", async () => {
   const graffiti = useGraffiti();

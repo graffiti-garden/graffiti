@@ -106,9 +106,6 @@ export class GraffitiSynchronize implements Graffiti {
   flush: Graffiti["flush"];
   logout: Graffiti["logout"];
   sessionEvents: Graffiti["sessionEvents"];
-  postMedia: Graffiti["postMedia"];
-  getMedia: Graffiti["getMedia"];
-  deleteMedia: Graffiti["deleteMedia"];
   actorToHandle: Graffiti["actorToHandle"];
   handleToActor: Graffiti["handleToActor"];
 
@@ -131,9 +128,6 @@ export class GraffitiSynchronize implements Graffiti {
     this.flush = graffiti.flush.bind(graffiti);
     this.logout = graffiti.logout.bind(graffiti);
     this.sessionEvents = graffiti.sessionEvents;
-    this.postMedia = graffiti.postMedia.bind(graffiti);
-    this.getMedia = graffiti.getMedia.bind(graffiti);
-    this.deleteMedia = graffiti.deleteMedia.bind(graffiti);
     this.actorToHandle = graffiti.actorToHandle.bind(graffiti);
     this.handleToActor = graffiti.handleToActor.bind(graffiti);
   }

@@ -8,8 +8,8 @@ export class DeliveryProgress<T> {
   firstError?: unknown;
 
   constructor(
+    readonly save: (data: T) => Promise<void>,
     remainingDestinations?: string[],
-    readonly save: (data: T) => Promise<void> = async () => {},
   ) {
     this.retryingSends = remainingDestinations !== undefined;
     // Only an acknowledgement removes a destination. It might no longer

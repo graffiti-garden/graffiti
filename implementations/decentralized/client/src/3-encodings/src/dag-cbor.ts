@@ -1,16 +1,7 @@
 import { decode } from "@ipld/dag-cbor";
-import { custom, literal } from "zod/mini";
-import type { RecordKind } from "../index.js";
+import { custom } from "zod/mini";
 
 const DAG_CBOR_V1 = 0x01;
-
-// The same record kind has the same number in the bucket and the inbox.
-export const recordKinds = ["object", "media"] as const;
-export const RecordKindCodeSchema = literal([0, 1]);
-
-export function encodeRecordKind(kind: RecordKind) {
-  return RecordKindCodeSchema.parse(recordKinds.indexOf(kind));
-}
 
 export const ByteStringSchema = custom<Uint8Array>(
   (value) => value instanceof Uint8Array,

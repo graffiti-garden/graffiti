@@ -5,7 +5,7 @@ import { GuardedGraffiti } from "../src/core/graffiti.js";
 import { Guard } from "../src/core/guard.js";
 import { LoginAccess } from "../src/core/login-access.js";
 import { sourceFromContext } from "../src/core/source.js";
-import { stampMedia } from "../src/core/media-provenance.js";
+import { siteStamp } from "../src/core/provenance.js";
 
 function memoryStorage() {
   const values = new Map<string, string>();
@@ -50,19 +50,22 @@ describe("login access", () => {
     const access = new LoginAccess(memoryStorage());
     access.grant("alice", source);
     const db = new MemoryRules();
-    const media = {
-      data: stampMedia(new Blob(["private"]), sourceFromContext("https://other.example", {})),
-      actor: "alice", allowed: [],
+    const object = {
+      url: "graffiti:file", actor: "alice", channels: [], allowed: [],
+      value: {
+        file: new Blob(["private"]), type: "text/plain",
+        "via site": siteStamp(sourceFromContext("https://other.example", {})),
+      },
     };
     const graffiti = {
-      sessionEvents: new EventTarget(), getMedia: vi.fn(async () => media),
+      sessionEvents: new EventTarget(), get: vi.fn(async () => object),
     } as unknown as Graffiti;
     const answer = Promise.withResolvers<{ allow: boolean; remember: boolean }>();
     const ask = vi.fn(() => answer.promise);
     const guarded = new GuardedGraffiti(
       graffiti, new Guard(graffiti, db, origin, ask, access), access, origin,
     );
-    const read = guarded.getMedia("graffiti:file", {}, { session: { actor: "alice" } });
+    const read = guarded.get(object.url, {}, { session: { actor: "alice" } });
     try {
       await vi.waitFor(() => expect(ask).toHaveBeenCalledOnce());
       access.clear("alice");

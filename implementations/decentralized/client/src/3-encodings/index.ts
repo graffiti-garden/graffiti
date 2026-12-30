@@ -44,11 +44,6 @@ export interface StringEncoder {
 }
 
 /**
- * Distinguishes an ordinary Graffiti object from a media descriptor.
- */
-export type RecordKind = "object" | "media";
-
-/**
  * A storage record may add up to 32 KiB to the encoded value for framing,
  * the channel attestation and recipient attestations. The value itself can be larger.
  *
@@ -62,10 +57,6 @@ export const MAX_STORAGE_OVERHEAD = 32 * 1024;
  * the content address in the object's URL.
  */
 export interface StorageRecord {
-  /**
-   * Whether the value is an object or a media descriptor, when specified.
-   */
-  kind?: RecordKind;
   /**
    * The object's value, including any binary data.
    */
@@ -98,7 +89,7 @@ export interface StorageRecordEncoder {
      */
     method: string,
     /**
-     * The value, record kind, and attestations to store in the bucket.
+     * The value and attestations to store in the bucket.
      */
     record: StorageRecord,
   ): Promise<Uint8Array>;
@@ -178,7 +169,6 @@ export type InboxPayload =
   | {
       objectUrl: string;
       storageReference?: never;
-      kind?: never;
       channels?: never;
       allowed?: never;
     }
@@ -192,10 +182,6 @@ export type InboxPayload =
        * in the URL before trusting them.
        */
       storageReference: StorageReference;
-      /**
-       * Whether this refers to an ordinary object or a media descriptor, when specified.
-       */
-      kind?: RecordKind;
       /**
        * Channel names disclosed to this reader. Their membership is verified against
        * the channel attestation in the stored record.

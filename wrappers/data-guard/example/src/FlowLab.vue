@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import type { Graffiti, GraffitiObjectBase, GraffitiObjectStream } from "@graffiti-garden/api";
+import type { Graffiti, GraffitiObject, GraffitiObjectBase, GraffitiObjectStream } from "@graffiti-garden/api";
 import { useGraffiti, useGraffitiSession } from "@graffiti-garden/wrapper-vue";
-import { computed, onUnmounted, ref, shallowRef } from "vue";
+import { fileBlobUrl, fileSchema } from "@graffiti-garden/helper-files";
+import { computed, ref, shallowRef } from "vue";
 import NestedFrame from "./NestedFrame.vue";
 
 const props = withDefaults(defineProps<{ nested?: boolean; auditUrl?: string; createGraffiti?: () => Graffiti }>(), {
@@ -41,17 +42,17 @@ const visibility = ref<"public" | "private" | "recipients">("private");
 const recipients = ref("");
 const confirm = ref(false);
 const objectUrl = ref("");
-const mediaUrl = ref("");
-const mediaFile = shallowRef<File>();
-const mediaPrivate = ref(true);
+const fileUrl = ref("");
+const selectedFile = shallowRef<File>();
+const filePrivate = ref(true);
 const useSessionForReads = ref(true);
 const objects = shallowRef<GraffitiObjectBase[]>([]);
 const cursor = ref<string>();
 const busy = ref("");
 const error = ref("");
 const notices = ref<string[]>([]);
-const mediaDownloadUrl = ref("");
-const mediaDescription = ref("");
+const downloadSchema = fileSchema();
+const downloaded = shallowRef<GraffitiObject<typeof downloadSchema>>();
 const showChild = ref(false);
 const signedIn = computed(() => session.value ?? undefined);
 const readSession = computed(() => useSessionForReads.value ? signedIn.value : undefined);
@@ -90,7 +91,7 @@ function allowed() {
 }
 
 function selectFile(event: Event) {
-  mediaFile.value = (event.target as HTMLInputElement).files?.[0];
+  selectedFile.value = (event.target as HTMLInputElement).files?.[0];
 }
 
 function siteOf(object: GraffitiObjectBase) {
@@ -186,42 +187,41 @@ async function poll() {
   });
 }
 
-async function postMedia() {
-  await run("Upload media", async () => {
-    if (!mediaFile.value) throw new Error("Choose a file first.");
-    mediaUrl.value = await graffiti.postMedia({
-      data: mediaFile.value,
-      ...(mediaPrivate.value ? { allowed: [] } : {}),
-    }, needSession());
-    note(`Uploaded ${mediaPrivate.value ? "private" : "public"} media on ${siteName}.`);
+async function uploadFile() {
+  await run("Upload file", async () => {
+    const file = selectedFile.value;
+    if (!file) throw new Error("Choose a file first.");
+    const session = needSession();
+    const posted = await graffiti.post({
+      value: { file, type: file.type },
+      channels: [],
+      ...(filePrivate.value ? { allowed: [] } : {}),
+    }, session);
+    fileUrl.value = posted.url;
+    await graffiti.flush(posted, session);
+    note(`Uploaded ${filePrivate.value ? "private" : "public"} file on ${siteName}.`);
   });
 }
 
-async function getMedia() {
-  await run("Get media", async () => {
-    if (!mediaUrl.value) throw new Error("Enter a media URL.");
-    const media = await graffiti.getMedia(mediaUrl.value, { maxBytes: 20_000_000 }, { session: readSession.value });
-    if (mediaDownloadUrl.value) URL.revokeObjectURL(mediaDownloadUrl.value);
-    mediaDownloadUrl.value = URL.createObjectURL(media.data);
-    mediaDescription.value = `${media.data.type || "Unknown type"}, ${media.data.size} bytes`;
-    note(`Read media posted by ${media.actor}.`);
+async function readFile() {
+  await run("Get file", async () => {
+    if (!fileUrl.value) throw new Error("Enter a file URL.");
+    const object = await graffiti.get(fileUrl.value, downloadSchema, {
+      maxSize: 20_000_000, session: readSession.value,
+    });
+    downloaded.value = object;
+    note(`Read file posted by ${object.actor}.`);
   });
 }
 
-async function deleteMedia() {
-  await run("Delete media", async () => {
-    if (!mediaUrl.value) throw new Error("Enter a media URL.");
-    await graffiti.deleteMedia(mediaUrl.value, needSession());
-    if (mediaDownloadUrl.value) URL.revokeObjectURL(mediaDownloadUrl.value);
-    mediaDownloadUrl.value = "";
-    mediaDescription.value = "";
-    note("Deleted media.");
+async function deleteFile() {
+  await run("Delete file", async () => {
+    if (!fileUrl.value) throw new Error("Enter a file URL.");
+    await graffiti.delete(fileUrl.value, needSession());
+    downloaded.value = undefined;
+    note("Deleted file.");
   });
 }
-
-onUnmounted(() => {
-  if (mediaDownloadUrl.value) URL.revokeObjectURL(mediaDownloadUrl.value);
-});
 </script>
 
 <template>
@@ -309,17 +309,20 @@ onUnmounted(() => {
     </article>
 
     <article>
-      <h2>5. Media</h2>
+      <h2>5. Files</h2>
       <label>File <input type="file" @change="selectFile" /></label>
-      <label><input v-model="mediaPrivate" type="checkbox" /> Upload privately</label>
-      <button type="button" :disabled="Boolean(busy) || !signedIn || !mediaFile" @click="postMedia">Upload media</button>
-      <label>Media URL <input v-model="mediaUrl" placeholder="Upload here or paste a URL from the other site" /></label>
+      <label><input v-model="filePrivate" type="checkbox" /> Upload privately</label>
+      <button type="button" :disabled="Boolean(busy) || !signedIn || !selectedFile" @click="uploadFile">Upload file</button>
+      <label>File URL <input v-model="fileUrl" placeholder="Upload here or paste a URL from the other site" /></label>
       <div class="actions">
-        <button type="button" :disabled="Boolean(busy)" @click="getMedia">Get media</button>
-        <button type="button" class="secondary" :disabled="Boolean(busy) || !signedIn" @click="deleteMedia">Delete media</button>
+        <button type="button" :disabled="Boolean(busy)" @click="readFile">Get file</button>
+        <button type="button" class="secondary" :disabled="Boolean(busy) || !signedIn" @click="deleteFile">Delete file</button>
       </div>
-      <p v-if="mediaDownloadUrl"><a :href="mediaDownloadUrl" download="guard-lab-media">Download fetched media</a> · {{ mediaDescription }}</p>
-      <small>Private media from the other site uses the same read grant as private objects.</small>
+      <p v-if="downloaded">
+        <a :href="fileBlobUrl(downloaded)" download="guard-lab-file">Download fetched file</a>
+        · {{ downloaded.value.type || "Unknown type" }}, {{ downloaded.value.file.size }} bytes
+      </p>
+      <small>Private files use the same read grant as other private objects.</small>
     </article>
 
     <article aria-live="polite">

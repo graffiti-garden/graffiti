@@ -33,7 +33,7 @@ export function rememberDecisionLabel(request: Request) {
     return `Remember this decision for all private data created on ${source}.`;
   }
   if (request.mode === "delete" && source) {
-    return `Remember this decision for deletion of all objects and files created on ${source}, now and later.`;
+    return `Remember this decision for deletion of all data created on ${source}, now and later.`;
   }
   return "";
 }
