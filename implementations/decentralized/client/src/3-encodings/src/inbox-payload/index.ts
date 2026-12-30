@@ -13,9 +13,6 @@ import {
 import type { InboxPayload, InboxPayloadEncoder as API } from "../../index.js";
 import {
   ByteStringSchema,
-  RecordKindCodeSchema,
-  encodeRecordKind,
-  recordKinds,
   requireDagCborV1,
   prefixDagCborV1,
   decodeDagCborV1,
@@ -28,7 +25,6 @@ const liveAnnouncement = strictObject({
   s: unsignedInteger,
   c: optional(array(string())),
   a: optional(nullable(array(string()))),
-  r: optional(RecordKindCodeSchema),
   p: optional(
     union([
       array(ByteStringSchema),
@@ -45,13 +41,12 @@ function pack({ objectUrl, storageReference, ...fields }: InboxPayload) {
     return { u: objectUrl };
   }
 
-  const { kind, channels, allowed } = fields;
+  const { channels, allowed } = fields;
   const wire: Infer<typeof liveAnnouncement> = {
     u: objectUrl,
     k: storageReference.key,
     s: storageReference.size,
   };
-  if (kind !== undefined) wire.r = encodeRecordKind(kind);
   if (channels !== undefined) wire.c = channels;
 
   // Parallel arrays avoid repeating field names for every recipient.
@@ -82,7 +77,6 @@ export class InboxPayloadEncoder implements API {
       objectUrl: wire.u,
       storageReference: { key: wire.k, size: wire.s },
     };
-    if (wire.r !== undefined) payload.kind = recordKinds[wire.r];
     if (wire.c !== undefined) payload.channels = wire.c;
 
     const { a: actors, p: proof } = wire;

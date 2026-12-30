@@ -1,7 +1,7 @@
 import type { GraffitiSession } from "@graffiti-garden/api";
 import type { MaybeRefOrGetter } from "vue";
 
-/** Reactive options for reading objects and media. */
+/** Reactive options for reading objects. */
 export interface GraffitiVueReadOptions {
   session?: MaybeRefOrGetter<GraffitiSession | null | undefined>;
   /** Refresh the initial read; explicit polls always refresh. */

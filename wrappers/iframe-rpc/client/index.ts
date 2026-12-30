@@ -3,14 +3,11 @@ import {
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorInvalidSchema,
-  GraffitiErrorNotAcceptable,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorTooLarge,
   type GraffitiObjectStream,
   type GraffitiObjectUrl,
-  type GraffitiPostMedia,
-  type GraffitiSession,
 } from "@graffiti-garden/api";
 import {
   connect,
@@ -26,15 +23,7 @@ type MethodsOf<T> = {
   [K in keyof T as T[K] extends (...args: any[]) => any ? K : never]: T[K];
 };
 
-type SerializedPostMedia = Omit<GraffitiPostMedia, "data"> & {
-  data: { buffer: Blob; type: string };
-};
-
 type RPCMethods = MethodsOf<Graffiti> & {
-  postMedia: (
-    media: SerializedPostMedia,
-    session: GraffitiSession,
-  ) => Promise<string>;
   discover: (id: string, ...args: Parameters<Graffiti["discover"]>) => void;
   continueDiscover: (
     id: string,
@@ -51,7 +40,6 @@ const simpleMethods = [
   "get",
   "delete",
   "flush",
-  "deleteMedia",
   "login",
   "logout",
   "actorToHandle",
@@ -62,7 +50,6 @@ const graffitiErrors = new Map(Object.entries({
   GraffitiErrorCursorExpired,
   GraffitiErrorForbidden,
   GraffitiErrorInvalidSchema,
-  GraffitiErrorNotAcceptable,
   GraffitiErrorNotFound,
   GraffitiErrorSchemaMismatch,
   GraffitiErrorTooLarge,
@@ -165,21 +152,6 @@ export class GraffitiRpcClient extends Graffiti {
     if (isPostedObject(object)) return objectSize(object);
     const args = cloneArgs<Parameters<Graffiti["sizeOf"]>>([object, session]);
     return (await this.remote()).sizeOf(...args);
-  };
-
-  getMedia: Graffiti["getMedia"] = async (...args) => {
-    return (await this.remote()).getMedia(...cloneArgs(args));
-  };
-
-  postMedia: Graffiti["postMedia"] = async ({ data, ...metadata }, session) => {
-    return (await this.remote()).postMedia(
-      {
-        ...cloneGraffitiData(metadata),
-        // Released hosts already accept Blob parts in this envelope.
-        data: { buffer: new Blob([data]), type: data.type },
-      },
-      cloneGraffitiData(session),
-    );
   };
 
   protected remoteStream(

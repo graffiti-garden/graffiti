@@ -14,11 +14,10 @@ const examples: Record<string, InboxPayload> = {
     channels: [],
     allowed: null,
   },
-  "the storage record's kind and disclosed channels": {
+  "the disclosed channels": {
     objectUrl,
     storageReference,
     channels: ["b", "a"],
-    kind: "object",
   },
   "a private object without recipients": {
     objectUrl,
@@ -69,11 +68,10 @@ export const inboxPayloadEncoderTests = (
       expect(actual).toEqual(expected);
     });
 
-    it("rejects disclosures or a record kind on a deletion hint", () => {
+    it("rejects disclosures on a deletion hint", () => {
       for (const hint of [
         { objectUrl, channels: ["private"] },
         { objectUrl, allowed: [] },
-        { objectUrl, kind: "object" as const },
       ]) {
         // @ts-expect-error A deletion hint contains only the object URL.
         expect(() => inbox.encode(method, hint)).toThrow();

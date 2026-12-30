@@ -415,22 +415,6 @@ test("an explicit refresh checks storage despite an ephemeral tombstone", async 
   expect(await graffiti.get(object, {}, { session, refresh: true })).toMatchObject({ value: { x: 1 } });
 });
 
-test("media stays in the underlying implementation even with connected peers", async () => {
-  const { graffiti, local, session } = await setup();
-  const post = vi.spyOn(local, "postMedia");
-  const get = vi.spyOn(local, "getMedia");
-  const remove = vi.spyOn(local, "deleteMedia");
-  const input = { data: new Blob(["hello"], { type: "text/plain" }) };
-  const url = await graffiti.postMedia(input, session);
-  const accept = { types: ["text/*"], maxBytes: 5 };
-  const options = { session, refresh: true };
-  expect(await (await graffiti.getMedia(url, accept, options)).data.text()).toBe("hello");
-  await graffiti.deleteMedia(url, session);
-  expect(post).toHaveBeenCalledWith(input, session);
-  expect(get).toHaveBeenCalledWith(url, accept, options);
-  expect(remove).toHaveBeenCalledWith(url, session);
-});
-
 test("one-off and infrequent discovery keep storage cursors without opening rooms", async () => {
   const { graffiti, local, session, cursor } = await setup(false);
   expect(factory).not.toHaveBeenCalled();

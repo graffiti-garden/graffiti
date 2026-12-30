@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { fileBlobUrl, fileSchema } from "@graffiti-garden/helper-files";
 import { useGraffiti } from "../../src/plugin";
 import type { GraffitiSession, JSONSchema } from "@graffiti-garden/api";
 
@@ -32,36 +33,39 @@ const noteSchema = {
     },
 } as const satisfies JSONSchema;
 
+const attachmentSchema = fileSchema();
 const posting = ref(false);
 const myNote = ref("");
 async function postNote(session: GraffitiSession) {
     if (!myNote.value.length) return;
     posting.value = true;
-    await graffiti.post<typeof noteSchema>(
-        {
-            channels: channels.value,
-            value: {
-                content: myNote.value,
-                published: Date.now(),
-                ...(fileToUpload.value
-                    ? {
-                          attachments: [
-                              {
-                                  url: await graffiti.postMedia(
-                                      { data: fileToUpload.value },
-                                      session,
-                                  ),
-                              },
-                          ],
-                      }
-                    : {}),
+    try {
+        const file = fileToUpload.value;
+        const attachments = [];
+        if (file) {
+            const object = await graffiti.post(
+                { value: { file, type: file.type }, channels: [] },
+                session,
+            );
+            await graffiti.flush(object, session);
+            attachments.push({ url: object.url });
+        }
+        await graffiti.post<typeof noteSchema>(
+            {
+                channels: channels.value,
+                value: {
+                    content: myNote.value,
+                    published: Date.now(),
+                    ...(attachments.length ? { attachments } : {}),
+                },
             },
-        },
-        session,
-    );
-    myNote.value = "";
-    fileToUpload.value = null;
-    posting.value = false;
+            session,
+        );
+        myNote.value = "";
+        fileToUpload.value = null;
+    } finally {
+        posting.value = false;
+    }
 }
 
 const fileToUpload = ref<File | null>(null);
@@ -203,10 +207,21 @@ function setFileToUpload(event: Event) {
                             v-for="attachment in object.value.attachments"
                             :key="attachment.url"
                         >
-                            <GraffitiGetMedia
+                            <GraffitiGet
                                 :url="attachment.url"
-                                :accept="{}"
-                            />
+                                :schema="attachmentSchema"
+                                v-slot="{ object: file, error }"
+                            >
+                                <template v-if="file">
+                                    <img
+                                        v-if="file.value.type.startsWith('image/')"
+                                        :src="fileBlobUrl(file)"
+                                        alt="Attachment"
+                                    />
+                                    <a :href="fileBlobUrl(file)" download>Download</a>
+                                </template>
+                                <em v-else-if="error">Attachment unavailable</em>
+                            </GraffitiGet>
                         </li>
                     </ul>
                 </li>

@@ -38,14 +38,6 @@ export class GraffitiErrorTooLarge extends Error {
   }
 }
 
-export class GraffitiErrorNotAcceptable extends Error {
-  constructor(message?: string) {
-    super(message);
-    this.name = "GraffitiErrorNotAcceptable";
-    Object.setPrototypeOf(this, GraffitiErrorNotAcceptable.prototype);
-  }
-}
-
 export class GraffitiErrorCursorExpired extends Error {
   constructor(message?: string) {
     super(message);

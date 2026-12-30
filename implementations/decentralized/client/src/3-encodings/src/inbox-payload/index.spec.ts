@@ -25,7 +25,6 @@ test("packs the storage reference and recipient proof into short fields", () => 
     objectUrl: "url",
     storageReference: { key: "key", size: 9 },
     channels: ["a"],
-    kind: "object",
     allowed: { actor: "reader", ticket, index: 0 },
   });
   expect(decode(bytes.subarray(1))).toEqual({
@@ -34,7 +33,6 @@ test("packs the storage reference and recipient proof into short fields", () => 
     s: 9,
     c: ["a"],
     a: ["reader"],
-    r: 0,
     p: { t: ticket, i: 0 },
   });
 });
@@ -58,20 +56,13 @@ test("packs the author's actors and tickets without repeating field names", () =
   });
 });
 
-test("keeps the media code on the wire and rejects unknown format bytes", () => {
-  const payload = {
-    objectUrl: "url",
-    storageReference: { key: "key", size: 9 },
-    kind: "media",
-  } as const;
-  const bytes = inboxPayloads.encode(method, payload);
-  expect(decode(bytes.subarray(1))).toMatchObject({ r: 1 });
-  expect(inboxPayloads.decode(bytes)).toEqual(payload);
+test("rejects unknown format bytes", () => {
+  const bytes = inboxPayloads.encode(method, { objectUrl: "url" });
   expect(() => inboxPayloads.decode(bytes.with(0, 0xff))).toThrow();
 });
 
 test.each([
-  { u: "url", k: "key", s: 0, r: 2 },
+  { u: "url", k: "key", s: 0, unexpected: true },
   { u: "url", k: "key" },
   { u: "url", s: 0 },
   { u: "url", c: ["channel"] },

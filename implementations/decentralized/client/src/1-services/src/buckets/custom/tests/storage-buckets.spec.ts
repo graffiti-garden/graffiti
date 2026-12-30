@@ -185,7 +185,7 @@ describe("Storage buckets", async () => {
       try {
         const buckets = new StorageBuckets();
         await buckets.get(endpoint, "large", { maxBytes: 1024 * 1024 });
-        await buckets.get(endpoint, "media", { maxBytes: 1024 * 1024, refresh: false });
+        await buckets.get(endpoint, "large-record", { maxBytes: 1024 * 1024, refresh: false });
         expect(timeout).not.toHaveBeenCalled();
         await buckets.get(endpoint, "small", { maxBytes: 32 * 1024, refresh: false });
         expect(timeout).toHaveBeenCalledExactlyOnceWith(30_000);

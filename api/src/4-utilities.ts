@@ -64,29 +64,6 @@ export function maskGraffitiObject(
   };
 }
 
-export function isMediaAcceptable(
-  mediaType: string,
-  acceptableMediaTypes: string[],
-): boolean {
-  const [type, subtype] = mediaType.toLowerCase().split(";")[0].split("/");
-
-  if (!type || !subtype) return false;
-
-  return acceptableMediaTypes.some((acceptable) => {
-    const [accType, accSubtype] = acceptable
-      .toLowerCase()
-      .split(";")[0]
-      .split("/");
-
-    if (!accType || !accSubtype) return false;
-
-    return (
-      (accType === type || accType === "*") &&
-      (accSubtype === subtype || accSubtype === "*")
-    );
-  });
-}
-
 /**
  * Recognize byte strings within Graffiti objects
  */

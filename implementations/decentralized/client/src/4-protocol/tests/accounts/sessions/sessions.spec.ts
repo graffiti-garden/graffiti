@@ -517,34 +517,31 @@ describe("Sessions", () => {
     },
   );
 
-  it.each(["get", "getMedia"] as const)(
-    "forgets the session inside read options when %s is unauthorized",
-    async (method) => {
-      await savedLogin();
-      const graffiti = new Probe();
-      vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
-      await graffiti.logins.ready;
-      const failure = new GraffitiErrorUnauthorized("Expired token");
-      vi.spyOn(graffiti.inboxes, "query").mockImplementation(() => {
-        throw failure;
-      });
-      const logout = vi.fn();
-      graffiti.sessionEvents.addEventListener("logout", logout);
-      await expect(
-        graffiti[method](
-          graffiti.objectUrlEncoder.encode("did:example:alice", "missing"),
-          {},
-          { session: { actor: "did:example:alice" }, refresh: true },
-        ),
-      ).rejects.toBe(failure);
-      expect(logout.mock.calls.map(([event]) => event.detail)).toEqual([
-        { actor: "did:example:alice" },
-      ]);
-      const restored = sessionFixture();
-      await restored.ready;
-      expect(restored.events).toEqual([]);
-    },
-  );
+  it("forgets the session inside read options when get is unauthorized", async () => {
+    await savedLogin();
+    const graffiti = new Probe();
+    vi.spyOn(graffiti.handles, "actorToHandle").mockResolvedValue("alice");
+    await graffiti.logins.ready;
+    const failure = new GraffitiErrorUnauthorized("Expired token");
+    vi.spyOn(graffiti.inboxes, "query").mockImplementation(() => {
+      throw failure;
+    });
+    const logout = vi.fn();
+    graffiti.sessionEvents.addEventListener("logout", logout);
+    await expect(
+      graffiti.get(
+        graffiti.objectUrlEncoder.encode("did:example:alice", "missing"),
+        {},
+        { session: { actor: "did:example:alice" }, refresh: true },
+      ),
+    ).rejects.toBe(failure);
+    expect(logout.mock.calls.map(([event]) => event.detail)).toEqual([
+      { actor: "did:example:alice" },
+    ]);
+    const restored = sessionFixture();
+    await restored.ready;
+    expect(restored.events).toEqual([]);
+  });
 
   it("announces an invalid session before yielding a discovery error", async () => {
     await savedLogin();

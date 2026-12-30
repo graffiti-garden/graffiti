@@ -83,8 +83,7 @@ import {
   RetryQueue,
   mergeInboxStreams,
 } from "./src/announcements/index.js";
-import { Media, legacyObjectKind } from "./src/media.js";
-import { Outbox, AlreadyDeleted, DeliveryProgress } from "./src/outbox/index.js";
+import { Outbox, AlreadyDeleted, type DeliveryProgress } from "./src/outbox/index.js";
 
 export interface GraffitiDecentralizedOptions {
   /**
@@ -329,11 +328,9 @@ export class Protocol implements Graffiti {
   async prepareForStorage<Schema extends JSONSchema>(
     draft: GraffitiPostObject<Schema>,
     actor: string,
-    kind?: Encodings.RecordKind,
   ) {
     // Take a snapshot before the caller can change the draft during an await.
     const object = postFields(cloneGraffitiData(draft));
-    kind ??= legacyObjectKind(object.value);
 
     // Create an attestation that the object is associated
     // with a set of channels without leaking those channels
@@ -345,7 +342,6 @@ export class Protocol implements Graffiti {
     );
 
     const record: Encodings.StorageRecord = {
-      kind,
       value: object.value,
       channelAttestation,
     };
@@ -404,7 +400,6 @@ export class Protocol implements Graffiti {
       object: { ...object, actor, url } as GraffitiObject<Schema>,
       storageReference: { key, size: recordBytes.byteLength },
       recordBytes,
-      ...(kind ? { kind } : {}),
       ...(allowedTickets ? { allowedTickets } : {}),
     };
   }
@@ -462,11 +457,9 @@ export class Protocol implements Graffiti {
   private async announce(
     { object, postData }: { object: GraffitiObjectBase; postData?: PostData },
     author: { personalInbox: AuthorizedService; sharedInboxes: AuthorizedService[] },
-    outboxDeliveryProgress?: DeliveryProgress<PostData>,
-  ) {
     // The delivery progress remembers which destinations still need an announcement
-    const deliveryProgress = outboxDeliveryProgress ?? new DeliveryProgress<PostData>();
-
+    deliveryProgress: DeliveryProgress<PostData>,
+  ) {
     const { actor, channels, allowed, url: objectUrl } = object;
     // Announcing a deletion just needs the object URL
     const isPost = postData !== undefined;
@@ -474,7 +467,7 @@ export class Protocol implements Graffiti {
     // If we are posting, we need a pointer to the object in storage.
     // Otherwise, deletion hints just get the object URL.
     const payload: Encodings.InboxPayload = isPost
-      ? { objectUrl, storageReference: postData.storageReference, kind: postData.kind }
+      ? { objectUrl, storageReference: postData.storageReference }
       : { objectUrl };
     if (isPost && allowed === null) payload.allowed = null;
 
@@ -564,17 +557,13 @@ export class Protocol implements Graffiti {
         }),
       );
     } else {
-      const accepted = await Promise.all(
+      await Promise.all(
         author.sharedInboxes.map((inbox) =>
           deliveryProgress.send(inbox.serviceEndpoint, () =>
             sendToInbox(inbox, object, payload),
           ),
         ),
       );
-      // Media bypasses the outbox and needs at least one shared copy.
-      // For object posts, flush requires all of them.
-      if (isPost && !outboxDeliveryProgress && !accepted.some(Boolean))
-        throw deliveryProgress.firstError ?? new Error("No shared inbox available");
     }
 
     // Pin all the messages we can
@@ -589,10 +578,10 @@ export class Protocol implements Graffiti {
    * Post an object, saving progress along the way to restore with
    * the outbox if things fail and need a retry.
    */
-  async publishRecord(
+  private async publishRecord(
     { object, data: postData }: { object: GraffitiObjectBase; data: PostData },
     session: GraffitiSession,
-    deliveryProgress?: DeliveryProgress<PostData>,
+    deliveryProgress: DeliveryProgress<PostData>,
   ) {
     const { key } = postData.storageReference;
 
@@ -618,7 +607,7 @@ export class Protocol implements Graffiti {
 
       // Save our progress in the outbox
       try {
-        await deliveryProgress?.save(postMetadata);
+        await deliveryProgress.save(postMetadata);
       } catch (error) {
         // Roll back since we haven't announced yet. This avoids leaving
         // an unreachable upload.
@@ -712,10 +701,6 @@ export class Protocol implements Graffiti {
 
       // Decode the stored record only after verifying its address.
       const record = this.storageRecordEncoder.decode(recordBytes);
-      // The announcement and stored record must agree on the kind.
-      if (record.kind !== decoded.kind)
-        throw new Error("Announced kind does not match the stored record");
-
       const { value, channelAttestation, allowedAttestations } = record;
 
       // Pack the actual object together from the decoded announcement and stored value
@@ -769,10 +754,8 @@ export class Protocol implements Graffiti {
     endpoint: string,
     query: AnnouncementQuery,
   ): Promise<AnnouncementResult> {
-    const { recipient, channels, kind = "object" } = query;
+    const { recipient, channels } = query;
     const { objectUrl: url, storageReference, messageId, pinnedByMe } = decoded;
-
-    if (decoded.kind && decoded.kind !== kind) return;
 
     // Bound the download before asking the bucket for any bytes. The
     // caller checks the size of the object as the reader will see it.
@@ -1003,7 +986,6 @@ export class Protocol implements Graffiti {
      */
     operation: "get" | "delete",
     url: string,
-    kind: Encodings.RecordKind,
     { session, refresh = false, maxSize }: GraffitiReadOptions,
   ) {
     const inboxes = this.inboxesFor(session, this.decodeObjectUrl(url).actor);
@@ -1040,7 +1022,7 @@ export class Protocol implements Graffiti {
       const refreshBucket = operation === "get" && refreshInbox;
 
       // Resolve the announcements concurrently, up to 128 at a time
-      const query = { kind, recipient: session?.actor ?? null, maxSize, refreshBucket };
+      const query = { recipient: session?.actor ?? null, maxSize, refreshBucket };
       const results = mapConcurrent(announcements, 128, async (decoded) => {
         if (!decoded.storageReference) {
           // Mark a deletion hint
@@ -1102,13 +1084,7 @@ export class Protocol implements Graffiti {
     if (!deleting && shouldCheckDeletion) await this.resolveDeletion(url, session);
   }
 
-  /**
-   * Get a graffiti object or media record.
-   * When media is deprecated this will just be the implementation
-   * of graffiti.get
-   */
-  async getRecord<Schema extends JSONSchema>(
-    requestedKind: Encodings.RecordKind,
+  private async getRecord<Schema extends JSONSchema>(
     urlOrObject: string | GraffitiObjectUrl,
     schema: Schema,
     options: GraffitiReadOptions,
@@ -1122,11 +1098,10 @@ export class Protocol implements Graffiti {
 
     // See if the post is in our outbox. If it is, we can use it directly,
     // otherwise we need to look it up in the inboxes with lookupRecord
-    const pending =
-      requestedKind === "object" && (await this.outbox.changes.get(url, session));
+    const pending = await this.outbox.changes.get(url, session);
     const found = pending
       ? { object: pending }
-      : await this.lookupRecord("get", url, requestedKind, options);
+      : await this.lookupRecord("get", url, options);
     if (!found) throw new GraffitiErrorNotFound("Object not found");
 
     // Mask the Graffiti channels and allowed lists per the spec
@@ -1153,7 +1128,7 @@ export class Protocol implements Graffiti {
   ) => {
     const readOptions = normalizeGraffitiReadOptions(options);
     return this.sessions.withSessionErrors(readOptions.session, () =>
-      this.getRecord<Schema>("object", url, schema, readOptions),
+      this.getRecord<Schema>(url, schema, readOptions),
     );
   };
 
@@ -1161,18 +1136,10 @@ export class Protocol implements Graffiti {
    * Delete an object, saving progress along the way to restore with
    * the outbox if things fail and need a retry.
    */
-  async deleteRecord(
-    {
-      object,
-      data: outboxData,
-      kind = "object",
-    }: {
-      object: GraffitiObjectBase;
-      data?: PostData;
-      kind?: Encodings.RecordKind;
-    },
+  private async deleteRecord(
+    { object, data: outboxData }: { object: GraffitiObjectBase; data?: PostData },
     session: GraffitiSession,
-    deliveryProgress?: DeliveryProgress<PostData>,
+    deliveryProgress: DeliveryProgress<PostData>,
   ) {
     const storedSession = this.sessions.resolveSession(session);
     const { url: objectUrl, actor: author } = object;
@@ -1185,7 +1152,7 @@ export class Protocol implements Graffiti {
 
     // Check if storage was already deleted.
     // If thats the case, only the failed announcements need to be retried
-    if (deliveryProgress?.retryingSends) {
+    if (deliveryProgress.retryingSends) {
       await this.announce({ object }, storedSession, deliveryProgress);
       return object;
     }
@@ -1194,7 +1161,7 @@ export class Protocol implements Graffiti {
     // several keys can hold the same object. Each announcement is
     // verified - anyone can send us an announcement and we don't want
     // to delete an unrelated key just because someone claimed it was for this object.
-    const lookup = await this.lookupRecord("delete", objectUrl, kind, { session });
+    const lookup = await this.lookupRecord("delete", objectUrl, { session });
     const sources = lookup?.sources ?? [];
     const storageKeys = new Set(sources.map(({ storageKey }) => storageKey));
 
@@ -1263,7 +1230,7 @@ export class Protocol implements Graffiti {
     this.sessions.withSessionErrors(session, () => {
       this.sessions.resolveSession(session);
       return this.outbox.delete(unpackObjectUrl(url), session, () =>
-        this.getRecord("object", url, {}, { session }),
+        this.getRecord(url, {}, { session }),
       );
     });
 
@@ -1323,7 +1290,7 @@ export class Protocol implements Graffiti {
     // Get the original bytes from the bucket cache, if possible
     try {
       const { key, size } = decoded.storageReference;
-      if (decoded.kind === "media" || size > maxRecordBytes(maxSize)) return;
+      if (size > maxRecordBytes(maxSize)) return;
       checkTicketRecipient(decoded, recipient);
       const bucket = await this.bucketFor(decoded.actor);
       const bytes = await this.buckets.get(bucket, key, {
@@ -1689,31 +1656,6 @@ export class Protocol implements Graffiti {
     this.handles.handleToActor(...args);
 
   // ── END    Accounts ────────────────────────────────────────────────────────
-
-  // ── BEGIN  Media ───────────────────────────────────────────────────────────
-
-  private readonly media = new Media(this);
-
-  // Media will be deprecated soon.
-  // A media descriptor follows the same storage and announcement rules as
-  // an object. Its URL authenticates the descriptor. The separate file has
-  // its own key and a size bound, with no content digest.
-  postMedia: Graffiti["postMedia"] = (media, session) =>
-    this.sessions.withSessionErrors(session, () =>
-      this.media.postMedia(media, session),
-    );
-  getMedia: Graffiti["getMedia"] = (url, accept, options) => {
-    const readOptions = normalizeGraffitiReadOptions(options);
-    return this.sessions.withSessionErrors(readOptions.session, () =>
-      this.media.getMedia(url, accept, readOptions),
-    );
-  };
-  deleteMedia: Graffiti["deleteMedia"] = (url, session) =>
-    this.sessions.withSessionErrors(session, () =>
-      this.media.deleteMedia(url, session),
-    );
-
-  // ── END    Media ───────────────────────────────────────────────────────────
 }
 
 /** The public client checks arguments to the Graffiti API at runtime. */

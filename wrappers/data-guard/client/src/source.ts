@@ -24,12 +24,12 @@ export type GuardSession = GraffitiSession & {
 };
 
 export const readOptionsArgumentIndex: Readonly<Record<string, number>> = {
-  get: 2, discover: 2, continueDiscover: 1, getMedia: 2,
+  get: 2, discover: 2, continueDiscover: 1,
 };
 
 export const sessionArgumentIndex: Readonly<Record<string, number>> = {
   post: 1, delete: 1, flush: 1, sizeOf: 1,
-  postMedia: 1, deleteMedia: 1, logout: 0,
+  logout: 0,
 };
 
 /**

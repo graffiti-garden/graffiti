@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, vi } from "vitest";
 import {
   graffitiCRUDTests,
   graffitiDiscoverTests,
-  graffitiMediaTests,
 } from "@graffiti-garden/api/tests";
 import { mockCacheStorage } from "../../../0-shared/tests/mock-cache-storage.js";
 import { decentralizedSharedInbox } from "../../../1-services/src/common/custom/tests/environment.js";
@@ -24,6 +23,5 @@ describe.each([0, 60_000])("outbox with %i ms grace", (gracePeriod) => {
   const bob = () => sessions[1];
 
   graffitiCRUDTests(create, alice, bob);
-  graffitiMediaTests(create, alice, bob);
   graffitiDiscoverTests(create, alice, bob);
 });

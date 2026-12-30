@@ -108,30 +108,25 @@ describe("Publication pins", () => {
     },
   );
 
-  test.each(["object", "media"])(
-    "publishes a %s without waiting for either remote pin",
-    async (kind) => {
-      const { graffiti, pin, unpin, put, remove } = setup();
-      pin.mockRestore();
-      const stalled = Promise.withResolvers<void>();
-      const requests = vi
-        .spyOn(Inboxes.prototype, "pin")
-        .mockReturnValue(stalled.promise);
-      try {
-        if (kind === "object")
-          await graffiti.post({ value: {}, channels: [] }, { actor });
-        else await graffiti.postMedia({ data: new Blob(["media"]) }, { actor });
-        await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
-        expect(requests).toHaveBeenCalledWith(personal, personal, "token");
-        expect(requests).toHaveBeenCalledWith(shared, shared, "token");
-        expect(put).toHaveBeenCalledTimes(kind === "media" ? 2 : 1);
-        expect(remove).not.toHaveBeenCalled();
-        expect(unpin).not.toHaveBeenCalled();
-      } finally {
-        stalled.resolve();
-      }
-    },
-  );
+  test("publishes an object without waiting for either remote pin", async () => {
+    const { graffiti, pin, unpin, put, remove } = setup();
+    pin.mockRestore();
+    const stalled = Promise.withResolvers<void>();
+    const requests = vi
+      .spyOn(Inboxes.prototype, "pin")
+      .mockReturnValue(stalled.promise);
+    try {
+      await graffiti.post({ value: {}, channels: [] }, { actor });
+      await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
+      expect(requests).toHaveBeenCalledWith(personal, personal, "token");
+      expect(requests).toHaveBeenCalledWith(shared, shared, "token");
+      expect(put).toHaveBeenCalledTimes(1);
+      expect(remove).not.toHaveBeenCalled();
+      expect(unpin).not.toHaveBeenCalled();
+    } finally {
+      stalled.resolve();
+    }
+  });
 
   test("publishes to every shared inbox and retains just the successes", async () => {
     const offline = "https://example.test/offline";

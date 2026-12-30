@@ -10,7 +10,6 @@ import { GraffitiSynchronize } from "./index";
 import {
   graffitiCRUDTests,
   graffitiDiscoverTests,
-  graffitiMediaTests,
 } from "@graffiti-garden/api/tests";
 
 // @ts-ignore
@@ -368,4 +367,3 @@ describe("synchronizeAll", () => {
 
 graffitiCRUDTests(useGraffiti, useSession1, useSession2);
 graffitiDiscoverTests(useGraffiti, useSession1, useSession2);
-graffitiMediaTests(useGraffiti, useSession1, useSession2);

@@ -61,32 +61,3 @@ export function decodeGraffitiUrl(url: string, prefix: string) {
 export function decodeObjectUrl(url: string) {
   return decodeGraffitiUrl(url, OBJECT_URL_PREFIX);
 }
-
-export async function blobToBase64(blob: Blob): Promise<string> {
-  if (typeof FileReader !== "undefined") {
-    return new Promise((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => {
-        if (typeof r.result === "string") {
-          resolve(r.result);
-        } else {
-          reject(new Error("Unexpected result type"));
-        }
-      };
-      r.onerror = reject;
-      r.readAsDataURL(blob);
-    });
-  }
-
-  if (typeof Buffer !== "undefined") {
-    const ab = await blob.arrayBuffer();
-    return `data:${blob.type};base64,${Buffer.from(ab).toString("base64")}`;
-  }
-
-  throw new Error("Unsupported environment");
-}
-
-export async function base64ToBlob(dataUrl: string) {
-  const response = await fetch(dataUrl);
-  return await response.blob();
-}

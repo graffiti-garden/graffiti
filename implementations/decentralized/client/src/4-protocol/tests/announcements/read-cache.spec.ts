@@ -231,42 +231,22 @@ describe("Read caching", () => {
     },
   );
 
-  test("persists media descriptors across instances without sharing private access", async () => {
-    const caches = mockCacheStorage();
-    try {
-      const [owner, other] = sessions;
-      const writer = createGraffiti();
-      const url = await writer.postMedia(
-        { data: new Blob(["private"], { type: "text/plain" }), allowed: [] },
-        owner,
-      );
-      await writer.getMedia(url, {}, { session: owner });
-      // A URL query can recover the message from the provider.
-      caches.keepOnly("object-storage-keys", "reader-announcements");
-      // Losing the download cache forces a fetch of both the descriptor and file.
-      vi.mocked(fetch).mockClear();
-      const reader = createGraffiti();
-      expect(
-        await (await reader.getMedia(url, {}, { session: owner })).data.text(),
-      ).toBe("private");
-      expect(queries()).toHaveLength(1);
-      expect(reads().filter((call) => call.url.includes("/value/"))).toEqual([
-        { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "default" },
-        { url: expect.stringMatching(/\/value\/[^?]+$/), cache: "default" },
-      ]);
-      await expect(reader.getMedia(url, {}, { session: other })).rejects.toBeInstanceOf(
-        GraffitiErrorNotFound,
-      );
-      await expect(reader.getMedia(url, {})).rejects.toBeInstanceOf(
-        GraffitiErrorNotFound,
-      );
-      await writer.deleteMedia(url, owner);
-      await expect(reader.getMedia(url, {}, { session: owner })).rejects.toBeInstanceOf(
-        GraffitiErrorNotFound,
-      );
-    } finally {
-      vi.unstubAllGlobals();
-    }
+  test("reads a private file in another instance without sharing access", async () => {
+    const [owner, other] = sessions;
+    const writer = createGraffiti();
+    const file = await writer.post(
+      { value: { file: new Blob(["private"]), type: "text/plain" }, channels: [], allowed: [] },
+      owner,
+    );
+    await writer.flush(file, owner);
+    const reader = createGraffiti();
+    const { value } = await reader.get(file, {}, { session: owner });
+    expect(value.file).toBeInstanceOf(Blob);
+    expect(await (value.file as Blob).text()).toBe("private");
+    await expect(reader.get(file, {}, { session: other })).rejects.toBeInstanceOf(
+      GraffitiErrorNotFound,
+    );
+    await expect(reader.get(file, {})).rejects.toBeInstanceOf(GraffitiErrorNotFound);
   });
 
   test("reuses saved discovery and continuation without querying inboxes", async () => {

@@ -556,19 +556,6 @@ describe("Discovery object errors", () => {
     }
   });
 
-  test("ordinary discovery skips media without reading its bucket", async () => {
-    const graffiti = new ValidationGraffiti();
-    const media = await graffiti.announcement("media", "media");
-    const good = await graffiti.announcement("object");
-    serveMessages(graffiti, [media.message, good.message]);
-    const read = mockBucketDownloads(graffiti.buckets).mockResolvedValue(
-      good.bytes,
-    );
-    const initial = await collectDiscovery(graffiti.discover<{}>([channel], {}));
-    expect(initial.entries).toEqual([{ object: good.object }]);
-    expect(read.mock.calls.map(([, key]) => key)).toEqual(["object"]);
-  });
-
   test.each([
     { problem: "a DID outage", error: new Error("Resolver offline") },
     { problem: "a missing DID", error: new GraffitiErrorNotFound("DID not found") },

@@ -6,9 +6,6 @@ import type {
   GraffitiReadOptions,
   GraffitiPostObject,
   GraffitiObjectStream,
-  GraffitiMedia,
-  GraffitiPostMedia,
-  GraffitiMediaAccept,
 } from "./2-types.js";
 import type { JSONSchema } from "json-schema-to-ts";
 
@@ -104,10 +101,7 @@ import type { JSONSchema } from "json-schema-to-ts";
  * and {@link delete | deleting} {@link GraffitiObjectBase | Graffiti objects}.
  * @groupDescription 2 - Multi-Object Methods
  * Methods that retrieve or accumulate information about multiple {@link GraffitiObjectBase | Graffiti objects} at a time.
- * @groupDescription 3 - Media Methods
- * Methods for {@link postMedia | creating}, {@link getMedia | reading},
- * and {@link deleteMedia | deleting} media data.
- * @groupDescription 4 - Identity Methods
+ * @groupDescription 3 - Identity Methods
  * Methods and properties for logging in and out.
  */
 export abstract class Graffiti {
@@ -375,86 +369,6 @@ export abstract class Graffiti {
   ): GraffitiObjectStream<Schema>;
 
   /**
-   * Uploads media data, such as an image or video.
-   *
-   * Unlike structured {@link GraffitiObjectBase | objects},
-   * media is not indexed for {@link discover | `discover`y} and
-   * must be retrieved by its exact URL using {@link getMedia}
-   *
-   * @returns The URL that the media was posted to.
-   *
-   * @group 3 - Media Methods
-   */
-  abstract postMedia(
-    /**
-     * The media data to upload, and optionally
-     * an {@link GraffitiObjectBase.allowed | `allowed`}
-     * list of actors that can view it.
-     */
-    media: GraffitiPostMedia,
-    /**
-     * An implementation-specific object with information to authenticate the
-     * {@link GraffitiObjectBase.actor | `actor`}.
-     */
-    session: GraffitiSession,
-  ): Promise<string>;
-
-  /**
-   * Deletes media previously {@link postMedia | `post`ed} to a given URL.
-   *
-   * @throws {@link GraffitiErrorNotFound} if no media at that URL exists.
-   *
-   * @throws {@link GraffitiErrorForbidden} if the {@link GraffitiObjectBase.actor | `actor`}
-   * provided in the `session` is not the same as the `actor` that {@link postMedia | `post`ed}
-   * the media.
-   *
-   * @group 3 - Media Methods
-   */
-  abstract deleteMedia(
-    /**
-     * A globally unique identifier and locator for the media.
-     */
-    url: string,
-    /**
-     * An implementation-specific object with information to authenticate the
-     * {@link GraffitiObjectBase.actor | `actor`}.
-     */
-    session: GraffitiSession,
-  ): Promise<void>;
-
-  /**
-   * Retrieves media from the given media URL, adhering to the given requirements.
-   * Previously obtained media may be reused until a deletion is observed.
-   * Pass `{ refresh: true }` to check for changes in availability.
-   *
-   * @throws {@link GraffitiErrorNotFound} if no media at that URL exists.
-   *
-   * @throws {@link GraffitiErrorTooLarge} if the media exceeds the given `maxBytes`.
-   *
-   * @throws {@link GraffitiErrorNotAcceptable} if the media does not match the given
-   * `accept` specification.
-   *
-   * @returns The URL of the retrieved media, as a [Blob](https://developer.mozilla.org/en-US/docs/Web/API/Blob)
-   * and the {@link GraffitiObjectBase.actor | `actor`} that posted it.
-   *
-   * @group 3 - Media Methods
-   */
-  abstract getMedia(
-    /**
-     * A globally unique identifier and locator for the media.
-     */
-    mediaUrl: string,
-    /**
-     * A specification for what types and sizes of media are acceptable.
-     */
-    accept: GraffitiMediaAccept,
-    /**
-     * Read options, including an optional authentication `session`.
-     */
-    options?: GraffitiReadOptions | GraffitiSession | null,
-  ): Promise<GraffitiMedia>;
-
-  /**
    * Begins the login process. Depending on the implementation, this may
    * involve redirecting to a login page or opening a popup,
    * so it should always be called in response to a gesture, such as clicking
@@ -468,7 +382,7 @@ export abstract class Graffiti {
    * Restoring an earlier session independently of a login request does not
    * carry state.
    *
-   * @group 4 - Identity Methods
+   * @group 3 - Identity Methods
    */
   abstract login(
     options?: {
@@ -501,7 +415,7 @@ export abstract class Graffiti {
    * An optional `state` is echoed on this request's logout events,
    * including error events. Automatic logout events do not carry state.
    *
-   * @group 4 - Identity Methods
+   * @group 3 - Identity Methods
    */
   abstract logout(
     /**
@@ -521,7 +435,7 @@ export abstract class Graffiti {
    * - `logout` - {@link GraffitiLogoutEvent}
    * - `initialized` - {@link GraffitiSessionInitializedEvent}
    *
-   * @group 4 - Identity Methods
+   * @group 3 - Identity Methods
    */
   abstract readonly sessionEvents: EventTarget;
 
@@ -537,7 +451,7 @@ export abstract class Graffiti {
    *
    * @returns A human-readable handle for the given actor.
    *
-   * @group 4 - Identity Methods
+   * @group 3 - Identity Methods
    */
   abstract actorToHandle(actor: string): Promise<string>;
 
@@ -551,7 +465,7 @@ export abstract class Graffiti {
    *
    * @returns The actor ID for the given handle.
    *
-   * @group 4 - Identity Methods
+   * @group 3 - Identity Methods
    */
   abstract handleToActor(handle: string): Promise<string>;
 }

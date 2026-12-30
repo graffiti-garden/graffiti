@@ -8,7 +8,6 @@ import {
   string,
   url,
   union,
-  instanceof as instanceof_,
   int,
   tuple,
   nullable,
@@ -48,18 +47,6 @@ export const GraffitiReadOptionsSchema = looseObject({
 });
 
 export const GraffitiJSONSchemaSchema = union([boolean(), looseObject({})]);
-
-export const GraffitiPostMediaSchema = looseObject({
-  data: instanceof_(Blob),
-  allowed: optional(nullable(array(url()))),
-});
-export const GraffitiMediaSchema = extend(GraffitiPostMediaSchema, {
-  actor: url(),
-});
-export const GraffitiMediaAcceptSchema = looseObject({
-  types: optional(array(string())),
-  maxBytes: optional(int().check(nonnegative())),
-});
 
 const requestOptionsSchema = looseObject({ state: optional(string()) });
 
@@ -139,31 +126,6 @@ export class GraffitiRuntimeTypes implements Graffiti {
       GraffitiOptionalSessionSchema,
     ]).parse(args);
     return this.graffiti.sizeOf(...typedArgs);
-  };
-
-  postMedia: Graffiti["postMedia"] = (...args) => {
-    const typedArgs = tuple([
-      GraffitiPostMediaSchema,
-      GraffitiSessionSchema,
-    ]).parse(args);
-    return this.graffiti.postMedia(...typedArgs);
-  };
-
-  getMedia: Graffiti["getMedia"] = (...args) => {
-    args[2] = normalizeGraffitiReadOptions(args[2]);
-    const typedArgs = tuple([
-      url(),
-      GraffitiMediaAcceptSchema,
-      GraffitiReadOptionsSchema,
-    ]).parse(args);
-
-    return this.graffiti.getMedia(...typedArgs);
-  };
-
-  deleteMedia: Graffiti["deleteMedia"] = (...args) => {
-    const typedArgs = tuple([url(), GraffitiSessionSchema]).parse(args);
-
-    return this.graffiti.deleteMedia(...typedArgs);
   };
 
   discover: Graffiti["discover"] = (...args) => {

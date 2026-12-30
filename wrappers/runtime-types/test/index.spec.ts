@@ -2,13 +2,10 @@ import type { Graffiti } from "@graffiti-garden/api";
 import { normalizeGraffitiReadOptions } from "@graffiti-garden/api/utilities";
 import { describe, expect, it, vi } from "vitest";
 import {
-  GraffitiMediaAcceptSchema,
-  GraffitiMediaSchema,
   GraffitiJSONSchemaSchema,
   GraffitiObjectSchema,
   GraffitiObjectUrlSchema,
   GraffitiOptionalSessionSchema,
-  GraffitiPostMediaSchema,
   GraffitiPostObjectSchema,
   GraffitiRuntimeTypes,
   GraffitiSessionSchema,
@@ -16,20 +13,17 @@ import {
 
 const actor = "https://example.com/actors/alice";
 const objectUrl = "https://example.com/objects/1";
-const mediaUrl = "https://example.com/media/1";
 const session = { actor, token: "implementation-specific" };
 const schema = { type: "object" } as const;
 
 function createSubject() {
   const sessionEvents = new EventTarget();
-  const blob = new Blob(["hello"], { type: "text/plain" });
   const object = {
     value: { message: "hello" },
     channels: ["posts"],
     url: objectUrl,
     actor,
   };
-  const media = { data: blob, actor };
 
   async function* stream() {
     return { cursor: "cursor" };
@@ -47,9 +41,6 @@ function createSubject() {
     get: vi.fn().mockResolvedValue(object),
     delete: vi.fn().mockResolvedValue(object),
     flush: vi.fn().mockResolvedValue(undefined),
-    postMedia: vi.fn().mockResolvedValue(mediaUrl),
-    getMedia: vi.fn().mockResolvedValue(media),
-    deleteMedia: vi.fn().mockResolvedValue(undefined),
     discover: vi.fn().mockReturnValue(discoverStream),
     continueDiscover: vi.fn().mockReturnValue(continueStream),
   };
@@ -57,7 +48,7 @@ function createSubject() {
   return {
     methods,
     wrapper: new GraffitiRuntimeTypes(methods as unknown as Graffiti),
-    results: { object, media, discoverStream, continueStream },
+    results: { object, discoverStream, continueStream },
   };
 }
 
@@ -92,17 +83,9 @@ describe("GraffitiRuntimeTypes", () => {
       ["get", methods.get, [objectUrl, schema, { session: { actor: 42 } }]],
       ["get", methods.get, [objectUrl, schema, "not options"]],
       ["get", methods.get, [objectUrl, schema, { refresh: "true" }]],
-      ["getMedia", methods.getMedia, [mediaUrl, {}, { refresh: 1 }]],
       ["discover", methods.discover, [["posts"], schema, { refresh: "false" }]],
       ["continueDiscover", methods.continueDiscover, ["cursor", { refresh: null }]],
       ["delete", methods.delete, [objectUrl, {}]],
-      [
-        "postMedia",
-        methods.postMedia,
-        [{ data: "not a Blob" }, session],
-      ],
-      ["getMedia", methods.getMedia, [mediaUrl, { maxBytes: -1 }, { session }]],
-      ["deleteMedia", methods.deleteMedia, ["not a URL", session]],
       ["discover", methods.discover, [[42], schema, { session }]],
       ["continueDiscover", methods.continueDiscover, [42, { session }]],
     ];
@@ -124,9 +107,6 @@ describe("GraffitiRuntimeTypes", () => {
       channels: ["posts"],
       allowed: [actor],
     };
-    const blob = new Blob(["hello"], { type: "text/plain" });
-    const postMedia = { data: blob, allowed: [actor] };
-    const accept = { types: ["text/plain"], maxBytes: 100 };
 
     await expect(wrapper.flush(objectUrl, session)).resolves.toBeUndefined();
     expect(methods.flush).toHaveBeenCalledWith(objectUrl, session);
@@ -150,11 +130,6 @@ describe("GraffitiRuntimeTypes", () => {
     await expect(wrapper.delete({ url: objectUrl }, session)).resolves.toBe(
       results.object,
     );
-    await expect(wrapper.postMedia(postMedia, session)).resolves.toBe(mediaUrl);
-    await expect(wrapper.getMedia(mediaUrl, accept, { session, refresh: true })).resolves.toBe(
-      results.media,
-    );
-    await expect(wrapper.deleteMedia(mediaUrl, session)).resolves.toBeUndefined();
     expect(wrapper.discover(["posts"], schema, { session, refresh: true })).toBe(
       results.discoverStream,
     );
@@ -176,9 +151,6 @@ describe("GraffitiRuntimeTypes", () => {
     expect(methods.get).toHaveBeenCalledWith(objectUrl, schema, { session, refresh: true });
     expect(methods.get).toHaveBeenCalledWith(objectUrl, true, { session, refresh: true });
     expect(methods.delete).toHaveBeenCalledWith({ url: objectUrl }, session);
-    expect(methods.postMedia).toHaveBeenCalledWith(postMedia, session);
-    expect(methods.getMedia).toHaveBeenCalledWith(mediaUrl, accept, { session, refresh: true });
-    expect(methods.deleteMedia).toHaveBeenCalledWith(mediaUrl, session);
     expect(methods.discover).toHaveBeenCalledWith(["posts"], schema, { session, refresh: true });
     expect(methods.discover).toHaveBeenCalledWith(["posts"], false, { session, refresh: true });
     expect(methods.continueDiscover).toHaveBeenCalledWith("cursor", { session, refresh: true });
@@ -215,10 +187,8 @@ describe("GraffitiRuntimeTypes", () => {
 
 describe("exported schemas", () => {
   it("accepts the corresponding Graffiti values", () => {
-    const blob = new Blob(["hello"]);
     const postObject = { value: {}, channels: ["posts"], allowed: [actor] };
     const object = { ...postObject, url: objectUrl, actor };
-    const postMedia = { data: blob, allowed: [actor] };
 
     expect(GraffitiPostObjectSchema.parse(postObject)).toEqual(postObject);
     expect(GraffitiObjectSchema.parse(object)).toEqual(object);
@@ -229,17 +199,6 @@ describe("exported schemas", () => {
     expect(GraffitiOptionalSessionSchema.parse(null)).toBeNull();
     expect(GraffitiJSONSchemaSchema.parse(true)).toBe(true);
     expect(GraffitiJSONSchemaSchema.parse(false)).toBe(false);
-    expect(GraffitiPostMediaSchema.parse(postMedia)).toEqual(postMedia);
-    expect(GraffitiMediaSchema.parse({ ...postMedia, actor })).toEqual({
-      ...postMedia,
-      actor,
-    });
-    expect(
-      GraffitiMediaAcceptSchema.parse({
-        types: ["text/plain"],
-        maxBytes: 100,
-      }),
-    ).toEqual({ types: ["text/plain"], maxBytes: 100 });
   });
 });
 

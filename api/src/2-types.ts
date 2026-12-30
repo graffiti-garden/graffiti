@@ -195,7 +195,7 @@ export const GraffitiPostObjectJSONSchema = {
  * This object contains information that the underlying implementation can
  * use to authenticate a particular {@link GraffitiObjectBase.actor | `actor`}.
  * This object is required of all {@link Graffiti} methods
- * that modify objects or media and is optional for methods that read objects.
+ * that modify objects and is optional for methods that read objects.
  *
  * At a minimum the `session` object must contain the
  * {@link GraffitiSession.actor | `actor`} URI to authenticate with.
@@ -221,13 +221,13 @@ export interface GraffitiSession {
   actor: string;
 }
 
-/** Options shared by object reads, media reads, and discovery. */
+/** Options shared by object reads and discovery. */
 export interface GraffitiReadOptions {
   /** Authenticate this read. Omit or use null to read only public data. */
   session?: GraffitiSession | null;
   /**
    * Refresh this read instead of reusing previously obtained results.
-   * Defaults to false for get/getMedia and true for discover/continueDiscover.
+   * Defaults to false for get and true for discover/continueDiscover.
    * With false, missing or incomplete results are still fetched. Known deletions
    * invalidate saved results. A failed refresh is reported, not hidden by reuse.
    */
@@ -403,44 +403,3 @@ export type GraffitiLogoutEvent = CustomEvent<
 export type GraffitiSessionInitializedEvent = CustomEvent<
   { error?: Error } | null | undefined
 >;
-
-export type GraffitiMedia = {
-  /**
-   * The binary data of the media to be uploaded,
-   * along with its [media type](https://www.iana.org/assignments/media-types/media-types.xhtml),
-   * formatted as a [Blob](https://developer.mozilla.org/en-US/docs/Web/API/Blob).
-   */
-  data: Blob;
-  /**
-   * The {@link GraffitiObjectBase.actor | `actor`} that
-   * {@link Graffiti.postMedia | `post`ed} the media.
-   */
-  actor: string;
-  /**
-   * An optional list, identical in function to an object's
-   * {@link GraffitiObjectBase.allowed | `allowed`} property,
-   * that specifies the {@link GraffitiObjectBase.actor | `actor`}s
-   * who are allowed to access the media. If the list is `undefined`
-   * or `null`, anyone with the URL can access the media. If the list
-   * is empty, only the {@link GraffitiObjectBase.actor | `actor`}
-   * who {@link Graffiti.postMedia | `post`ed} the media can access it.
-   */
-  allowed?: string[] | null;
-};
-
-export type GraffitiPostMedia = Pick<GraffitiMedia, "data" | "allowed">;
-
-export type GraffitiMediaAccept = {
-  /**
-   * A list of acceptable media types for the retrieved media.
-   * Each type in the list may be of the form `<type>/<subtype>`,
-   * `<type>/*`, or `&#42;/*`, just as types are formatted in
-   * an [HTTP Accept header](https://httpwg.org/specs/rfc9110.html#field.accept).
-   */
-  types?: string[];
-  /**
-   * The maximum acceptable size, in bytes, of the media.
-   * Must be a nonnegative safe integer.
-   */
-  maxBytes?: number;
-};

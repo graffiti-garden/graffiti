@@ -1,7 +1,6 @@
 import {
   graffitiCRUDTests,
   graffitiDiscoverTests,
-  graffitiMediaTests,
 } from "@graffiti-garden/api/tests";
 import { GraffitiErrorNotFound } from "@graffiti-garden/api";
 import { GraffitiLocal } from "@graffiti-garden/implementation-local";
@@ -30,7 +29,6 @@ const useSession2 = () => ({ actor: "did:example:someoneelse" });
 
 graffitiCRUDTests(useGraffiti, useSession1, useSession2);
 graffitiDiscoverTests(useGraffiti, useSession1, useSession2);
-graffitiMediaTests(useGraffiti, useSession1, useSession2);
 
 it("includes the posting site's stamp in the draft size", async () => {
   const session = useSession1();

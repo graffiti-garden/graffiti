@@ -196,8 +196,6 @@ export class GuardedGraffiti extends Graffiti {
     source?: Source,
   ) {
     const authorization = await this.guard.authorize(method, args, source);
-    // The guard applied the caller's limits and inspected this exact media read.
-    if (method === "getMedia") return authorization?.result;
     const forwardedArgs = authorization?.args ?? args;
     if (authorization?.logout === "site" && !this.loginAccess) {
       throw new Error("Site login is unavailable.");

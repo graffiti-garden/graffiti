@@ -1,7 +1,5 @@
 import {
   GraffitiErrorForbidden,
-  GraffitiErrorNotFound,
-  GraffitiErrorTooLarge,
   type Graffiti,
   type GraffitiObject,
 } from "@graffiti-garden/api";
@@ -10,7 +8,6 @@ import type { Request } from "../src/core/db.js";
 import { MemoryRules } from "./memory-rules.js";
 import { Guard, type GuardAnswer } from "../src/core/guard.js";
 import { sourceFromContext, type Source } from "../src/core/source.js";
-import { stampMedia } from "../src/core/media-provenance.js";
 
 const origin = "https://example.com";
 const actor = "actor:one";
@@ -49,11 +46,6 @@ function harness(
   const db = new MemoryRules();
   databases.push(db);
   const objects = new Map<string, ReturnType<typeof object>>();
-  const media = new Map<string, {
-    actor: string;
-    data: Blob;
-    allowed?: string[] | null;
-  }>();
   const prompts: { request: Request; canRemember: boolean }[] = [];
   const graffiti = {
     sessionEvents: new EventTarget(),
@@ -62,20 +54,12 @@ function harness(
       if (!found) throw new Error(`Missing object ${url}`);
       return found;
     },
-    getMedia: async (url: string, accept: { maxBytes?: number }) => {
-      const found = media.get(url);
-      if (!found) throw new GraffitiErrorNotFound("Not media");
-      if (accept.maxBytes !== undefined && found.data.size > accept.maxBytes) {
-        throw new GraffitiErrorTooLarge("Media exceeds limit");
-      }
-      return found;
-    },
   } as unknown as Graffiti;
   const guard = new Guard(graffiti, db, origin, async (request, canRemember) => {
     prompts.push({ request, canRemember });
     return answer(request, canRemember);
   });
-  return { db, guard, objects, media, prompts };
+  return { db, guard, objects, prompts };
 }
 
 async function receives(
@@ -93,17 +77,11 @@ async function receives(
   return false;
 }
 
-function mediaBlob(site: string[]) {
-  return stampMedia(new Blob(["image"], { type: "image/png" }), sourceFromContext(site[0], {
-    source: site.slice(1).map(id => ({ id, name: id })),
-  }));
-}
-
 describe("site-scoped Guard permissions", () => {
-  it("posts ordinary objects and media without a publishing prompt or grant", async () => {
+  it("posts objects without a publishing prompt or grant", async () => {
     const { db, guard, prompts } = harness();
 
-    const value = { type: "Note", bytes: new Blob([Uint8Array.of(1, 2)]) };
+    const value = { type: "image/png", file: new Blob([Uint8Array.of(1, 2)]) };
     const first = await guard.authorize("post", [
       { value, channels: ["one"] },
       sessionA,
@@ -112,18 +90,14 @@ describe("site-scoped Guard permissions", () => {
       { value: { activity: "Like", target: "graffiti:other" }, channels: ["graffiti:other"] },
       sessionA,
     ], sourceA);
-    await guard.authorize("postMedia", [
-      { data: new Blob(["picture"], { type: "image/png" }), allowed: [] },
-      sessionA,
-    ], sourceA);
 
     expect(prompts).toEqual([]);
-    value.bytes = new Blob();
+    value.file = new Blob();
     expect(first!.args[0]).toMatchObject({
-      value: { "via site": { name: "A", id: siteAKey } },
+      value: { type: "image/png", "via site": { name: "A", id: siteAKey } },
     });
     const stamped = first!.args[0] as { value: typeof value };
-    expect(new Uint8Array(await stamped.value.bytes.arrayBuffer())).toEqual(Uint8Array.of(1, 2));
+    expect(new Uint8Array(await stamped.value.file.arrayBuffer())).toEqual(Uint8Array.of(1, 2));
     expect((await db.rulesSnapshot()).permissions).toEqual([]);
   });
 
@@ -331,15 +305,13 @@ describe("site-scoped Guard permissions", () => {
     expect(prompts).toHaveLength(2);
   });
 
-  it("shares a remembered source-site read grant across objects and files", async () => {
-    const { db, guard, objects, media, prompts } = harness(() => ({ allow: true, remember: true }));
+  it("shares a remembered source-site read grant across objects", async () => {
+    const { db, guard, objects, prompts } = harness(() => ({ allow: true, remember: true }));
     objects.set("first", object("first", siteB));
     objects.set("second", object("second", siteB));
-    media.set("graffiti:file", { actor, data: mediaBlob(siteB), allowed: [] });
 
     await guard.authorize("get", ["first", {}, { session: sessionA }], sourceA);
     await guard.authorize("get", ["second", {}, { session: sessionA }], sourceA);
-    await guard.authorize("getMedia", ["graffiti:file", {}, { session: sessionA }], sourceA);
 
     expect(prompts).toHaveLength(1);
     expect((await db.rulesSnapshot()).permissions).toMatchObject([
@@ -377,47 +349,6 @@ describe("site-scoped Guard permissions", () => {
     const producingSite = sourceFromContext(origin, { source: [{ id: "b", name: "B" }] });
     await guard.authorize("get", [received.url, {}, { session: sessionA }], producingSite);
     expect(prompts).toHaveLength(1);
-  });
-
-  it("allows unstamped private files without a prompt or stored grant", async () => {
-    const { db, guard, media, prompts } = harness();
-    media.set("graffiti:file", { actor, data: new Blob(["image"]), allowed: [] });
-    await guard.authorize("getMedia", ["graffiti:file", {}, { session: sessionA }], sourceA);
-    await guard.authorize("deleteMedia", ["graffiti:file", sessionA], sourceA);
-    expect(prompts).toEqual([]);
-    expect((await db.rulesSnapshot()).permissions).toEqual([]);
-  });
-
-  it("remembers an exact private media read, without also allowing deletion", async () => {
-    const { db, guard, media, prompts } = harness();
-    const file = "graffiti:file";
-    media.set(file, { actor, data: mediaBlob(siteB), allowed: [] });
-    await guard.authorize("getMedia", [file, {}, { session: sessionA }], sourceA);
-    await guard.authorize("getMedia", [file, {}, { session: sessionA }], sourceA);
-    expect(prompts).toHaveLength(1);
-    expect((await db.rulesSnapshot()).permissions).toEqual([]);
-    await guard.authorize("deleteMedia", [file, sessionA], sourceA);
-    await guard.authorize("getMedia", [file, {}, { session: { actor: "actor:two" } }], sourceA);
-    expect(prompts.map(({ request }) => request.mode)).toEqual(["read", "delete", "read"]);
-  });
-
-  it("handles ordinary objects without probing the media API", async () => {
-    const db = new MemoryRules();
-    databases.push(db);
-    const file = object("graffiti:ordinary");
-    const getMedia = vi.fn(() => { throw new Error("Unexpected media read"); });
-    const graffiti = {
-      sessionEvents: new EventTarget(),
-      get: async () => file,
-      getMedia,
-    } as unknown as Graffiti;
-    const guard = new Guard(graffiti, db, origin, async () => {
-      throw new Error("Unstamped objects must not prompt.");
-    });
-
-    await guard.authorize("get", [file.url, {}, { session: sessionA }], sourceA);
-    await guard.authorize("delete", [file.url, sessionA], sourceA);
-    expect(getMedia).not.toHaveBeenCalled();
   });
 
   it("lets a site delete its own or unstamped objects, and scopes cross-site deletion separately", async () => {
@@ -486,23 +417,19 @@ describe("site-scoped Guard permissions", () => {
     expect(prompts.map(({ request }) => request.mode)).toEqual(["read", "delete"]);
   });
 
-  it("rejects blocked sites before fetching a media preview", async () => {
+  it("rejects blocked sites before fetching a private object", async () => {
     const db = new MemoryRules();
     databases.push(db);
-    const getMedia = vi.fn(async () => ({
-      actor,
-      allowed: [],
-      data: new Blob(["private file"]),
-    }));
-    const graffiti = { sessionEvents: new EventTarget(), getMedia } as unknown as Graffiti;
+    const get = vi.fn();
+    const graffiti = { sessionEvents: new EventTarget(), get } as unknown as Graffiti;
     const guard = new Guard(graffiti, db, origin, async () => {
       throw new Error("A blocked site must not prompt.");
     });
     await db.blockSource({ key: siteAKey, origin, path: sourceA.path }, actor);
 
-    await expect(guard.authorize("getMedia", ["graffiti:file", {}, { session: sessionA }], sourceA))
+    await expect(guard.authorize("get", ["graffiti:file", {}, { session: sessionA }], sourceA))
       .rejects.toBeInstanceOf(GraffitiErrorForbidden);
-    expect(getMedia).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
   });
   it("confirms an app's permission post and uses ordinary provenance for its reads and deletes", async () => {
     const { guard, objects, prompts } = harness(() => ({ allow: true, remember: true }));

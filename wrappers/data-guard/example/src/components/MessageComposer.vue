@@ -45,7 +45,7 @@ async function send() {
   busy.value = true;
   error.value = "";
   notice.value = "";
-  let mediaUrl: string | undefined;
+  let fileUrl: string | undefined;
 
   try {
     const trimmedTopic = topic.value.trim();
@@ -56,20 +56,24 @@ async function send() {
           value.startsWith("did:") ? value : graffiti.handleToActor(value),
         ),
     );
-    let media: MessageAttachment | undefined;
+    let messageAttachment: MessageAttachment | undefined;
     if (attachment.value) {
       const file = attachment.value;
-      mediaUrl = await graffiti.postMedia(
+      const type = file.type || "application/octet-stream";
+      const posted = await graffiti.post(
         {
-          data: file,
+          value: { file, type },
+          channels: [],
           ...(privateAttachment.value ? { allowed: [] } : {}),
         },
         props.session,
       );
-      media = {
+      fileUrl = posted.url;
+      await graffiti.flush(posted, props.session);
+      messageAttachment = {
         type: "Document",
-        url: mediaUrl,
-        mediaType: file.type || "application/octet-stream",
+        url: fileUrl,
+        mediaType: type,
         name: file.name,
         size: file.size,
       };
@@ -88,7 +92,7 @@ async function send() {
           ...(parsedTags.length ? { tags: parsedTags } : {}),
           replies: false,
           id: crypto.randomUUID(),
-          ...(media ? { attachment: media } : {}),
+          ...(messageAttachment ? { attachment: messageAttachment } : {}),
         },
         // One stable public room; Graffiti channels are discovery indexes.
         channels: [messageChannel],
@@ -106,9 +110,9 @@ async function send() {
     notice.value = "Message sent.";
   } catch (cause) {
     error.value = errorMessage(cause);
-    if (mediaUrl) {
+    if (fileUrl) {
       try {
-        await graffiti.deleteMedia(mediaUrl, props.session);
+        await graffiti.delete(fileUrl, props.session);
       } catch {}
     }
   } finally {

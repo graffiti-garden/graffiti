@@ -36,7 +36,7 @@ const useSession2 = () => ({ actor: "https://example.com/bob" });
 graffitiCRUDTests(useGraffiti, useSession1, useSession2);
 ```
 
-Add equivalent discover and media suites as appropriate.
+Add the discover suite as appropriate.
 
 ## Building the Documentation
 

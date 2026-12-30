@@ -9,7 +9,6 @@ import { encodingMethods, primitiveMethods } from "../../src/methods.js";
 import { PersonalChannelMasks } from "../../../2-primitives/src/index.js";
 import type {
   InboxPayload,
-  RecordKind,
   StorageReference,
 } from "../../../3-encodings/index.js";
 import { InboxPayloadEncoder, StringEncoder } from "../../../3-encodings/src/index.js";
@@ -32,7 +31,7 @@ export const inboxPayloads = new InboxPayloadEncoder();
 export function inboxPayload(
   object: GraffitiObjectBase,
   storageReference?: StorageReference,
-  fields?: Pick<InboxPayload, "kind" | "allowed">,
+  fields?: Pick<InboxPayload, "allowed">,
 ) {
   const objectUrl = object.url;
   return inboxPayloads.encode(
@@ -92,11 +91,10 @@ export class ValidationGraffiti extends GraffitiDecentralized {
     this.inboxes.query.mockReturnValueOnce(inboxStream(messages, cursor));
   }
 
-  async announcement(id: string, kind?: RecordKind, channels = [channel]) {
+  async announcement(id: string, channels = [channel]) {
     const encoded = await this.prepareForStorage<{}>(
       { value: { text: id }, channels },
       actor,
-      kind,
     );
     const message: InboxMessage = {
       messageId: id,
@@ -104,7 +102,6 @@ export class ValidationGraffiti extends GraffitiDecentralized {
       payload: inboxPayload(
         encoded.object,
         { key: id, size: encoded.recordBytes.byteLength },
-        { kind },
       ),
     };
     return { object: encoded.object, message, bytes: encoded.recordBytes };

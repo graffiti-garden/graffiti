@@ -67,8 +67,6 @@ Pieces of this implementation can be pulled out to use in other implementations.
 import { GraffitiLocalObjects } from "@graffiti-garden/implementation-local/objects";
 // The login methods and events—insecure but useful for testing
 import { GraffitiLocalIdentity } from "@graffiti-garden/implementation-local/identity";
-// Media storage backed by Graffiti object operations
-import { GraffitiLocalMedia } from "@graffiti-garden/implementation-local/media";
 // Various utilities for implementing the Graffiti API
 import * as GraffitiUtilities from "@graffiti-garden/implementation-local/utilities";
 ```

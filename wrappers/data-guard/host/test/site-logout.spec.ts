@@ -153,7 +153,7 @@ describe("site logout", () => {
       expect(f.implementation.logout).not.toHaveBeenCalled();
       expect(f.ask).toHaveBeenCalledWith(expect.objectContaining({
         method: "logout", source: sourceFromContext(origin, { source: paths[target] }),
-      }), false, undefined, expect.anything());
+      }), false, expect.anything());
       for (const [name, path] of Object.entries(paths)) {
         const source = sourceFromContext(origin, { source: path });
         const stays = (remaining as readonly string[]).includes(name);

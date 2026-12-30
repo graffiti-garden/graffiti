@@ -78,8 +78,6 @@ export interface GraffitiLocalOptions {
 }
 
 type GraffitiObjectData = {
-  // Internal storage metadata, never taken from the caller's object value.
-  kind: "object" | "media";
   tombstone: boolean;
   // Base64-encoded DAG-CBOR.
   value: string;
@@ -168,16 +166,8 @@ export class GraffitiLocalObjects {
   }
 
   get = async <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) => {
-    const { maxSize } = normalizeGraffitiReadOptions(args[2]);
-    return limitObjectSize(await this.getRecord<Schema>("object", ...args), maxSize);
-  };
-
-  async getRecord<Schema extends JSONSchema>(
-    kind: "object" | "media",
-    ...args: Parameters<typeof Graffiti.prototype.get<Schema>>
-  ) {
     const [urlObject, schema, options] = args;
-    const { session } = normalizeGraffitiReadOptions(options);
+    const { session, maxSize } = normalizeGraffitiReadOptions(options);
     const url = stripGraffitiUrlAddendums(unpackObjectUrl(urlObject));
 
     let doc: GraffitiObjectData & PouchDB.Core.IdMeta;
@@ -187,7 +177,7 @@ export class GraffitiLocalObjects {
       throw new GraffitiErrorNotFound("Object not found");
     }
 
-    if (doc.tombstone || doc.kind !== kind) {
+    if (doc.tombstone) {
       throw new GraffitiErrorNotFound("Object not found");
     }
 
@@ -204,14 +194,10 @@ export class GraffitiLocalObjects {
     if (!validate(masked)) {
       throw new GraffitiErrorSchemaMismatch();
     }
-    return masked;
-  }
+    return limitObjectSize(masked, maxSize);
+  };
 
-  delete: Graffiti["delete"] = (...args) => this.deleteRecord("object", ...args);
-
-  async deleteRecord(kind: "object" | "media", ...args: Parameters<Graffiti["delete"]>) {
-    const [urlObject, session] = args;
-
+  delete: Graffiti["delete"] = async (urlObject, session) => {
     const url = stripGraffitiUrlAddendums(unpackObjectUrl(urlObject));
     const { actor } = decodeObjectUrl(url);
     if (actor !== session.actor) {
@@ -227,7 +213,7 @@ export class GraffitiLocalObjects {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
-    if (doc.tombstone || doc.kind !== kind) {
+    if (doc.tombstone) {
       throw new GraffitiErrorNotFound("Object not found.");
     }
 
@@ -241,20 +227,15 @@ export class GraffitiLocalObjects {
     }
 
     return readObject(doc);
-  }
+  };
 
-  post = <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
-    this.postRecord<Schema>("object", ...args);
-
-  async postRecord<Schema extends JSONSchema>(
-    kind: "object" | "media",
+  post = async <Schema extends JSONSchema>(
     ...[partial, session]: Parameters<typeof Graffiti.prototype.post<Schema>>
-  ): Promise<GraffitiObject<Schema>> {
+  ): Promise<GraffitiObject<Schema>> => {
     const object = localObject(cloneGraffitiData(partial), session.actor, randomBase64());
     const db = await this.db;
     await db.put({
       _id: object.url,
-      kind,
       value: base64.baseEncode(await graffitiToCBOR(object.value)),
       channels: object.channels,
       allowed: object.allowed,
@@ -262,7 +243,7 @@ export class GraffitiLocalObjects {
       tombstone: false,
     });
     return object as GraffitiObject<Schema>;
-  }
+  };
 
   sizeOf: Graffiti["sizeOf"] = async (object, session) => {
     if (isPostedObject(object)) return objectSize(object);
@@ -323,7 +304,7 @@ export class GraffitiLocalObjects {
 
       for (const row of result.rows) {
         const doc = row.doc;
-        if (!doc || doc.kind !== "object") continue;
+        if (!doc) continue;
         // A publication arriving after the query's cutoff belongs to the next
         // continuation, even if the view already includes it.
         if (doc.lastModified >= startTime) continue;

@@ -71,7 +71,6 @@ describe("Deleting your own posts", () => {
     const graffiti = new ValidationGraffiti();
     const { object, message, bytes } = await graffiti.announcement(
       "original",
-      undefined,
       ["garden", "party"],
     );
     const partial = { ...object, channels: ["garden"] };
@@ -333,7 +332,7 @@ describe("Deleting your own posts", () => {
 
   test("an author can rotate keys without changing the URL using a complete personal copy", async () => {
     const graffiti = new ValidationGraffiti();
-    const { object, message, bytes } = await graffiti.announcement("old", undefined, [
+    const { object, message, bytes } = await graffiti.announcement("old", [
       "garden",
       "party",
     ]);
@@ -413,7 +412,6 @@ describe("Reconstructing tombstones", () => {
       const graffiti = new ValidationGraffiti();
       const { object, message, bytes } = await graffiti.announcement(
         "full",
-        undefined,
         [channel, "other"],
       );
       const partial = {

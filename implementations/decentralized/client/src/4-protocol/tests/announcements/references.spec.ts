@@ -261,7 +261,7 @@ test("get can find a replacement in a later inbox without using tombstone histor
 test("URL and channel queries each reveal only their own channels, including on cache hits", async () => {
   mockCacheStorage();
   const graffiti = new ValidationGraffiti();
-  const { object, message, bytes } = await graffiti.announcement("key", undefined, [
+  const { object, message, bytes } = await graffiti.announcement("key", [
     "garden",
     "party",
   ]);
@@ -301,7 +301,7 @@ test.each([false, true])(
   "a complete author copy streams before the other inbox finishes (cached: %s)",
   async (cached) => {
     const graffiti = new ValidationGraffiti();
-    const { object, message, bytes } = await graffiti.announcement("post", "object", [
+    const { object, message, bytes } = await graffiti.announcement("post", [
       "garden",
       "party",
     ]);
@@ -342,7 +342,7 @@ test.each(["shared first", "personal first", "shared only", "complete shared onl
   "author discovery requires a complete copy (%s)",
   async (order) => {
     const graffiti = new ValidationGraffiti();
-    const { object, message, bytes } = await graffiti.announcement("key", undefined, [
+    const { object, message, bytes } = await graffiti.announcement("key", [
       "garden",
       "party",
     ]);
@@ -507,7 +507,6 @@ test("accepts channel matches in a different order with duplicates removed", asy
   const attested = ["alpha", "beta"];
   const { object, message, bytes } = await graffiti.announcement(
     "key",
-    undefined,
     attested,
   );
   const claimed = { ...object, channels: ["beta", "alpha", "beta"] };
@@ -609,7 +608,7 @@ test.each([true, false])(
   "the author's schema sees only the complete copy (partial first: %s)",
   async (partialFirst) => {
     const graffiti = new ValidationGraffiti();
-    const { object, bytes, message } = await graffiti.announcement("whole", "object", [
+    const { object, bytes, message } = await graffiti.announcement("whole", [
       "garden",
       "party",
     ]);
@@ -619,7 +618,6 @@ test.each([true, false])(
       payload: inboxPayload(
         { ...object, channels: ["garden"] },
         { key: "whole", size: bytes.byteLength },
-        { kind: "object" },
       ),
     };
     mockSession(graffiti);
@@ -716,7 +714,7 @@ test.each([false, true])(
 
 test("an author cannot assemble a personal copy from partial announcements", async () => {
   const graffiti = new ValidationGraffiti();
-  const { object, bytes } = await graffiti.announcement("post", undefined, [
+  const { object, bytes } = await graffiti.announcement("post", [
     "garden",
     "party",
     "other",
@@ -874,7 +872,7 @@ test("a recipient's copy sent back to the author cannot block the original", asy
 test("a late shared copy cannot narrow the author's view from an earlier poll", async () => {
   mockCacheStorage();
   const graffiti = new ValidationGraffiti();
-  const { object, bytes, message } = await graffiti.announcement("post", "object", [
+  const { object, bytes, message } = await graffiti.announcement("post", [
     "garden",
     "party",
   ]);
@@ -891,7 +889,6 @@ test("a late shared copy cannot narrow the author's view from an earlier poll", 
     payload: inboxPayload(
       { ...object, channels: [] },
       { key: "post", size: bytes.byteLength },
-      { kind: "object" },
     ),
   };
   graffiti.inboxes.query.mockImplementation((endpoint, query) => {

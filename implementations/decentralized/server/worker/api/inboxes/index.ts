@@ -28,8 +28,8 @@ const RATE_LIMIT_SECONDS = 1; // 1 second
 // this lets the "loop" start faster (inbox -> DID -> storage)
 // while limiting the number of requests for large queries.
 const QUERY_PAGE_LIMITS = [10, 100, 500] as const;
-// Metadata normalization changed message IDs; older histories must rescan them.
-const INBOX_CURSOR_VERSION = 2;
+// The file migration replaced message bodies and IDs. Rescan older histories.
+const INBOX_CURSOR_VERSION = 3;
 
 function getInboxId(context: Context<{ Bindings: Bindings }>) {
   return getId(context, "inbox");

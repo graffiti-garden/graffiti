@@ -1,6 +1,5 @@
 import type { GraffitiObjectBase } from "@graffiti-garden/api";
 import type { InboxMessage } from "../../../1-services/index.js";
-import type { RecordKind } from "../../../3-encodings/index.js";
 
 /** The endpoint and optional credentials for one inbox in the Inboxes service. */
 export type InboxAccess = {
@@ -18,8 +17,6 @@ export interface AnnouncementQuery {
   readonly recipient: string | null;
   readonly maxSize?: number;
 
-  /** The requested record kind. Defaults to an ordinary object. */
-  readonly kind?: RecordKind;
   /** Require fresh bucket bytes even for a previously verified key. */
   readonly refreshBucket?: boolean;
 

@@ -1,8 +1,7 @@
-import type { Graffiti, JSONSchema } from "@graffiti-garden/api";
+import type { Graffiti } from "@graffiti-garden/api";
 import { GraffitiRuntimeTypes } from "@graffiti-garden/wrapper-runtime-types";
 import { GraffitiLocalIdentity } from "./identity.js";
 import { GraffitiLocalObjects, type GraffitiLocalOptions } from "./objects.js";
-import { GraffitiLocalMedia } from "./media.js";
 
 export type { GraffitiLocalOptions };
 
@@ -41,11 +40,6 @@ class GraffitiLocal_ implements Graffiti {
   discover: Graffiti["discover"];
   continueDiscover: Graffiti["continueDiscover"];
 
-  protected graffitiLocalMedia: GraffitiLocalMedia;
-  postMedia: Graffiti["postMedia"];
-  getMedia: Graffiti["getMedia"];
-  deleteMedia: Graffiti["deleteMedia"];
-
   constructor(options?: GraffitiLocalOptions) {
     this.graffitiLocalObjects = new GraffitiLocalObjects(options);
     this.post = this.graffitiLocalObjects.post.bind(this.graffitiLocalObjects);
@@ -58,24 +52,6 @@ class GraffitiLocal_ implements Graffiti {
     );
     this.continueDiscover = this.graffitiLocalObjects.continueDiscover.bind(
       this.graffitiLocalObjects,
-    );
-
-    // Reuse the record store while keeping media out of the object API.
-    this.graffitiLocalMedia = new GraffitiLocalMedia({
-      post: <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.post<Schema>>) =>
-        this.graffitiLocalObjects.postRecord<Schema>("media", ...args),
-      get: <Schema extends JSONSchema>(...args: Parameters<typeof Graffiti.prototype.get<Schema>>) =>
-        this.graffitiLocalObjects.getRecord<Schema>("media", ...args),
-      delete: (...args) => this.graffitiLocalObjects.deleteRecord("media", ...args),
-    });
-    this.postMedia = this.graffitiLocalMedia.postMedia.bind(
-      this.graffitiLocalMedia,
-    );
-    this.getMedia = this.graffitiLocalMedia.getMedia.bind(
-      this.graffitiLocalMedia,
-    );
-    this.deleteMedia = this.graffitiLocalMedia.deleteMedia.bind(
-      this.graffitiLocalMedia,
     );
   }
 }

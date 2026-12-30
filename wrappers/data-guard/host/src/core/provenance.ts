@@ -48,7 +48,7 @@ export function viaSite(object: unknown): SiteProvenance | undefined {
 }
 
 /**
- * Build the "via site" stamp for new objects and media MIME parameters from
+ * Build the "via site" stamp for new objects from
  * the requesting site's Source. The ID identifies the full nested site path;
  * name and optional URL describe the innermost site for display and linking.
  * This only builds the stamp; the caller stores it with the data being posted.

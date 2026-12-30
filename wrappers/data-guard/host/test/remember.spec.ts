@@ -21,16 +21,16 @@ function request(
 }
 
 describe("rememberDecisionLabel", () => {
-  it("names the source site and covers both objects and files", () => {
+  it("names the source site for reads and deletions", () => {
     expect(
       rememberDecisionLabel(request("get", "read", { originSite })),
     ).toBe(
       "Remember this decision for all private data created on notes.example › Notes.",
     );
     expect(
-      rememberDecisionLabel(request("deleteMedia", "delete", { originSite })),
+      rememberDecisionLabel(request("delete", "delete", { originSite })),
     ).toBe(
-      "Remember this decision for deletion of all objects and files created on notes.example › Notes, now and later.",
+      "Remember this decision for deletion of all data created on notes.example › Notes, now and later.",
     );
   });
 

@@ -10,25 +10,16 @@ import { StorageRecordEncoder } from "./index.js";
 const method = "dag-cbor-v1";
 storageRecordEncoderTests(() => new StorageRecordEncoder(), method);
 
-test.each([
-  ["object", "01a3616341026172006176a0"],
-  ["media", "01a3616341026172016176a0"],
-] as const)("encodes the v1 %s storage record bytes", async (kind, hex) => {
+test("encodes the v1 storage record bytes", async () => {
   const records = new StorageRecordEncoder();
   const bytes = await records.encode(method, {
-    kind,
     channelAttestation: Uint8Array.of(2),
     value: {},
   });
-  expect(Buffer.from(bytes).toString("hex")).toBe(hex);
+  expect(Buffer.from(bytes).toString("hex")).toBe("01a2616341026176a0");
   expect(() => records.decode(bytes.subarray(1))).toThrow();
   bytes[0] = 0xff;
   expect(() => records.decode(bytes)).toThrow();
-});
-
-test("rejects unknown record kinds", () => {
-  const bytes = prefixDagCborV1(encode({ r: 2, c: Uint8Array.of(2), v: {} }));
-  expect(() => new StorageRecordEncoder().decode(bytes)).toThrow();
 });
 
 test("rejects excessive metadata even when the bucket value is empty", () => {
@@ -48,7 +39,6 @@ test("limits the combined metadata independently of the binary value", async () 
   const encode = (length: number) =>
     storage.encode(method, {
       value,
-      kind: "object",
       channelAttestation: new Uint8Array(length),
       allowedAttestations: [new Uint8Array(1024)],
     });

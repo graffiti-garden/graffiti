@@ -9,7 +9,7 @@ import { Inboxes, MessageResultSchema } from "../index.js";
 import { compactMessage } from "../compact.js";
 import { useCloudflareTestEnvironment, decentralizedSharedInbox, decentralizedTestUsers } from "../../../common/custom/tests/environment.js";
 
-const Cursor = looseObject({ version: literal(2), createdAt: number(), sinceSeq: number() });
+const Cursor = looseObject({ version: literal(3), createdAt: number(), sinceSeq: number() });
 const decodeCursor = (cursor: string) => Cursor.parse(dagCborDecode(Buffer.from(cursor, "base64url")));
 const encodeCursor = (cursor: ReturnType<typeof decodeCursor>) => Buffer.from(dagCborEncode(cursor)).toString("base64url");
 

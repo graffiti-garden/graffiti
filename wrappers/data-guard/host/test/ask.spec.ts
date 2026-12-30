@@ -36,7 +36,7 @@ describe("permission prompt", () => {
 
   it("observes the authorization queue only while the prompt is open", async () => {
     const queue: GuardQueueStatus = { pending: 2, events: new EventTarget() };
-    const answer = ask(request, true, undefined, { queue, privateResult: 3 });
+    const answer = ask(request, true, { queue, privateResult: 3 });
     await vi.waitFor(() => expect(pendingRequests.value).toBe(2));
     expect(privateResult.value).toBe(3);
 
