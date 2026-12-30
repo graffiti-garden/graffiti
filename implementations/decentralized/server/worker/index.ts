@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import { collectExpiredMessages } from "./api/inboxes/retention";
 import { Hono, type Context } from "hono";
 import { getOrigin, type Bindings } from "./env";
@@ -7,7 +8,10 @@ import indexers from "./api/inboxes/index";
 import handleDids from "./app/handles/dids";
 import { cors } from "hono/cors";
 
-export { StorageBucketDO } from "./api/storage-buckets/bucket-do";
+export { Bucket } from "./api/storage-buckets/bucket-do";
+
+// Cloudflare still needs an export for the original, inactive namespace.
+export class StorageBucketDO extends DurableObject {}
 
 const router = new Hono<{ Bindings: Bindings }>();
 

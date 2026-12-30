@@ -1,26 +1,37 @@
 name = "graffiti"
+workers_dev = false
+preview_urls = false
+send_metrics = false
 compatibility_date = "2025-12-26"
 main = "worker/index.ts"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "graffiti-db"
-database_id = "9b0f6062-5479-4d8e-8fba-5322a150b690"
+database_id = "32c51f9e-fabe-41ea-9ad6-5a6436a67cc7"
 
 [[r2_buckets]]
 binding = "STORAGE"
-bucket_name = "graffiti-bucket"
+bucket_name = "graffiti-bucket-v2"
 
 [[durable_objects.bindings]]
 name = "BUCKETS"
-class_name = "StorageBucketDO"
+class_name = "Bucket"
 
-[[migrations]]
-tag = "storage-buckets-v1"
-new_sqlite_classes = ["StorageBucketDO"]
+[exports.Bucket]
+type = "durable-object"
+storage = "sqlite"
+
+# Keep the original namespace archived.
+[exports.StorageBucketDO]
+type = "durable-object"
+storage = "sqlite"
 
 [vars]
 BASE_HOST = "graffiti.actor"
+
+[[routes]]
+pattern = "graffiti.actor"
+custom_domain = true
 
 [[routes]]
 pattern = "*graffiti.actor/*"

@@ -28,7 +28,7 @@ After `npm ci` at the repository root:
 
 ```sh
 cd implementations/decentralized/server
-npx wrangler d1 migrations apply graffiti-db --local
+npx wrangler d1 migrations apply DB --local
 npm run dev
 ```
 
@@ -51,19 +51,18 @@ For first time deployments:
    npx wrangler d1 create graffiti-db
    ```
 
-   Copy the database name, and ID into your `wrangler.toml` file:
+   Copy the database ID into your `wrangler.toml` file:
 
    ```toml
    [[d1_databases]]
    binding = "DB"
-   database_name = "graffiti-db"
    database_id = "12345678-YOUR-DATA-BASE-ID0000000000"
    ```
 
 2. [Create an R2 bucket](https://developers.cloudflare.com/r2/get-started/#2-create-a-bucket)
    using the Cloudflare dashboard.
 
-   Copy the database name into your `wranger.toml` file:
+   Copy the bucket name into your `wrangler.toml` file:
 
    ```toml
    [[r2_buckets]]
@@ -73,7 +72,7 @@ For first time deployments:
 
 3. Update `BASE_HOST` and `[[routes]]` to reflect your production domain.
 
-4. Apply the D1 schema with `npx wrangler d1 migrations apply graffiti-db --remote`, then run `npm run deploy`.
+4. Apply the D1 schema with `npx wrangler d1 migrations apply DB --remote`, then run `npm run deploy`.
 
 When upgrading a populated inbox, apply 0013 separately and backfill `object_cbor` with
 the DAG-CBOR encoding of each stored JSON object. Keep the dual-write Worker serving
