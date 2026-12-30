@@ -26,7 +26,7 @@ const props = defineProps<{
 
 const object = computed(() => (props.request.subject as { object: PromptObject }).object);
 const displayValue = computed(() => {
-  const { "via site": _site, ...appValue } = object.value.value;
+  const { "via site": _site, "confirm with guard": _confirm, ...appValue } = object.value.value;
   return appValue;
 });
 const creator = computed(
