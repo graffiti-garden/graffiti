@@ -42,11 +42,15 @@ test("preserves MIME parameters while matching exact types and wildcards", async
   await graffiti.deleteMedia(url, session);
 });
 
-test("includes the storage record kind in the announcement", async () => {
+test("publishes files as ordinary objects without a record kind", async () => {
   const writer = createGraffiti();
   const session = fixture.sessions[0];
   const object = await writer.post(
-    { value: { text: "rollout check" }, channels: [], allowed: [] },
+    {
+      value: { file: new Blob(["hello"]), type: "text/plain" },
+      channels: [],
+      allowed: [],
+    },
     session,
   );
   const { personalInbox } = fixture.sessionMethods.resolveSession(session);
@@ -63,7 +67,8 @@ test("includes the storage record kind in the announcement", async () => {
   const payload = inboxPayloads.decode(messages[0].payload);
   expect(payload.objectUrl).toBe(object.url);
   assert(payload.storageReference);
-  expect(payload).toMatchObject({ kind: "object", allowed: [] });
+  expect(payload.kind).toBeUndefined();
+  expect(payload.allowed).toEqual([]);
   expect(payload.storageReference.key).toBeTypeOf("string");
   expect(payload.storageReference.size).toBeGreaterThan(0);
   const read = createGraffiti().get(object.url, {}, { session });

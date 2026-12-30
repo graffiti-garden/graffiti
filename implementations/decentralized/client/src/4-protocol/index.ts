@@ -83,7 +83,7 @@ import {
   RetryQueue,
   mergeInboxStreams,
 } from "./src/announcements/index.js";
-import { Media } from "./src/media.js";
+import { Media, legacyObjectKind } from "./src/media.js";
 import { Outbox, AlreadyDeleted, DeliveryProgress } from "./src/outbox/index.js";
 
 export interface GraffitiDecentralizedOptions {
@@ -333,6 +333,7 @@ export class Protocol implements Graffiti {
   ) {
     // Take a snapshot before the caller can change the draft during an await.
     const object = postFields(cloneGraffitiData(draft));
+    kind ??= legacyObjectKind(object.value);
 
     // Create an attestation that the object is associated
     // with a set of channels without leaking those channels
@@ -403,7 +404,7 @@ export class Protocol implements Graffiti {
       object: { ...object, actor, url } as GraffitiObject<Schema>,
       storageReference: { key, size: recordBytes.byteLength },
       recordBytes,
-      kind,
+      ...(kind ? { kind } : {}),
       ...(allowedTickets ? { allowedTickets } : {}),
     };
   }
@@ -644,7 +645,6 @@ export class Protocol implements Graffiti {
     const { object, ...data } = await this.prepareForStorage<Schema>(
       draft,
       session.actor,
-      "object",
     );
 
     // Have the outbox handle writing the post out to the remote services.

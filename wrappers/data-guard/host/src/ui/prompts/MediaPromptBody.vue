@@ -6,7 +6,7 @@ import { formatBytes, mediaLabels } from "../media.js";
 import { originSiteLabel } from "../remember.js";
 import IdentityValue from "../values/IdentityValue.vue";
 import LinkValue from "../values/LinkValue.vue";
-import MediaView from "./MediaView.vue";
+import FileView from "./FileView.vue";
 import DetailList from "./shared/DetailList.vue";
 import PromptBody from "./shared/PromptBody.vue";
 
@@ -23,7 +23,7 @@ const props = defineProps<{
   request: Request & { method: "getMedia" | "deleteMedia" };
   canRemember: boolean;
   resolve: (answer: GuardAnswer) => void;
-  preview?: { media?: { data: Blob } };
+  preview: { media: { data: Blob } };
 }>();
 
 const media = computed(() => props.request.subject as MediaSubject);
@@ -45,8 +45,8 @@ const title = computed(() => props.request.method === "getMedia"
     <template #summary>
       <span>asks to {{ verb }} this {{ labels.item }}<span v-if="request.originSite"> created on <strong>{{ originSiteLabel(request.originSite) }}</strong></span>:</span>
       <span v-if="request.method === 'getMedia' && !request.originSite" class="unknown-origin">The site that uploaded this file could not be verified.</span>
-      <MediaView
-        :media="preview?.media"
+      <FileView
+        :file="preview.media.data"
         :name="media.name"
         :description="labels.description"
       />

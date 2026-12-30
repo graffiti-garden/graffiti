@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, useTemplateRef } from "vue";
+import { computed, ref, useTemplateRef } from "vue";
 import { isGraffitiByteString } from "@graffiti-garden/api/utilities";
 import StructuredValue from "../values/StructuredValue.vue";
+import FileView from "./FileView.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -15,6 +16,13 @@ const props = withDefaults(
 const table = useTemplateRef<HTMLElement>("table");
 const propertyColumn = ref(28);
 const resizing = ref(false);
+
+// Graffiti stores only the bytes of a Blob. Restore the type for the preview.
+const file = computed(() => {
+  const { file, type } = props.value;
+  if (isGraffitiByteString(file) && typeof type === "string")
+    return file.slice(0, file.size, type);
+});
 
 function entries(value: any) {
   return Array.isArray(value) ? [...value.entries()] : Object.entries(value);
@@ -109,7 +117,8 @@ function resizeWithKeyboard(event: KeyboardEvent) {
         {{ keyLabel(key, value) }}
       </span>
       <div class="value" :class="{ 'nested-value': hasChildren(item) }" role="cell">
-        <StructuredValue v-if="!container(item)" :value="item" :field="String(key)" />
+        <FileView v-if="key === 'file' && file" :file="file" />
+        <StructuredValue v-else-if="!container(item)" :value="item" :field="String(key)" />
         <ObjectValue
           v-else
           :value="item"
