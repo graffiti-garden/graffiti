@@ -73,7 +73,7 @@ export class DecentralizedTestEnvironment {
       bindings: { BASE_HOST: "localhost:5173" },
       compatibilityDate: "2025-12-26",
       d1Databases: { DB: "graffiti-test-db" },
-      durableObjects: { BUCKETS: { className: "StorageBucketDO", useSQLite: true } },
+      durableObjects: { BUCKETS: { className: "Bucket", useSQLite: true } },
       modules: true,
       r2Buckets: { STORAGE: "graffiti-test-storage" },
       script,

@@ -46,7 +46,7 @@ function valueHeaders(etag: string) {
   };
 }
 
-export class StorageBucketDO extends DurableObject<Bindings> {
+export class Bucket extends DurableObject<Bindings> {
   protected sql: SqlStorage;
   protected writes: Promise<void> = Promise.resolve();
   protected bucketId: string;

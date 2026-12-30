@@ -42,18 +42,7 @@ reload.
 
 ## Deployment
 
-### graffiti.actor
-
-The public Worker calls `graffiti-migration-storage` through `BUCKETS`. That
-Worker owns the live storage buckets. Keep both Worker names and migration
-histories. The public Worker's R2 bucket belongs to the original namespace.
-
-`npm run deploy` deploys the storage Worker first, then the public Worker.
-
-### First time deployments
-
-For a new installation, one Worker is enough. In `wrangler.toml`, remove
-`script_name` from `BUCKETS`.
+For first time deployments:
 
 1. [Create a D1 database](https://developers.cloudflare.com/d1/get-started/#2-create-a-database) either
    using the Cloudflare dashboard or the `wrangler` CLI:
@@ -83,8 +72,7 @@ For a new installation, one Worker is enough. In `wrangler.toml`, remove
 
 3. Update `BASE_HOST` and `[[routes]]` to reflect your production domain.
 
-4. Apply the D1 schema with `npx wrangler d1 migrations apply DB --remote`,
-   then run `npm run build:web && npx wrangler deploy --config wrangler.toml`.
+4. Apply the D1 schema with `npx wrangler d1 migrations apply DB --remote`, then run `npm run deploy`.
 
 When upgrading a populated inbox, apply 0013 separately and backfill `object_cbor` with
 the DAG-CBOR encoding of each stored JSON object. Keep the dual-write Worker serving

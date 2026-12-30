@@ -9,20 +9,22 @@ main = "worker/index.ts"
 binding = "DB"
 database_id = "32c51f9e-fabe-41ea-9ad6-5a6436a67cc7"
 
-# The private Worker owns the active buckets and their R2 storage.
-[[durable_objects.bindings]]
-name = "BUCKETS"
-script_name = "graffiti-migration-storage"
-class_name = "StorageBucketDO"
-
-# Keep the original namespace and its R2 bucket together on this Worker.
 [[r2_buckets]]
 binding = "STORAGE"
-bucket_name = "graffiti-bucket"
+bucket_name = "graffiti-bucket-v2"
 
-[[migrations]]
-tag = "storage-buckets-v1"
-new_sqlite_classes = ["StorageBucketDO"]
+[[durable_objects.bindings]]
+name = "BUCKETS"
+class_name = "Bucket"
+
+[exports.Bucket]
+type = "durable-object"
+storage = "sqlite"
+
+# Keep the original namespace archived.
+[exports.StorageBucketDO]
+type = "durable-object"
+storage = "sqlite"
 
 [vars]
 BASE_HOST = "graffiti.actor"
