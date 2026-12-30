@@ -28,6 +28,13 @@ const MEDIA_OBJECT_SCHEMA = {
   },
 } as const satisfies JSONSchema;
 
+// Old media descriptors have no kind. Until we retire the media API, mark
+// posts that look like one so deleteMedia can't delete the file at that key.
+export function legacyObjectKind({ key, type, size }: Record<string, unknown>) {
+  if (typeof key === "string" && typeof type === "string" && typeof size === "number")
+    return "object";
+}
+
 /** Media bytes live under their own bucket key. A verified Graffiti record
  * identifies their author, declared length, type and location. */
 export class Media {

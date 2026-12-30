@@ -6,30 +6,28 @@ import { formatBytes } from "../media.js";
 const PdfView = defineAsyncComponent(() => import("./PdfView.vue"));
 
 const props = defineProps<{
-  media?: any;
+  file: Blob;
   name?: string;
   description?: string;
 }>();
 const url = ref("");
-const type = computed(() => props.media?.data?.type ?? "");
+const type = computed(() => props.file.type);
 const filename = computed(
   () =>
     props.name ||
-    props.media?.data?.name ||
+    (props.file instanceof File && props.file.name) ||
     `download${mimeData[type.value]?.extensions?.[0] ?? ""}`,
 );
-const size = computed(() => props.media?.data?.size);
 const textPreview = ref<string>();
 const textTruncated = ref(false);
 
 // Render untrusted text as text; an iframe would execute uploaded HTML.
 watch(
-  () => props.media?.data,
+  () => props.file,
   async (data, _, cleanup) => {
     url.value = "";
     textPreview.value = undefined;
     textTruncated.value = false;
-    if (!(data instanceof Blob)) return;
     const objectUrl = URL.createObjectURL(data);
     url.value = objectUrl;
     let active = true;
@@ -65,21 +63,19 @@ const previewLabel = computed(() => `${props.description || type.value || "File"
     </div>
     <PdfView
       v-else-if="url && type.startsWith('application/pdf')"
-      :media="media"
+      :file="file"
       :url="url"
       :name="filename"
     />
     <a v-else-if="url" class="download" :href="url" :download="filename">
       <span class="download-title">
         <strong>{{ description || 'File' }}</strong>
-        <span v-if="typeof size === 'number'" class="download-size">
-          ({{ formatBytes(size) }})
+        <span class="download-size">
+          ({{ formatBytes(file.size) }})
         </span>
       </span>
       <span class="download-action">Download file</span>
     </a>
-    <em v-else-if="media === null">Media not found</em>
-    <em v-else>Media loading...</em>
   </div>
 </template>
 

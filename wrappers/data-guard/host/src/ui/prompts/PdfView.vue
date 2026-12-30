@@ -10,7 +10,7 @@ import { nextTick, ref, watch } from "vue";
 GlobalWorkerOptions.workerSrc = workerUrl;
 
 const props = defineProps<{
-  media?: any;
+  file: Blob;
   url: string;
   name: string;
 }>();
@@ -28,7 +28,7 @@ let rendering: any;
 let renderId = 0;
 
 watch(
-  () => props.media?.data,
+  () => props.file,
   async (data, _, cleanup) => {
     let loadingTask: ReturnType<typeof getDocument> | undefined;
     let active = true;
@@ -46,8 +46,6 @@ watch(
     error.value = "";
     pageText.value = "";
     loading.value = true;
-    if (!(data instanceof Blob)) return;
-
     try {
       const bytes = await data.arrayBuffer();
       if (!active) return;

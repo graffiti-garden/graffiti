@@ -11,7 +11,7 @@ import {
 import { computed, ref, watch } from "vue";
 import ObjectValue from "../prompts/ObjectValue.vue";
 import { mediaLabels } from "../media.js";
-import MediaView from "../prompts/MediaView.vue";
+import FileView from "../prompts/FileView.vue";
 import ValueBubble from "./ValueBubble.vue";
 
 const props = withDefaults(
@@ -92,8 +92,8 @@ function label(media: any) {
     </span>
     <template #details="{ pinned }">
       <div v-if="pinned && media" class="graffiti-data">
-        <MediaView
-          :media="media"
+        <FileView
+          :file="media.data"
           :description="mediaLabels(media.data.type).description"
         />
       </div>
