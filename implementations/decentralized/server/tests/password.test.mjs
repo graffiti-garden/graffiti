@@ -62,6 +62,19 @@ test("password signup and login use the existing browser sessions", async () => 
   ]);
 });
 
+test("a full handle fits at the signup request size limit", async () => {
+  const localName = "long";
+  const overhead = Buffer.byteLength(JSON.stringify({ localName, password: "" }));
+  const password = "test".padEnd(8192 - overhead, "x");
+  const signup = await post("password/register", { localName, password });
+  assert.equal(signup.status, 200);
+
+  const handle = `${localName}.graffiti.actor`;
+  const login = await post("password/login", { handle, password });
+  assert.equal(login.status, 200);
+  assert.deepEqual(await login.json(), await signup.json());
+});
+
 test("a passkey retry and password fallback share the reserved handle and account", async () => {
   const handle = { localName: "bob" };
   const first = await post("webauthn/register/challenge", handle);

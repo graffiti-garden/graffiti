@@ -205,13 +205,21 @@ function returnToApplication(event: MouseEvent) {
 
 async function finishSetup() {
     if (!registration.value) return;
+    let retrying = errorString.value !== null;
     errorString.value = null;
     // A retry still belongs to the new account, even if the selected account changed.
     const { accountId, localName } = registration.value;
     const headers = { "X-Graffiti-Account": String(accountId) };
 
     async function createService(type: "bucket" | "inbox"): Promise<string> {
-        const { serviceId } = await fetchFromSelf(`/app/service-instances/${type}/create`, {
+        const path = `/app/service-instances/${type}`;
+        // The interrupted request may have succeeded before its response was lost.
+        if (retrying) {
+            retrying = false;
+            const [existing] = await fetchFromSelf(`${path}/list`, { headers });
+            if (existing) return existing.serviceId;
+        }
+        const { serviceId } = await fetchFromSelf(`${path}/create`, {
             method: "POST",
             headers,
         });

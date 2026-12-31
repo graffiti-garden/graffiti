@@ -28,7 +28,10 @@ function derive(password: string, salt: string) {
   });
 }
 
-router.use("*", bodyLimit({ maxSize: 8192 }));
+const signupLimit = 8 * 1024;
+router.use("/register", bodyLimit({ maxSize: signupLimit }));
+// Leave room for the provider's domain when logging in with the full handle.
+router.use("/login", bodyLimit({ maxSize: signupLimit + 1024 }));
 router.use("*", async (c, next) => {
   if (c.req.header("Origin") !== new URL(c.req.url).origin) {
     return c.text("Invalid origin.", 403);
