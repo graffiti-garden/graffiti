@@ -5,6 +5,7 @@ import type { Bucket } from "./api/storage-buckets/bucket-do";
 export type Bindings = {
   ASSETS: Fetcher;
   DB: D1Database;
+  PASSWORD_LIMITER: RateLimit;
   STORAGE: R2Bucket;
   BUCKETS: DurableObjectNamespace<Bucket>;
   BASE_HOST: string;

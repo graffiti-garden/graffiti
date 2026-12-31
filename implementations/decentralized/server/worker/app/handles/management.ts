@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { getOrigin, type Bindings } from "../../env";
-import { verifySessionCookie, verifyTempSessionCookie } from "../auth/session";
+import { getTempSessionId, verifySessionCookie } from "../auth/session";
 import { HTTPException } from "hono/http-exception";
 import { didWebToUrl, identifierToDid } from "../../../shared/did-schemas";
 import { getDid } from "./dids";
@@ -61,12 +61,7 @@ async function verifyExternalHandle(
 
 router.get("/available/:local-name", async (c) => {
   const localName = c.req.param("local-name");
-  let sessionId = -1;
-  try {
-    sessionId = (await verifyTempSessionCookie(c)).sessionId;
-  } catch (error) {
-    if (!(error instanceof HTTPException && error.status === 401)) throw error;
-  }
+  const sessionId = await getTempSessionId(c);
   return c.json({
     available: await isHandleAvailable(c.env.DB, localName, sessionId),
   });

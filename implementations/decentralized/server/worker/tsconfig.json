@@ -3,7 +3,7 @@
   "compilerOptions": {
     "lib": ["esnext"],
     "skipLibCheck": true,
-    "types": ["@cloudflare/workers-types"],
+    "types": ["@cloudflare/workers-types", "node"],
   },
   "include": ["index.ts", "env.ts", "app", "api", "../shared/"],
 }

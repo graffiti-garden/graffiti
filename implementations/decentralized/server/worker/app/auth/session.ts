@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { getOrigin, type Bindings } from "../../env";
+import type { Bindings } from "../../env";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import { randomBytes, encodeBase64, decodeBase64 } from "./utils";
 import { LRUCache } from "lru-cache";
@@ -43,8 +43,10 @@ export async function createSessionToken(
   // The caller sends this token as either a browser cookie or an OAuth token.
   const token = sessionId + "." + secretBase64;
 
-  // Store the session in the cache
-  sessionCache.set(token, { accountId, lastVerifiedAt: createdAt, kind });
+  // Temporary registration sessions can end in the very same request.
+  if (accountId !== TEMP_ACCOUNT_ID) {
+    sessionCache.set(token, { accountId, lastVerifiedAt: createdAt, kind });
+  }
 
   return { sessionId, token };
 }
@@ -89,9 +91,6 @@ export async function verifySessionToken(
     lastVerifiedAt = result.last_verified_at;
     accountId = result.account_id;
     kind = result.kind;
-
-    // Store in the cache
-    sessionCache.set(token, { accountId, lastVerifiedAt, kind });
   }
 
   const now = Date.now();
@@ -122,12 +121,15 @@ export async function verifySessionToken(
       throw new HTTPException(401, { message: "Invalid session." });
     }
 
-    // Update the cache
-    sessionCache.set(token, { accountId, lastVerifiedAt: now, kind });
+    lastVerifiedAt = now;
   }
 
-  if (accountId === TEMP_ACCOUNT_ID && !options?.allowTemp) {
-    throw new HTTPException(401, { message: "Temporary account not allowed." });
+  if (accountId === TEMP_ACCOUNT_ID) {
+    if (!options?.allowTemp) {
+      throw new HTTPException(401, { message: "Temporary account not allowed." });
+    }
+  } else if (!cached || cached.lastVerifiedAt !== lastVerifiedAt) {
+    sessionCache.set(token, { accountId, lastVerifiedAt, kind });
   }
 
   return { accountId, sessionId, kind };
@@ -159,21 +161,41 @@ function setTokenCookie(
   });
 }
 
+export async function deleteTempSession(
+  context: Context<{ Bindings: Bindings }>,
+  sessionId: number,
+) {
+  // Also releases this session's handle reservation and challenges.
+  await context.env.DB.prepare("DELETE FROM sessions WHERE session_id = ? AND account_id = ?")
+    .bind(sessionId, TEMP_ACCOUNT_ID)
+    .run();
+}
+
 export async function createSessionCookie(
   context: Context<{ Bindings: Bindings }>,
   accountId: number,
+  tempSessionId?: number,
 ) {
+  if (tempSessionId !== undefined) {
+    await deleteTempSession(context, tempSessionId);
+    deleteCookie(context, TEMP_COOKIE_NAME);
+  }
   const { sessionId, token } = await createSessionToken(context, accountId, "browser");
   setTokenCookie(context, `account_${accountId}`, token);
   return sessionId;
 }
 
-export async function createTempSessionCookie(
+export async function createTempSession(
   context: Context<{ Bindings: Bindings }>,
+  { persist = true } = {},
 ) {
   const { sessionId, token } = await createSessionToken(context, TEMP_ACCOUNT_ID, "browser");
-  setTokenCookie(context, TEMP_COOKIE_NAME, token);
+  if (persist) setTokenCookie(context, TEMP_COOKIE_NAME, token);
   return sessionId;
+}
+
+export async function getOrCreateTempSession(context: Context<{ Bindings: Bindings }>) {
+  return (await getTempSessionId(context)) ?? createTempSession(context);
 }
 
 async function verifyCookieSession(
@@ -200,7 +222,7 @@ async function verifyCookieSession(
     throw error;
   }
 
-  setTokenCookie(context, name, token);
+  if (accountId !== TEMP_ACCOUNT_ID) setTokenCookie(context, name, token);
 
   return result;
 }
@@ -219,8 +241,16 @@ export async function verifySessionCookie(
 export async function verifyTempSessionCookie(
   context: Context<{ Bindings: Bindings }>,
 ) {
-  // Passkey challenges use this cookie even when another account is signed in.
+  // Registration and login use this cookie even when another account is signed in.
   return verifyCookieSession(context, TEMP_ACCOUNT_ID);
+}
+
+export async function getTempSessionId(context: Context<{ Bindings: Bindings }>) {
+  try {
+    return (await verifyTempSessionCookie(context)).sessionId;
+  } catch (error) {
+    if (!(error instanceof HTTPException && error.status === 401)) throw error;
+  }
 }
 
 export async function listSessionAccounts(
@@ -273,18 +303,6 @@ export async function deleteSessionCookie(
   const result = await deleteSessionToken(context, getCookie(context, name)!);
   deleteCookie(context, name);
   return result;
-}
-
-export async function deleteTempSessionCookie(
-  context: Context<{ Bindings: Bindings }>,
-) {
-  const { sessionId } = await verifyTempSessionCookie(context);
-  const token = getCookie(context, TEMP_COOKIE_NAME)!;
-  await context.env.DB.prepare("DELETE FROM sessions WHERE session_id = ?")
-    .bind(sessionId)
-    .run();
-  sessionCache.delete(token);
-  deleteCookie(context, TEMP_COOKIE_NAME);
 }
 
 async function hashSecret(secret: Uint8Array) {

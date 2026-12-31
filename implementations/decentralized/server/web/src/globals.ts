@@ -28,7 +28,11 @@ export async function refreshAccounts(accountId?: number) {
   const response = await fetch("/app/webauthn/accounts");
   if (!response.ok) throw new Error(await response.text());
   accounts.value = (await response.json()).accounts;
-  if (accountId && accounts.value?.some((account) => account.id === accountId)) {
+  if (accountId) {
+    // Never fall back to a different account during signup or login.
+    if (!accounts.value?.some((account) => account.id === accountId)) {
+      throw new Error("Not logged in.");
+    }
     selectAccount(accountId);
   } else if (
     !accounts.value?.some((account) => account.id === selectedAccount.value)
@@ -40,6 +44,15 @@ export async function refreshAccounts(accountId?: number) {
       sessionStorage.removeItem("graffiti-account");
     }
   }
+}
+
+// Signup and login never act on the account already selected in this tab.
+export function postAuth(path: string, data: unknown) {
+  return fetchFromSelf(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  }, false);
 }
 
 export async function fetchFromSelf(
@@ -57,9 +70,8 @@ export async function fetchFromSelf(
   }
   const response = await fetch(path, { ...options, headers });
   if (!response.ok) {
-    // If we hit an unauthorized error,
-    // check to see what the account status is
-    if (response.status === 401) {
+    // A wrong password doesn't invalidate any existing account sessions.
+    if (response.status === 401 && headers.has("X-Graffiti-Account")) {
       void refreshAccounts().catch(console.error);
     }
     const message = await response.text();

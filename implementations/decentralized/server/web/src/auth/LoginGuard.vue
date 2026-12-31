@@ -1,39 +1,41 @@
 <template>
-    <dialog open aria-labelledby="login-guard-title">
+    <dialog open aria-labelledby="login-title">
         <header>
             <button
-                v-if="addingAccount"
+                v-if="addingAccount || showForm"
                 type="button"
                 class="back"
-                @click="router.back()"
+                @click="back"
             >
                 ← Back
             </button>
-            <h1 id="login-guard-title">Welcome to {{ host }}</h1>
-            <h2>
-                A
-                <a href="https://graffiti.garden" target="_blank">Graffiti</a>
-                Provider
-            </h2>
+            <ProviderWelcome />
         </header>
 
         <main>
-            <RouterLink :to="{ name: 'create' }" role="button">
+            <RouterLink v-if="!showForm" :to="{ name: 'create' }" role="button">
                 Create Account
             </RouterLink>
-            <Login class="secondary" @success="leaveIfAddingAccount" />
+            <Login v-model="showForm" class="secondary" @success="leaveIfAddingAccount" />
         </main>
     </dialog>
 </template>
 
 <script setup lang="ts">
 import Login from "./Login.vue";
+import ProviderWelcome from "./ProviderWelcome.vue";
+import { ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import "./floating-panel.css";
 
-const host = window.location.host;
+const showForm = ref(false);
 const router = useRouter();
 const addingAccount = useRoute().name === "add-account";
+
+function back() {
+    if (showForm.value) showForm.value = false;
+    else router.back();
+}
 
 function leaveIfAddingAccount() {
     if (addingAccount) router.replace({ name: "home" });

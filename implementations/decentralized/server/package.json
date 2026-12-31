@@ -18,6 +18,7 @@
     "check:web": "vue-tsc --noEmit -p web/tsconfig.json",
     "check:worker": "tsc --noEmit -p worker/tsconfig.json",
     "check": "npm run check:web && npm run check:worker",
+    "test": "mkdir -p web/dist && node --test",
     "build:web": "vite build --config web/vite.config.mts",
     "build:worker": "wrangler deploy --dry-run --config wrangler.toml",
     "build": "npm run build:web && npm run build:worker",
@@ -43,6 +44,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260830.1",
     "@types/http-proxy": "^1.17.17",
+    "@types/node": "^26.4.0",
     "@vitejs/plugin-basic-ssl": "2.3.0",
     "@vitejs/plugin-vue": "6.0.11",
     "@vue/typescript-plugin": "3.3.14",
