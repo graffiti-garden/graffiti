@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { getOrigin, type Bindings } from "../../env";
+import type { Bindings } from "../../env";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import { randomBytes, encodeBase64, decodeBase64 } from "./utils";
 import { LRUCache } from "lru-cache";
@@ -91,11 +91,6 @@ export async function verifySessionToken(
     lastVerifiedAt = result.last_verified_at;
     accountId = result.account_id;
     kind = result.kind;
-
-    // Store in the cache
-    if (accountId !== TEMP_ACCOUNT_ID) {
-      sessionCache.set(token, { accountId, lastVerifiedAt, kind });
-    }
   }
 
   const now = Date.now();
@@ -126,14 +121,15 @@ export async function verifySessionToken(
       throw new HTTPException(401, { message: "Invalid session." });
     }
 
-    // Update the cache
-    if (accountId !== TEMP_ACCOUNT_ID) {
-      sessionCache.set(token, { accountId, lastVerifiedAt: now, kind });
-    }
+    lastVerifiedAt = now;
   }
 
-  if (accountId === TEMP_ACCOUNT_ID && !options?.allowTemp) {
-    throw new HTTPException(401, { message: "Temporary account not allowed." });
+  if (accountId === TEMP_ACCOUNT_ID) {
+    if (!options?.allowTemp) {
+      throw new HTTPException(401, { message: "Temporary account not allowed." });
+    }
+  } else if (!cached || cached.lastVerifiedAt !== lastVerifiedAt) {
+    sessionCache.set(token, { accountId, lastVerifiedAt, kind });
   }
 
   return { accountId, sessionId, kind };
@@ -165,16 +161,23 @@ function setTokenCookie(
   });
 }
 
+export async function deleteTempSession(
+  context: Context<{ Bindings: Bindings }>,
+  sessionId: number,
+) {
+  // Also releases this session's handle reservation and challenges.
+  await context.env.DB.prepare("DELETE FROM sessions WHERE session_id = ? AND account_id = ?")
+    .bind(sessionId, TEMP_ACCOUNT_ID)
+    .run();
+}
+
 export async function createSessionCookie(
   context: Context<{ Bindings: Bindings }>,
   accountId: number,
   tempSessionId?: number,
 ) {
-  // Deleting the temporary session also releases its handle and challenges.
   if (tempSessionId !== undefined) {
-    await context.env.DB.prepare("DELETE FROM sessions WHERE session_id = ? AND account_id = ?")
-      .bind(tempSessionId, TEMP_ACCOUNT_ID)
-      .run();
+    await deleteTempSession(context, tempSessionId);
     deleteCookie(context, TEMP_COOKIE_NAME);
   }
   const { sessionId, token } = await createSessionToken(context, accountId, "browser");
@@ -182,15 +185,17 @@ export async function createSessionCookie(
   return sessionId;
 }
 
-export async function getOrCreateTempSession(
+export async function createTempSession(
   context: Context<{ Bindings: Bindings }>,
+  { persist = true } = {},
 ) {
-  const existing = await getTempSessionId(context);
-  if (existing !== undefined) return existing;
-
   const { sessionId, token } = await createSessionToken(context, TEMP_ACCOUNT_ID, "browser");
-  setTokenCookie(context, TEMP_COOKIE_NAME, token);
+  if (persist) setTokenCookie(context, TEMP_COOKIE_NAME, token);
   return sessionId;
+}
+
+export async function getOrCreateTempSession(context: Context<{ Bindings: Bindings }>) {
+  return (await getTempSessionId(context)) ?? createTempSession(context);
 }
 
 async function verifyCookieSession(
@@ -217,7 +222,7 @@ async function verifyCookieSession(
     throw error;
   }
 
-  setTokenCookie(context, name, token);
+  if (accountId !== TEMP_ACCOUNT_ID) setTokenCookie(context, name, token);
 
   return result;
 }

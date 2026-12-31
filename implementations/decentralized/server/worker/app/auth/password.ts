@@ -5,7 +5,12 @@ import { validator } from "hono/validator";
 import { getOrigin, type Bindings } from "../../env";
 import { localNameToHandle } from "../../../shared/did-schemas";
 import { beginRegistration, finishRegistration } from "./registration";
-import { createSessionCookie, getTempSessionId } from "./session";
+import {
+  createSessionCookie,
+  createTempSession,
+  deleteTempSession,
+  getTempSessionId,
+} from "./session";
 import { decodeBase64, encodeBase64, randomBase64 } from "./utils";
 
 const router = new Hono<{ Bindings: Bindings }>();
@@ -57,25 +62,38 @@ router.post("/register", credentials, async (c) => {
     return c.text("This password is too easy to guess. Choose another password.", 400);
   }
 
-  const { accountId, sessionId } = await beginRegistration(c, localName);
-  const salt = randomBase64(16);
-  const hash = encodeBase64(await derive(password, salt));
-  const setPassword = c.env.DB.prepare(
-    "UPDATE accounts SET password_hash = ? WHERE account_id = ?",
-  ).bind(`${algorithm}$${salt}$${hash}`, accountId);
-  await finishRegistration(c, sessionId, accountId, setPassword, localName);
-  return c.json({ accountId });
+  // A password-only signup needs a reservation only for this request.
+  // Keep an existing passkey session available for retries on failure.
+  const pending = await getTempSessionId(c);
+  const sessionId = pending ?? await createTempSession(c, { persist: false });
+  try {
+    const accountId = await beginRegistration(c.env.DB, localName, sessionId);
+    const salt = randomBase64(16);
+    const hash = encodeBase64(await derive(password, salt));
+    const setPassword = c.env.DB.prepare(
+      "UPDATE accounts SET password_hash = ? WHERE account_id = ?",
+    ).bind(`${algorithm}$${salt}$${hash}`, accountId);
+    await finishRegistration(c.env.DB, sessionId, accountId, setPassword, localName);
+    await createSessionCookie(c, accountId, pending);
+    return c.json({ accountId });
+  } finally {
+    if (pending === undefined) await deleteTempSession(c, sessionId);
+  }
 });
 
 // Accept a local name or the current handle, including custom domains.
 function handleIdentifier(input: string, host: string) {
-  const handle = input.trim().replace(/^@/, "");
-  const lower = handle.toLowerCase();
-  if (/^[a-z0-9_-]+$/.test(lower)) return lower;
-  if (lower.endsWith("." + host)) return lower.slice(0, -host.length - 1);
-  const prefix = localNameToHandle("", host);
-  if (host.startsWith("localhost:") && handle.startsWith(prefix)) {
-    return lower.slice(prefix.length);
+  // Only the domain is case-insensitive. Keep the path and escaped port intact.
+  const handle = input.trim().replace(/^@/, "")
+    .replace(/^[^:%]+/, (domain) => domain.toLowerCase());
+  const name = host.startsWith("localhost:")
+    ? handle.slice(handle.lastIndexOf(":") + 1)
+    : handle.split(".")[0];
+  if (
+    /^[a-z0-9_-]+$/i.test(name) &&
+    (handle === name || handle === localNameToHandle(name, host))
+  ) {
+    return name.toLowerCase();
   }
   return "did:web:" + handle;
 }

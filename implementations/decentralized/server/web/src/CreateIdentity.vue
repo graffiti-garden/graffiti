@@ -5,17 +5,17 @@
     <ol>
         <li>
             <RegisterHandle
-                v-if="!accountCreated"
+                v-if="!registration"
                 :onRegister="registerAccount"
                 :onCancel="onCancel"
             />
             <template v-else>
                 Created account with handle
-                <code>{{ localNameToHandle(chosenLocalName!, baseHost) }}</code>
+                <code>{{ localNameToHandle(registration.localName, baseHost) }}</code>
                 <StatusIcon status="ok" />
             </template>
         </li>
-        <li v-if="accountCreated && !bucketId" v-scroll-into-view>
+        <li v-if="registration && !bucketId" v-scroll-into-view>
             <span v-if="errorString === null">
                 Creating storage bucket...
                 <StatusIcon status="loading" />
@@ -24,14 +24,14 @@
                 Error creating storage bucket
                 <StatusIcon status="error" />
                 {{ errorString }}
-                <button @click="createBucket">Retry</button>
+                <button v-focus @click="finishSetup">Retry</button>
             </span>
         </li>
         <li v-else-if="bucketId">
             Created storage bucket
             <StatusIcon status="ok" />
         </li>
-        <li v-if="accountCreated && bucketId && !inboxId" v-scroll-into-view>
+        <li v-if="bucketId && !inboxId" v-scroll-into-view>
             <span v-if="errorString === null">
                 Creating inbox...
                 <StatusIcon status="loading" />
@@ -40,17 +40,14 @@
                 Error creating inbox
                 <StatusIcon status="error" />
                 {{ errorString }}
-                <button @click="createInbox">Retry</button>
+                <button v-focus @click="finishSetup">Retry</button>
             </span>
         </li>
         <li v-else-if="inboxId">
             Created inbox
             <StatusIcon status="ok" />
         </li>
-        <li
-            v-if="accountCreated && bucketId && inboxId && !actor"
-            v-scroll-into-view
-        >
+        <li v-if="inboxId && !actor" v-scroll-into-view>
             <span v-if="errorString === null">
                 Creating actor...
                 <StatusIcon status="loading" />
@@ -59,7 +56,7 @@
                 Error creating actor
                 <StatusIcon status="error" />
                 {{ errorString }}
-                <button @click="createActor">Retry</button>
+                <button v-focus @click="finishSetup">Retry</button>
             </span>
         </li>
         <li v-else-if="actor">
@@ -68,10 +65,10 @@
         </li>
     </ol>
 
-    <template v-if="actor">
+    <template v-if="actor && registration">
         <p>
             Graffiti identity created with handle
-            <code>{{ localNameToHandle(chosenLocalName!, baseHost) }}</code>
+            <code>{{ localNameToHandle(registration.localName, baseHost) }}</code>
         </p>
 
         <template v-if="redirect">
@@ -136,8 +133,7 @@ const baseHost = window.location.host;
 
 const errorString = ref<string | null>(null);
 
-const chosenLocalName = ref<string | undefined>(undefined);
-const accountCreated = ref(false);
+const registration = ref<{ accountId: number; localName: string }>();
 const bucketId = ref<string | undefined>(undefined);
 const inboxId = ref<string | undefined>(undefined);
 const actor = ref<string | undefined>(undefined);
@@ -146,7 +142,7 @@ const progressMessage = computed(() => {
     if (errorString.value) return "Identity creation needs attention.";
     if (inboxId.value) return "Creating actor.";
     if (bucketId.value) return "Creating inbox.";
-    if (accountCreated.value) return "Creating storage bucket.";
+    if (registration.value) return "Creating storage bucket.";
     return "Choose a handle to create an identity.";
 });
 
@@ -178,9 +174,8 @@ async function registerAccount(localName: string, password?: string) {
         console.error("Failed to refresh accounts after registration.", error);
     }
 
-    chosenLocalName.value = localName;
-    accountCreated.value = true;
-    createBucket();
+    registration.value = { accountId, localName };
+    void finishSetup();
     return true;
 }
 
@@ -208,72 +203,49 @@ function returnToApplication(event: MouseEvent) {
     window.location.replace(url);
 }
 
-async function createBucket() {
+async function finishSetup() {
+    if (!registration.value) return;
     errorString.value = null;
+    // A retry still belongs to the new account, even if the selected account changed.
+    const { accountId, localName } = registration.value;
+    const headers = { "X-Graffiti-Account": String(accountId) };
 
-    bucketId.value = await fetchFromSelf(
-        `/app/service-instances/bucket/create`,
-        {
+    async function createService(type: "bucket" | "inbox"): Promise<string> {
+        const { serviceId } = await fetchFromSelf(`/app/service-instances/${type}/create`, {
             method: "POST",
-        },
-    )
-        .then(({ serviceId }) => serviceId as string)
-        .catch((error) => {
-            errorString.value = error.message;
-            throw error;
+            headers,
         });
+        return serviceId;
+    }
 
-    createInbox();
-}
-
-async function createInbox() {
-    errorString.value = null;
-
-    inboxId.value = await fetchFromSelf(`/app/service-instances/inbox/create`, {
-        method: "POST",
-    })
-        .then(({ serviceId }) => serviceId as string)
-        .catch((error) => {
-            errorString.value = error.message;
-            throw error;
+    try {
+        bucketId.value ??= await createService("bucket");
+        inboxId.value ??= await createService("inbox");
+        const { did } = await fetchFromSelf("/app/actors/create", {
+            method: "POST",
+            headers: { ...headers, "Content-Type": "application/json" },
+            body: JSON.stringify({
+                alsoKnownAs: [localNameToDid(localName, baseHost)],
+                services: {
+                    graffitiStorageBucket: {
+                        type: "GraffitiStorageBucket",
+                        endpoint: serviceIdToUrl(bucketId.value, "bucket", baseHost),
+                    },
+                    graffitiPersonalInbox: {
+                        type: "GraffitiInbox",
+                        endpoint: serviceIdToUrl(inboxId.value, "inbox", baseHost),
+                    },
+                    graffitiSharedInbox_0: {
+                        type: "GraffitiInbox",
+                        endpoint: serviceIdToUrl("shared", "inbox", baseHost),
+                    },
+                },
+            }),
         });
-
-    createActor();
-}
-
-async function createActor() {
-    errorString.value = null;
-
-    actor.value = await fetchFromSelf("/app/actors/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            alsoKnownAs: [localNameToDid(chosenLocalName.value!, baseHost)],
-            services: {
-                graffitiStorageBucket: {
-                    type: "GraffitiStorageBucket",
-                    endpoint: serviceIdToUrl(
-                        bucketId.value!,
-                        "bucket",
-                        baseHost,
-                    ),
-                },
-                graffitiPersonalInbox: {
-                    type: "GraffitiInbox",
-                    endpoint: serviceIdToUrl(inboxId.value!, "inbox", baseHost),
-                },
-                graffitiSharedInbox_0: {
-                    type: "GraffitiInbox",
-                    endpoint: serviceIdToUrl("shared", "inbox", baseHost),
-                },
-            },
-        }),
-    })
-        .then(({ did }) => did as string)
-        .catch((error) => {
-            errorString.value = error.message;
-            throw error;
-        });
+        actor.value = did;
+    } catch (error) {
+        errorString.value = error instanceof Error ? error.message : String(error);
+    }
 }
 </script>
 

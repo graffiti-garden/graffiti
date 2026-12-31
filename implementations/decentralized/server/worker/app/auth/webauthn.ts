@@ -41,7 +41,8 @@ webauthn.post("/register/challenge", async (c) => {
   } else {
     // New accounts choose a local name before creating their passkey.
     const localName = (await c.req.json()).localName;
-    ({ sessionId, accountId } = await beginRegistration(c, localName));
+    sessionId = await getOrCreateTempSession(c);
+    accountId = await beginRegistration(c.env.DB, localName, sessionId);
     handle = localNameToHandle(localName, host);
   }
 
@@ -166,11 +167,11 @@ webauthn.post("/register/verify", async (c) => {
   );
 
   if (creating) {
-    await finishRegistration(c, sessionId, accountId, insertPasskey);
+    await finishRegistration(c.env.DB, sessionId, accountId, insertPasskey);
   } else {
     await insertPasskey.run();
-    await createSessionCookie(c, accountId);
   }
+  await createSessionCookie(c, accountId, creating ? sessionId : undefined);
   return c.json({ message: "Passkey registered successfully.", accountId });
 });
 

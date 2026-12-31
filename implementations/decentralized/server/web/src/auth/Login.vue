@@ -10,15 +10,25 @@
         <slot v-else>Log In</slot>
         <StatusIcon v-if="loggingIn" status="loading" />
     </button>
-    <form v-else @submit.prevent="login('password')">
+    <form v-else @submit.prevent="login('password')" @input="error = ''">
         <label>
             Handle
-            <input name="username" v-model.trim="handle" v-focus required
-                autocomplete="username webauthn" autocapitalize="none" spellcheck="false" />
+            <input
+                name="username"
+                v-model.trim="handle"
+                :placeholder="completeHandle('you')"
+                @blur="handle = completeHandle(handle)"
+                v-focus
+                required
+                autocomplete="username webauthn"
+                autocapitalize="none"
+                spellcheck="false"
+            />
         </label>
         <label>
             Password
-            <input type="password" name="password" v-model="password" required autocomplete="current-password" />
+            <input ref="passwordInput" type="password" name="password" v-model="password"
+                required autocomplete="current-password" />
         </label>
         <p v-if="error" role="alert">{{ error }}</p>
         <button type="submit" :disabled="loggingIn || disabled">
@@ -46,6 +56,7 @@ import {
     browserSupportsWebAuthn,
     browserSupportsWebAuthnAutofill,
 } from "@simplewebauthn/browser";
+import { localNameToHandle } from "../../../shared/did-schemas";
 import { fetchFromSelf, postAuth, refreshAccounts } from "../globals";
 import StatusIcon from "../utils/StatusIcon.vue";
 import { signalPasskeyHandle } from "./passkey-handle";
@@ -55,6 +66,7 @@ defineProps<{ disabled?: boolean }>();
 const emit = defineEmits<{ (e: "success", accountId: number): void }>();
 const expanded = defineModel<boolean>({ default: false });
 const loginButton = ref<HTMLButtonElement>();
+const passwordInput = ref<HTMLInputElement>();
 const supportsPasskeys = browserSupportsWebAuthn();
 const loggingIn = ref(false);
 const handle = ref("");
@@ -62,9 +74,17 @@ const password = ref("");
 const error = ref("");
 type Mode = "immediate" | "autofill" | "passkey" | "password";
 
+function completeHandle(input: string) {
+    const name = input.replace(/^@/, "");
+    return /^[a-z0-9_-]+$/i.test(name)
+        ? localNameToHandle(name, window.location.host)
+        : input;
+}
+
 // A conditional request can still be waiting when the user chooses another
 // method, goes back to the account list, or leaves the page.
 let attempt = 0;
+let challenge: Promise<{ challenge: string }> | undefined;
 function cancel() {
     WebAuthnAbortService.cancelCeremony();
     loggingIn.value = false;
@@ -76,6 +96,7 @@ watch(expanded, (open) => {
         void login("autofill");
     } else {
         cancel();
+        challenge = undefined;
         handle.value = "";
         password.value = "";
         error.value = "";
@@ -93,9 +114,13 @@ async function credentials(mode: Mode, current: number) {
     if (mode === "autofill" && !(await browserSupportsWebAuthnAutofill())) return;
 
     if (current !== attempt) return;
-    const optionsJSON = await fetchFromSelf("/app/webauthn/authenticate/challenge", {}, false);
+    // These prompts share one server-side challenge. A second request would
+    // invalidate the first, even if its response hasn't arrived yet.
+    challenge ??= fetchFromSelf("/app/webauthn/authenticate/challenge", {}, false);
+    const optionsJSON = await challenge;
     if (current !== attempt) return;
     if (mode !== "immediate") {
+        challenge = undefined;
         return startAuthentication({ optionsJSON, useBrowserAutofill: mode === "autofill" });
     }
 
@@ -108,10 +133,7 @@ async function credentials(mode: Mode, current: number) {
     };
     const saved = await navigator.credentials.get(options);
     if (saved instanceof PublicKeyCredential) return saved.toJSON();
-    if (saved && "password" in saved) {
-        handle.value = saved.id;
-        return { handle: saved.id, password: saved.password };
-    }
+    if (saved && "password" in saved) return { handle: saved.id, password: saved.password };
 }
 
 async function login(mode: Mode) {
@@ -128,6 +150,10 @@ async function login(mode: Mode) {
         }
         loggingIn.value = true;
         const isPassword = "password" in data;
+        if (isPassword) {
+            data.handle = completeHandle(data.handle);
+            handle.value = data.handle;
+        }
         const { accountId } = await postAuth(
             isPassword ? "/app/password/login" : "/app/webauthn/authenticate/verify",
             data,
@@ -135,14 +161,17 @@ async function login(mode: Mode) {
         if (current !== attempt) return;
         await refreshAccounts(accountId);
         if (!isPassword) void signalPasskeyHandle(accountId).catch(console.error);
-        emit("success", accountId);
+        if (current === attempt) emit("success", accountId);
     } catch (cause) {
         if (current !== attempt) return;
-        if (mode === "immediate") expanded.value = true;
         const dismissed = cause instanceof Error && cause.name === "NotAllowedError";
         if (data || (mode === "passkey" && !dismissed)) {
             error.value = cause instanceof Error ? cause.message : String(cause);
         }
+        if (!dismissed && mode !== "password") challenge = undefined;
+        if (mode === "password") passwordInput.value?.focus();
+        if (mode === "immediate") expanded.value = true;
+        else if (mode !== "autofill" || data) void login("autofill");
     } finally {
         if (current === attempt) loggingIn.value = false;
     }

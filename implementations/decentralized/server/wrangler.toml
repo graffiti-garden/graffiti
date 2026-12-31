@@ -2,8 +2,7 @@ name = "graffiti"
 workers_dev = false
 preview_urls = false
 send_metrics = false
-compatibility_date = "2025-12-26"
-compatibility_flags = ["nodejs_compat"]
+compatibility_date = "2026-08-04"
 main = "worker/index.ts"
 
 [[ratelimits]]

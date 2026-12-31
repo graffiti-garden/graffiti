@@ -61,7 +61,7 @@ export class DecentralizedTestEnvironment {
     await build({
       bundle: true,
       entryPoints: [join(SERVER_ROOT, "worker/index.ts")],
-      external: ["cloudflare:workers"],
+      external: ["cloudflare:workers", "node:crypto"],
       format: "esm",
       outfile: workerBundle,
       platform: "browser",
@@ -72,10 +72,15 @@ export class DecentralizedTestEnvironment {
     this.miniflare = new Miniflare({
       bindings: { BASE_HOST: "localhost:5173" },
       compatibilityDate: "2025-12-26",
+      // The client's pinned Miniflare predates the 2026-08-04 Node defaults.
+      compatibilityFlags: ["nodejs_compat"],
       d1Databases: { DB: "graffiti-test-db" },
       durableObjects: { BUCKETS: { className: "Bucket", useSQLite: true } },
       modules: true,
       r2Buckets: { STORAGE: "graffiti-test-storage" },
+      ratelimits: {
+        PASSWORD_LIMITER: { namespace_id: "1001", simple: { limit: 10, period: 60 } },
+      },
       script,
       scriptPath: "worker.mjs",
     });
@@ -97,6 +102,7 @@ export class DecentralizedTestEnvironment {
       "0012_inbox_retention.sql",
       "0013_inbox_object_cbor.sql",
       "0014_finalize_inbox_objects.sql",
+      "0015_account_password.sql",
     ]) {
       const sql = await readFile(
         join(SERVER_ROOT, "migrations", migration),

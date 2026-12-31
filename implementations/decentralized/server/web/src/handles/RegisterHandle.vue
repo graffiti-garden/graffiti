@@ -3,7 +3,7 @@
         <h3>Choose your handle</h3>
         <aside>Handles can always be changed later.</aside>
     </header>
-    <form @submit.prevent="registerHandle">
+    <form @submit.prevent="registerHandle" @input="registrationError = ''">
         <div>
             <label class="handle-control" :data-status="availabilityStatus">
                 <span class="visually-hidden">Handle</span>
@@ -69,11 +69,14 @@
                 type="password"
                 autocomplete="new-password"
                 minlength="15"
-                :aria-describedby="errorStatus ? 'handle-status' : undefined"
+                :aria-describedby="registrationError ? 'registration-error' : undefined"
                 :disabled="registering"
                 required
             />
         </label>
+        <p v-if="registrationError" id="registration-error" class="error" role="alert">
+            {{ registrationError }}
+        </p>
         <div class="controls">
             <button
                 v-if="step === 'password' && supportsPasskeys"
@@ -135,6 +138,7 @@ const props = defineProps<{
 
 const registered = ref(false);
 const registering = ref(false);
+const registrationError = ref("");
 const supportsPasskeys = browserSupportsWebAuthn();
 const step = ref<"passkey" | "retry" | "password">(
     props.replace || supportsPasskeys ? "passkey" : "password",
@@ -151,7 +155,7 @@ function choosePassword() {
 
 function backToHandle() {
     password.value = "";
-    errorStatus.value = null;
+    registrationError.value = "";
     step.value = "retry";
     handleInput.value?.focus();
 }
@@ -228,7 +232,7 @@ async function checkHandleAvailability(localName: string, mySeq: number) {
 }
 
 async function registerHandle() {
-    errorStatus.value = null;
+    registrationError.value = "";
     registering.value = true;
     const name = localName.value;
     try {
@@ -245,7 +249,8 @@ async function registerHandle() {
         }
         registered.value = true;
     } catch (error) {
-        errorStatus.value = error instanceof Error ? error.message : String(error);
+        registrationError.value = error instanceof Error ? error.message : String(error);
+        nextTick(() => (passwordInput.value ?? handleInput.value)?.focus());
     } finally {
         registering.value = false;
     }
@@ -374,7 +379,7 @@ output {
 }
 
 /* Make error text read as error, but keep it subtle */
-output.error,
+.error,
 .handle-control[data-status="unavailable"] + output {
     color: var(--pico-del-color);
 }
