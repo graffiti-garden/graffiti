@@ -148,7 +148,7 @@ it("loads once despite a partial discovery and synchronizes later rule changes",
         action: "Remember permission",
         "confirm with guard": true,
         "via site": { name: "Permissions app", id: '["https://permissions.example"]' },
-        published: Date.now(),
+        published: new Date().toISOString(),
         site: { origin: source.origin, path: source.path },
         rule: {
           method: "get", decision: "allow",

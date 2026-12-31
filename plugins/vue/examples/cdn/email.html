@@ -171,7 +171,11 @@
         <template id="display-emails">
             <ul>
                 <li
-                    v-for="message of messages.sort((a, b) => b.value.published - a.value.published)"
+                    v-for="message of messages.sort(
+                        (a, b) =>
+                            new Date(b.value.published).getTime() -
+                            new Date(a.value.published).getTime(),
+                    )"
                     :key="message.id"
                 >
                     <article>
@@ -276,7 +280,7 @@
                                     properties: {
                                         name: { type: "string" },
                                         content: { type: "string" },
-                                        published: { type: "number" },
+                                        published: { type: ["string", "number"], format: "date-time" },
                                         to: {
                                             type: "array",
                                             items: { type: "string" },

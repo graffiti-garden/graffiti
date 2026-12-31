@@ -7,6 +7,7 @@ import {
     useGraffitiSession,
 } from "@graffiti-garden/wrapper-vue";
 import { profileSchema } from "./schemas";
+import { publishedTime } from "../../published";
 
 const graffiti = useGraffiti();
 const sessionRef = useGraffitiSession();
@@ -30,7 +31,7 @@ const { handle } = useGraffitiActorToHandle(() => props.actor);
 const currentProfile = computed(() => {
     return results.value.reduce<(typeof results.value)[number] | null>(
         (latest, profile) =>
-            !latest || profile.value.published > latest.value.published
+            !latest || publishedTime(profile) > publishedTime(latest)
                 ? profile
                 : latest,
         null,

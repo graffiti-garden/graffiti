@@ -92,7 +92,9 @@
                     <ul>
                         <li
                             v-for="reply in replies.toSorted(
-                                (a, b) => b.value.published - a.value.published,
+                                (a, b) =>
+                                    new Date(b.value.published).getTime() -
+                                    new Date(a.value.published).getTime(),
                             )"
                             :key="reply.url"
                         >
@@ -193,7 +195,7 @@
                                                 inReplyTo: {
                                                     enum: [this.target],
                                                 },
-                                                published: { type: "number" },
+                                                published: { type: ["string", "number"], format: "date-time" },
                                             },
                                         },
                                     },

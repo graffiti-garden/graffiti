@@ -42,8 +42,11 @@ const channel = location.hash.slice(1) || `cursors:${crypto.randomUUID()}`;
 location.hash = channel;
 const schema = { properties: { value: { properties: {
   x: { type: "number", minimum: 0, maximum: 1 }, y: { type: "number", minimum: 0, maximum: 1 },
-  device: { type: "string" }, expires: { type: "number" },
+  device: { type: "string" }, expires: { type: ["string", "number"], format: "date-time" },
 }, required: ["x", "y", "device", "expires"] } } };
+function expiresAt({ value }) {
+  return typeof value.expires === "number" ? value.expires : Date.parse(value.expires);
+}
 createApp({
   template: "#app-template",
   setup() {
@@ -63,7 +66,7 @@ createApp({
       if (cleaning || !author) return;
       cleaning = true;
       try {
-        for (const object of found) if (object.actor === author.actor && object.value.expires <= time && !alreadyDeleted.has(object)) {
+        for (const object of found) if (object.actor === author.actor && expiresAt(object) <= time && !alreadyDeleted.has(object)) {
           await remove(object.url, author);
           // Discovery may still hold this observation until its next poll.
           alreadyDeleted.add(object);
@@ -89,9 +92,9 @@ createApp({
     const cursors = computed(() => {
       const latest = new Map();
       for (const object of objects.value) {
-        if (object.value.device === device || object.value.expires <= now.value) continue;
+        if (object.value.device === device || expiresAt(object) <= now.value) continue;
         const key = JSON.stringify([object.actor, object.value.device]);
-        if (!latest.has(key) || object.value.expires > latest.get(key).value.expires) latest.set(key, object);
+        if (!latest.has(key) || expiresAt(object) > expiresAt(latest.get(key))) latest.set(key, object);
       }
       return [...latest.values()];
     });

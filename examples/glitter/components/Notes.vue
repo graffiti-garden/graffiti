@@ -2,6 +2,7 @@
 import { ref, computed } from "vue";
 import Note from "./Note.vue";
 import { noteSchema } from "./schemas";
+import { publishedTime } from "../../published";
 import {
     useGraffiti,
     useGraffitiDiscover,
@@ -41,9 +42,7 @@ const {
 );
 
 const notesSorted = computed(() =>
-    notes.value.toSorted(
-        (a, b) => b.value.published - a.value.published,
-    ),
+    notes.value.toSorted((a, b) => publishedTime(b) - publishedTime(a)),
 );
 
 const isSubmitting = ref(false);

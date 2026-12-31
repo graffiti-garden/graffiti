@@ -53,7 +53,7 @@
                           properties: {
                             name: { type: 'string' },
                             describes: { enum: [$graffitiSession.value.actor] },
-                            published: { type: 'number' },
+                            published: { type: ['string', 'number'], format: 'date-time' },
                           },
                           required: ['name', 'describes', 'published'],
                         },
@@ -66,8 +66,10 @@
                         <p v-else>
                             Your name is:
                             <strong>
-                                {{ profiles.sort((a,b)=> b.value.published -
-                                a.value.published)[0].value.name }}
+                                {{ profiles.sort((a, b) =>
+                                    new Date(b.value.published).getTime() -
+                                    new Date(a.value.published).getTime()
+                                )[0].value.name }}
                             </strong>
                         </p>
                         <button @click="changeName" :disabled="changing">

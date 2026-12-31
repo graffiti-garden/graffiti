@@ -1,20 +1,11 @@
-import type { GraffitiObject } from "@graffiti-garden/api";
+import { publishedTime, type PublishedObject } from "../../published";
 import { computed, toValue, type MaybeRefOrGetter } from "vue";
 
-export function sortByPublished<
-  T extends GraffitiObject<{
-    properties: {
-      value: {
-        required: ["published"];
-        properties: {
-          published: { type: "number" };
-        };
-      };
-    };
-  }>,
->(objects: MaybeRefOrGetter<T[]>) {
+export function sortByPublished<T extends PublishedObject>(
+  objects: MaybeRefOrGetter<T[]>,
+) {
   return computed(() =>
-    toValue(objects).toSorted((a, b) => b.value.published - a.value.published),
+    toValue(objects).toSorted((a, b) => publishedTime(b) - publishedTime(a)),
   );
 }
 

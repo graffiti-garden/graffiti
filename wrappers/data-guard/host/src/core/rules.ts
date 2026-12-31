@@ -14,7 +14,7 @@ export type StoredRuleValue = {
   action: "Remember permission";
   "confirm with guard": true;
   "via site": ReturnType<typeof siteStamp>;
-  published: number;
+  published: string | number;
   site: Pick<Source, "origin" | "path">;
   rule:
     | {
@@ -47,10 +47,11 @@ export function ruleSchema(actor: string): JSONSchema {
       actor: { const: actor },
       value: {
         type: "object",
-        required: ["action", "confirm with guard"],
+        required: ["action", "confirm with guard", "published"],
         properties: {
           action: { const: "Remember permission" },
           "confirm with guard": { const: true },
+          published: { type: ["string", "number"], format: "date-time" },
         },
       },
     },
@@ -69,10 +70,14 @@ export function rulesFromObjects(
     if (object.actor !== actor) continue;
     if (!isRecord(object.value)) continue;
     const value = object.value as Partial<StoredRuleValue>;
+    const createdAt = typeof value.published === "string"
+      ? Date.parse(value.published)
+      : value.published;
     if (
       value.action !== "Remember permission" ||
       value["confirm with guard"] !== true ||
-      typeof value.published !== "number" ||
+      typeof createdAt !== "number" ||
+      !Number.isFinite(createdAt) ||
       !isRecord(value.site) ||
       typeof value.site.origin !== "string" ||
       !Array.isArray(value.site.path) ||
@@ -100,7 +105,7 @@ export function rulesFromObjects(
           method: rule.method,
           decision: rule.decision,
           match: rule.match,
-          createdAt: value.published,
+          createdAt,
         },
       });
     } else if (rule.kind === "site-block") {
@@ -110,7 +115,7 @@ export function rulesFromObjects(
           id: object.url,
           source,
           actor: object.actor,
-          createdAt: value.published,
+          createdAt,
         },
       });
     }

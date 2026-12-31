@@ -1,8 +1,5 @@
-import type {
-  GraffitiObject,
-  GraffitiObjectBase,
-  JSONSchema,
-} from "@graffiti-garden/api";
+import type { GraffitiObject, JSONSchema } from "@graffiti-garden/api";
+import { publishedSchema } from "../../published";
 
 export function chatNameSchema(channel: string, actor?: string) {
   return {
@@ -12,7 +9,7 @@ export function chatNameSchema(channel: string, actor?: string) {
         properties: {
           describes: { enum: [channel] },
           name: { type: "string" },
-          published: { type: "number" },
+          published: publishedSchema,
         },
       },
       actor: actor ? { enum: [actor] } : {},
@@ -32,7 +29,7 @@ export function memberUpdateSchema(channel: string) {
           activity: { enum: ["Add", "Remove"] },
           target: { type: "string" }, // actor to add
           object: { enum: [channel] },
-          published: { type: "number" },
+          published: publishedSchema,
         },
       },
     },
@@ -48,7 +45,7 @@ export function messageSchema() {
         required: ["content", "published"],
         properties: {
           content: { type: "string" },
-          published: { type: "number" },
+          published: publishedSchema,
           to: {
             type: "array",
             items: { type: "string" },
@@ -76,38 +73,22 @@ export function chatObjectSchema(channel: string) {
 export type ChatObjectSchema = ReturnType<typeof chatObjectSchema>;
 export type ChatObject = GraffitiObject<ChatObjectSchema>;
 
-function valueOf(object: GraffitiObjectBase): Record<string, unknown> {
-  return object.value as Record<string, unknown>;
-}
-
-export function isChatNameObject(
-  object: GraffitiObjectBase,
-): object is ChatNameObject {
-  const value = valueOf(object);
-  return (
-    typeof value.name === "string" &&
-    typeof value.published === "number" &&
-    typeof value.describes === "string"
-  );
+export function isChatNameObject(object: ChatObject): object is ChatNameObject {
+  const { value } = object;
+  return typeof value.name === "string" && typeof value.describes === "string";
 }
 
 export function isMemberUpdateObject(
-  object: GraffitiObjectBase,
+  object: ChatObject,
 ): object is MemberUpdateObject {
-  const value = valueOf(object);
+  const { value } = object;
   return (
     (value.activity === "Add" || value.activity === "Remove") &&
     typeof value.target === "string" &&
-    typeof value.object === "string" &&
-    typeof value.published === "number"
+    typeof value.object === "string"
   );
 }
 
-export function isMessageObject(
-  object: GraffitiObjectBase,
-): object is MessageObject {
-  const value = valueOf(object);
-  return (
-    typeof value.content === "string" && typeof value.published === "number"
-  );
+export function isMessageObject(object: ChatObject): object is MessageObject {
+  return typeof object.value.content === "string";
 }

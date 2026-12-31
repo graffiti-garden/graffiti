@@ -44,7 +44,7 @@ describe("Graffiti permission rules", () => {
     expect(schema.properties.allowed).toBeUndefined();
     expect(schema.properties.actor).toEqual({ const: session.actor });
     expect(schema.properties.value.additionalProperties).toBeUndefined();
-    expect(schema.properties.value.required).toEqual(["action", "confirm with guard"]);
+    expect(schema.properties.value.required).toEqual(["action", "confirm with guard", "published"]);
     expect(schema.properties.value.properties.action).toEqual({ const: "Remember permission" });
     expect(schema.properties.value.properties["confirm with guard"]).toEqual({ const: true });
   });
@@ -88,7 +88,7 @@ describe("Graffiti permission rules", () => {
             action: "Remember permission",
             "confirm with guard": true,
             "via site": { name: "Permissions app", id: '["https://permissions.example"]' },
-            published: 10,
+            published: "2026-01-01T01:00:00+01:00",
             site: {
               origin: source.origin,
               path: source.path,
@@ -116,7 +116,7 @@ describe("Graffiti permission rules", () => {
         actor: session.actor,
         method: "get",
         decision: "allow",
-        createdAt: 10,
+        createdAt: Date.UTC(2026, 0, 1),
       },
     });
   });
