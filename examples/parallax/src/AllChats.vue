@@ -6,6 +6,8 @@ import {
     useGraffiti,
     useGraffitiDiscover,
 } from "@graffiti-garden/wrapper-vue";
+import { publishedSchema, publishedTime } from "../../published";
+import type { MemberUpdateObject } from "./schemas";
 import { addMember } from "./setters";
 import ChatAdmin from "./ChatAdmin.vue";
 import ChatName from "./ChatName.vue";
@@ -27,7 +29,7 @@ const { objects: chatsAll, isFirstPoll } = useGraffitiDiscover(
                         activity: { enum: ["Add", "Remove"] },
                         target: { enum: [props.session.actor] },
                         object: { type: "string" },
-                        published: { type: "number" },
+                        published: publishedSchema,
                     },
                 },
             },
@@ -35,19 +37,11 @@ const { objects: chatsAll, isFirstPoll } = useGraffitiDiscover(
     { session: () => props.session },
 );
 
-type MembershipUpdate = {
-    value: {
-        activity: "Add" | "Remove";
-        object: string;
-        published: number;
-    };
-};
-
 const chats = computed(() => {
-    const latestByChat = new Map<string, MembershipUpdate>();
-    for (const update of chatsAll.value as MembershipUpdate[]) {
+    const latestByChat = new Map<string, MemberUpdateObject>();
+    for (const update of chatsAll.value) {
         const current = latestByChat.get(update.value.object);
-        if (!current || current.value.published < update.value.published) {
+        if (!current || publishedTime(current) < publishedTime(update)) {
             latestByChat.set(update.value.object, update);
         }
     }

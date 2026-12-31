@@ -16,7 +16,7 @@ const noteSchema = {
         value: {
             properties: {
                 content: { type: "string" },
-                published: { type: "number" },
+                published: { type: ["string", "number"], format: "date-time" },
                 attachments: {
                     type: "array",
                     items: {
@@ -197,7 +197,9 @@ function setFileToUpload(event: Event) {
             <ul v-if="!isFirstPoll">
                 <li
                     v-for="object in objects.sort(
-                        (a, b) => b.value.published - a.value.published,
+                        (a, b) =>
+                            new Date(b.value.published).getTime() -
+                            new Date(a.value.published).getTime(),
                     )"
                     :key="object.url"
                 >

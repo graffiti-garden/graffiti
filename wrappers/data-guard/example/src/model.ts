@@ -13,7 +13,7 @@ export const messageSchema: JSONSchema = {
       type: "object",
       properties: {
         content: { type: "string" },
-        published: { type: "string" },
+        published: { type: "string", format: "date-time" },
         inReplyTo: { type: "string" },
         topic: { type: "string" },
         mentions: {

@@ -11,6 +11,7 @@ import {
     type MemberUpdateObject,
     type MessageObject,
 } from "./schemas";
+import { publishedTime } from "../../published";
 import { sendMessage } from "./setters";
 import { sortByPublished, groupAdjacentBy } from "./utils";
 import Membership from "./Membership.vue";
@@ -165,14 +166,12 @@ const groupedMemberUpdates = groupAdjacentBy(
         ),
 );
 
-function publishedTime(
+function updateTime(
     object: ChatNameObject[] | MemberUpdateObject[] | MessageObject,
 ) {
-    if (Array.isArray(object)) {
-        return Math.min(...object.map((c) => c.value.published));
-    } else {
-        return object.value.published;
-    }
+    return Array.isArray(object)
+        ? Math.min(...object.map(publishedTime))
+        : publishedTime(object);
 }
 
 const updates = computed(() => {
@@ -184,7 +183,7 @@ const updates = computed(() => {
             (value) => ({ type: "MemberUpdate", value }) as const,
         ),
         ...messages.value.map((value) => ({ type: "Message", value }) as const),
-    ].sort((a, b) => publishedTime(b.value) - publishedTime(a.value));
+    ].sort((a, b) => updateTime(b.value) - updateTime(a.value));
 });
 
 const isMembersOpen = ref(false);

@@ -2,6 +2,7 @@ import type { GraffitiSession } from "@graffiti-garden/api";
 import { useGraffiti } from "@graffiti-garden/wrapper-vue";
 import type { Ref } from "vue";
 import { ref, toValue, watch, type MaybeRefOrGetter } from "vue";
+import { publishedSchema, publishedTime } from "../../published";
 
 export const parallaxOrProvenance: "Parallax" | "Provenance" =
   window.location.origin.includes("provenance") ? "Provenance" : "Parallax";
@@ -18,7 +19,7 @@ async function findChatAdmin(channel: string, session: GraffitiSession) {
 
   const loading = (async () => {
     let admin = "";
-    let published: number | undefined;
+    let earliest = Infinity;
 
     for await (const result of useGraffiti().discover(
       [channel],
@@ -27,7 +28,7 @@ async function findChatAdmin(channel: string, session: GraffitiSession) {
           value: {
             required: ["published"],
             properties: {
-              published: { type: "number" },
+              published: publishedSchema,
             },
           },
         },
@@ -37,8 +38,9 @@ async function findChatAdmin(channel: string, session: GraffitiSession) {
       if (result.error || result.tombstone) continue;
 
       const object = result.object;
-      if (published === undefined || object.value.published < published) {
-        published = object.value.published;
+      const published = publishedTime(object);
+      if (published < earliest) {
+        earliest = published;
         admin = object.actor;
       }
     }

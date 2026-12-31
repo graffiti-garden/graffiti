@@ -1,4 +1,5 @@
 import type { GraffitiObject, JSONSchema } from "@graffiti-garden/api";
+import { publishedSchema } from "../../published";
 
 export function joinSchema(channel: string) {
   return {
@@ -41,7 +42,7 @@ export function profileSchema(actor: string) {
         properties: {
           name: { type: "string" },
           describes: { const: actor },
-          published: { type: "number" },
+          published: publishedSchema,
         },
         required: ["name", "describes", "published"],
       },
@@ -56,7 +57,7 @@ export function noteSchema(inReplyTo?: string) {
       value: {
         properties: {
           content: { type: "string" },
-          published: { type: "number" },
+          published: publishedSchema,
           isNotQuote: { type: "boolean" },
           to: {
             type: "array",

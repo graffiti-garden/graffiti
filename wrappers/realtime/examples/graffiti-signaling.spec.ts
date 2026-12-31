@@ -37,7 +37,7 @@ describe("Graffiti signaling", () => {
         value: {
           protocol: PROTOCOL,
           payload: "stale",
-          expires: Date.now() - 1,
+          expires: new Date(Date.now() - 1).toISOString(),
         },
         channels: ["realtime:root"],
       },
@@ -48,7 +48,14 @@ describe("Graffiti signaling", () => {
       session,
     );
     relay.subscribe(["root"], receive);
-    await relay.publish("root", { peerId: "other" });
+    await relay.post(
+      {
+        protocol: PROTOCOL,
+        payload: { peerId: "other" },
+        expires: new Date(Date.now() + 60_000).toISOString(),
+      },
+      ["realtime:root"],
+    );
     await vi.waitFor(
       () =>
         expect(receive).toHaveBeenCalledExactlyOnceWith("root", {

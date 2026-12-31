@@ -16,19 +16,26 @@ import {
 export const PROTOCOL = "graffiti-realtime/v1";
 const SIGNAL_TTL = 120_000;
 const MAX_POLL_INTERVAL = 4000;
-const signalSchema = () =>
-  ({
+function signalSchema() {
+  const minimum = Date.now() - SIGNAL_TTL;
+  return {
     properties: {
       value: {
         properties: {
           protocol: { const: PROTOCOL },
           payload: { type: ["string", "object"] },
-          expires: { type: "number", minimum: Date.now() - SIGNAL_TTL },
+          expires: {
+            type: ["string", "number"],
+            format: "date-time",
+            minimum,
+            formatMinimum: new Date(minimum).toISOString(),
+          },
         },
         required: ["protocol", "payload", "expires"],
       },
     },
-  }) as const satisfies JSONSchema;
+  } as const satisfies JSONSchema;
+}
 type SignalSchema = ReturnType<typeof signalSchema>;
 
 /** @internal Graffiti records and cursor polling for Trystero's two topics. */
@@ -139,7 +146,7 @@ export class GraffitiRelay {
           }
           if (next.value.tombstone) continue;
           const value = next.value.object.value;
-          if (value.expires <= Date.now()) continue;
+          if (new Date(value.expires).getTime() <= Date.now()) continue;
           interval = 0;
           // Finish processing an SDP message before delivering the next signal.
           // Trystero's async decryption can otherwise let a candidate overtake it.
