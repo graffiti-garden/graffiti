@@ -1,4 +1,4 @@
-import type { JSONSchema, FromSchema } from "json-schema-to-ts";
+import type { ExtendedJSONSchema, FromSchema } from "json-schema-to-ts";
 
 /**
  * Objects are the atomic unit in Graffiti that can represent both data (*e.g.* a social media post or profile)
@@ -98,6 +98,21 @@ export interface GraffitiObjectBase {
    */
   url: string;
 }
+
+/**
+ * Graffiti uses [JSON Schema Draft-07](https://json-schema.org/draft-07) (2018)
+ * to filter objects. Additionally it supports `format: "date-time"` to check strings
+ * for [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.6) timestamps
+ * along with [Ajv's range comparisons](https://ajv.js.org/packages/ajv-formats.html):
+ * `formatMinimum`, `formatMaximum`, `formatExclusiveMinimum`, and `formatExclusiveMaximum`.
+ */
+export type JSONSchema = ExtendedJSONSchema<{
+  formatMinimum: string;
+  formatMaximum: string;
+  formatExclusiveMinimum: string;
+  formatExclusiveMaximum: string;
+  unevaluatedProperties: JSONSchema;
+}>;
 
 /**
  * This type constrains the {@link GraffitiObjectBase} type to adhere to a

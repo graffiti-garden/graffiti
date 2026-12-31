@@ -72,12 +72,23 @@ type InboxMessageRow = {
   pinned_by_me: number;
 };
 
-// Wrap byte strings in Blobs only if the query inspects the object's value.
-function objectForQuery(object: GraffitiObjectBase): GraffitiObjectBase {
+// Only convert byte strings and timestamps if the query asks for them.
+function objectForQuery(object: GraffitiObjectBase) {
   let value: GraffitiObjectBase["value"] | undefined;
   return {
     ...object,
     get value() { return value ??= byteArraysToBlobs(object.value); },
+    // Derive timestamps here so we can also filter messages already in the inbox.
+    get timestamps() {
+      const timestamps: Record<string, number> = Object.create(null);
+      for (const [name, field] of Object.entries(object.value)) {
+        if (typeof field !== "string") continue;
+        const time = Date.parse(field);
+        // As in ajv-formats, skip comparisons at the Unix epoch or if parsing fails.
+        if (time) timestamps[name] = time;
+      }
+      return timestamps;
+    },
   };
 }
 

@@ -62,6 +62,33 @@ describe("Inbox HTTP API", () => {
     expect(results.map(message => message.messageId)).toEqual([match]);
   });
 
+  test("filters by type and date-time range in the inbox", async () => {
+    const inbox = new Inboxes();
+    const channels = [crypto.randomUUID()];
+    const start = "2026-01-01T00:00:00Z";
+    const send = (type: string, published: string | number) => inbox.send(decentralizedSharedInbox, {
+      url: `graffiti:${crypto.randomUUID()}`,
+      actor: "did:example:author",
+      channels,
+      value: { type, published },
+    }, Uint8Array.of(1));
+    const match = await send("Note", "2025-12-31T19:00:00-05:00");
+    await send("Note", "2026-01-01T00:30:00+01:00");
+    await send("Note", "2026-02-01T00:00:00Z");
+    await send("Like", start);
+    await send("Note", Date.parse(start));
+
+    const published = {
+      type: "string", format: "date-time",
+      formatMinimum: start, formatExclusiveMaximum: "2026-02-01T00:00:00Z",
+    } as const;
+    const value = { properties: { type: { const: "Note" }, published } };
+    const results = await Array.fromAsync(inbox.query(decentralizedSharedInbox, {
+      channels, schema: { properties: { value } },
+    }));
+    expect(results.map(message => message.messageId)).toEqual([match]);
+  });
+
   test("bounds the stored value without ruling out a match on an omitted field", async () => {
     const inbox = new Inboxes();
     const url = `graffiti:${crypto.randomUUID()}`;

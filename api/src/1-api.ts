@@ -6,8 +6,8 @@ import type {
   GraffitiReadOptions,
   GraffitiPostObject,
   GraffitiObjectStream,
+  JSONSchema,
 } from "./2-types.js";
-import type { JSONSchema } from "json-schema-to-ts";
 
 /**
  * This API describes a small but powerful set of methods that
