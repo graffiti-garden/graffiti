@@ -11,13 +11,15 @@
 
                 <input
                     id="graffiti-handle-name"
+                    :name="replace ? undefined : 'username'"
+                    ref="handleInput"
                     v-model="localName"
                     :style="{ width: Math.max(inputHandleWidth, 1) + 'px' }"
                     required
                     v-focus
                     :disabled="registering || registered"
                     autocapitalize="none"
-                    autocomplete="off"
+                    :autocomplete="replace ? 'off' : 'username'"
                     spellcheck="false"
                     inputmode="text"
                     aria-describedby="handle-status"
@@ -58,9 +60,32 @@
             </output>
         </div>
 
+        <label v-if="step === 'password'">
+            Choose a password
+            <input
+                v-model="password"
+                ref="passwordInput"
+                name="password"
+                type="password"
+                autocomplete="new-password"
+                minlength="15"
+                :aria-describedby="errorStatus ? 'handle-status' : undefined"
+                :disabled="registering"
+                required
+            />
+        </label>
         <div class="controls">
             <button
-                v-if="onCancel"
+                v-if="step === 'password' && supportsPasskeys"
+                type="button"
+                class="secondary"
+                :disabled="registering"
+                @click="backToHandle"
+            >
+                Back
+            </button>
+            <button
+                v-else-if="onCancel"
                 type="button"
                 class="secondary"
                 @click="onCancel"
@@ -70,6 +95,7 @@
                 Cancel
             </button>
             <button
+                ref="submitButton"
                 :disabled="
                     registering ||
                     availabilityStatus !== 'available' ||
@@ -81,16 +107,26 @@
                 <StatusIcon v-if="registering" status="loading" />
             </button>
         </div>
+        <button
+            v-if="step === 'retry'"
+            type="button"
+            class="shortcut"
+            :disabled="registering"
+            @click="choosePassword"
+        >
+            Use a password instead
+        </button>
     </form>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
+import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { fetchFromSelf } from "../globals";
 import StatusIcon from "../utils/StatusIcon.vue";
 
 const props = defineProps<{
-    onRegister: (localName: string) => void | Promise<boolean>;
+    onRegister: (localName: string, password?: string) => void | Promise<boolean>;
     onCancel?: () => void;
     onInput?: (localName: string) => void;
     replace?: boolean;
@@ -99,11 +135,33 @@ const props = defineProps<{
 
 const registered = ref(false);
 const registering = ref(false);
+const supportsPasskeys = browserSupportsWebAuthn();
+const step = ref<"passkey" | "retry" | "password">(
+    props.replace || supportsPasskeys ? "passkey" : "password",
+);
+const password = ref("");
+const handleInput = ref<HTMLInputElement>();
+const passwordInput = ref<HTMLInputElement>();
+const submitButton = ref<HTMLButtonElement>();
+
+function choosePassword() {
+    step.value = "password";
+    nextTick(() => passwordInput.value?.focus());
+}
+
+function backToHandle() {
+    password.value = "";
+    errorStatus.value = null;
+    step.value = "retry";
+    handleInput.value?.focus();
+}
+
 const submitLabel = computed(() => {
     if (registering.value)
         return props.replace ? "Replacing handle..." : "Creating Account...";
     if (registered.value) return props.replace ? "Replaced" : "Created";
-    return props.continueOnly ? "Continue" : props.replace ? "Replace handle" : "Continue";
+    if (step.value === "retry") return "Try again";
+    return props.replace && !props.continueOnly ? "Replace handle" : "Continue";
 });
 
 const baseHost = window.location.host;
@@ -174,7 +232,17 @@ async function registerHandle() {
     registering.value = true;
     const name = localName.value;
     try {
-        if ((await props.onRegister(name)) === false) return;
+        const created = await props.onRegister(
+            name,
+            step.value === "password" ? password.value : undefined,
+        );
+        if (created === false) {
+            if (!props.replace) {
+                step.value = "retry";
+                nextTick(() => submitButton.value?.focus());
+            }
+            return;
+        }
         registered.value = true;
     } catch (error) {
         errorStatus.value = error instanceof Error ? error.message : String(error);
@@ -271,6 +339,26 @@ watch(localName, () => {
 
 .controls button:last-child {
     margin-left: auto;
+}
+
+.controls:has(+ .shortcut) button {
+    margin-bottom: 0;
+}
+
+button.shortcut {
+    display: block;
+    margin: 0.25rem 0 0 auto;
+    padding-inline: 0;
+    border: 0;
+    background: transparent;
+    color: var(--pico-muted-color);
+    font-size: 0.875rem;
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+}
+
+button.shortcut:is(:hover, :focus-visible) {
+    color: var(--pico-color);
 }
 
 .hidden {

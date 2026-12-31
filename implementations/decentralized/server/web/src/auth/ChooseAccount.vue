@@ -1,17 +1,31 @@
 <template>
-    <dialog open>
+    <dialog open :aria-labelledby="accounts && 'login-title'">
         <header>
             <a :href="returnToApp?.toString() ?? '/'" @click="handleBack">← Back</a>
-            <h1>Choose an account</h1>
+            <h1 v-if="showForm" id="login-title">Log in</h1>
+            <h1 v-else-if="accounts?.length" id="login-title">Choose an account</h1>
+            <ProviderWelcome v-else-if="accounts" />
         </header>
 
         <main v-if="returnToApp">
             <p v-if="accounts === undefined" role="status">Loading accounts…</p>
-            <button v-for="account in accounts" :key="account.id" :disabled="returning" @click="returnActor(account.id)">
+            <button
+                v-for="account in accounts"
+                v-show="!showForm"
+                :key="account.id"
+                :disabled="returning"
+                @click="returnActor(account.id)"
+            >
                 Continue as {{ account.handle }}
             </button>
-            <Login :class="{ secondary: accounts?.length }" :disabled="returning" @success="returnActor">
-                {{ accounts?.length ? "Use another account" : "Log in" }}
+            <Login
+                v-if="accounts"
+                v-model="showForm"
+                :class="{ secondary: accounts.length }"
+                :disabled="returning"
+                @success="returnActor"
+            >
+                {{ accounts.length ? "Use another account" : "Log in" }}
             </Login>
             <p v-if="error" role="alert">{{ error }}</p>
         </main>
@@ -26,9 +40,12 @@ import { useRoute } from "vue-router";
 import { ref } from "vue";
 import { accounts, selectAccount, fetchFromSelf } from "../globals";
 import Login from "./Login.vue";
+import ProviderWelcome from "./ProviderWelcome.vue";
 import "./floating-panel.css";
 
 const redirectUri = useRoute().query.redirect_uri;
+const showForm = ref(false);
+
 let returnToApp: URL | undefined;
 if (typeof redirectUri === "string") {
     try {
@@ -49,6 +66,10 @@ function handleBack(event: MouseEvent) {
         event.altKey
     ) return;
     event.preventDefault();
+    if (showForm.value) {
+        showForm.value = false;
+        return;
+    }
     window.location.replace(returnToApp?.toString() ?? "/");
 }
 

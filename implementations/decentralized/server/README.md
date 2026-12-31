@@ -2,7 +2,7 @@
 
 This code implements the server side of the
 [decentralized Graffiti architecture](../). It provides the account UI,
-identity and OAuth/WebAuthn flows, storage buckets, and inboxes. The official
+passkey and password login, OAuth, storage buckets, and inboxes. The official
 deployment is at [graffiti.actor](https://graffiti.actor/) as a [Cloudflare worker](https://developers.cloudflare.com/workers/) but we are actively looking to host
 additional servers on other services. Contact us if you are interesting in hosting a Graffiti server.
 
@@ -79,6 +79,10 @@ the DAG-CBOR encoding of each stored JSON object. Keep the dual-write Worker ser
 through 0014, or pause inbox writes until the upgrade is complete. Once
 `SELECT count(*) FROM inbox_messages WHERE object_cbor IS NULL` returns zero,
 apply 0014 to drop the JSON column, then deploy the CBOR-only Worker.
+
+For password login, apply migration `0015` before deploying the Worker. The
+Worker uses Node's built-in scrypt and the `PASSWORD_LIMITER` binding in
+`wrangler.toml`. Check the CPU budget for password hashing on your Workers plan.
 
 ### Response compression
 

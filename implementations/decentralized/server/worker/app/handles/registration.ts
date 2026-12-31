@@ -70,20 +70,21 @@ export async function reserveHandle(
 }
 
 // If the reservation is missing or expired, the subquery returns NULL. The
-// handle insert then fails, rolling back the passkey insert in the same batch.
+// handle insert then fails, rolling back the credential in the same batch.
 export function prepareHandleInsertFromReservation(
   db: D1Database,
   accountId: number,
   sessionId: number,
+  localName?: string,
 ) {
   const now = Date.now();
   return db.prepare(
     `INSERT INTO handles (account_id, identifier, created_at)
      VALUES (?, (
        SELECT name FROM handle_reservations
-       WHERE session_id = ? AND created_at > ?
+       WHERE session_id = ? AND created_at > ? AND name = COALESCE(?, name)
      ), ?)`,
-  ).bind(accountId, sessionId, now - CHALLENGE_MAX_AGE, now);
+  ).bind(accountId, sessionId, now - CHALLENGE_MAX_AGE, localName ?? null, now);
 }
 
 export function prepareHandleReplacement(

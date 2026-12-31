@@ -1,68 +1,169 @@
 <template>
-    <button v-bind="$attrs" @click="handleLogin" :disabled="loggingIn || disabled">
+    <button
+        v-if="!expanded"
+        v-bind="$attrs"
+        ref="loginButton"
+        @click="login('immediate')"
+        :disabled="loggingIn || disabled"
+    >
         <template v-if="loggingIn">Logging in…</template>
         <slot v-else>Log In</slot>
         <StatusIcon v-if="loggingIn" status="loading" />
     </button>
-    <span class="visually-hidden" role="status">{{ loggingIn ? "Waiting for passkey authentication." : "" }}</span>
+    <form v-else @submit.prevent="login('password')">
+        <label>
+            Handle
+            <input name="username" v-model.trim="handle" v-focus required
+                autocomplete="username webauthn" autocapitalize="none" spellcheck="false" />
+        </label>
+        <label>
+            Password
+            <input type="password" name="password" v-model="password" required autocomplete="current-password" />
+        </label>
+        <p v-if="error" role="alert">{{ error }}</p>
+        <button type="submit" :disabled="loggingIn || disabled">
+            {{ loggingIn ? "Logging in…" : "Log in" }}
+        </button>
+        <button
+            v-if="supportsPasskeys"
+            type="button"
+            class="passkey"
+            :disabled="loggingIn || disabled"
+            @click="login('passkey')"
+        >
+            Use a passkey
+        </button>
+    </form>
+    <span class="visually-hidden" role="status">{{ loggingIn ? "Logging in…" : "" }}</span>
 </template>
 
 <script setup lang="ts">
-import { ref } from "vue";
+import { onBeforeUnmount, ref, watch } from "vue";
 import {
     startAuthentication,
-    type AuthenticationResponseJSON,
+    WebAuthnAbortService,
+    base64URLStringToBuffer,
+    browserSupportsWebAuthn,
+    browserSupportsWebAuthnAutofill,
 } from "@simplewebauthn/browser";
-import { fetchFromSelf, refreshAccounts } from "../globals";
+import { fetchFromSelf, postAuth, refreshAccounts } from "../globals";
 import StatusIcon from "../utils/StatusIcon.vue";
 import { signalPasskeyHandle } from "./passkey-handle";
 
 defineOptions({ inheritAttrs: false });
 defineProps<{ disabled?: boolean }>();
 const emit = defineEmits<{ (e: "success", accountId: number): void }>();
+const expanded = defineModel<boolean>({ default: false });
+const loginButton = ref<HTMLButtonElement>();
+const supportsPasskeys = browserSupportsWebAuthn();
 const loggingIn = ref(false);
+const handle = ref("");
+const password = ref("");
+const error = ref("");
+type Mode = "immediate" | "autofill" | "passkey" | "password";
 
-async function handleLogin() {
-    loggingIn.value = true;
-
-    let optionsJSON: any;
-    try {
-        optionsJSON = await fetchFromSelf(
-            "/app/webauthn/authenticate/challenge",
-        );
-    } catch (error: any) {
-        alert(`Failed to log in. ${error.message}`);
-        loggingIn.value = false;
-        return;
-    }
-
-    let authenticationResponse: AuthenticationResponseJSON;
-    try {
-        authenticationResponse = await startAuthentication({ optionsJSON });
-    } catch (error) {
-        console.error("User cancelled the authentication process?");
-        console.error(error);
-        loggingIn.value = false;
-        return;
-    }
-
-    try {
-        const result = await fetchFromSelf("/app/webauthn/authenticate/verify", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify(authenticationResponse),
-        });
-        await refreshAccounts(result.accountId);
-        void signalPasskeyHandle(result.accountId).catch(console.error);
-        emit("success", result.accountId);
-    } catch (error: any) {
-        alert(`Failed to log in. ${error.message}`);
-        loggingIn.value = false;
-        return;
-    }
-
+// A conditional request can still be waiting when the user chooses another
+// method, goes back to the account list, or leaves the page.
+let attempt = 0;
+function cancel() {
+    WebAuthnAbortService.cancelCeremony();
     loggingIn.value = false;
+    return ++attempt;
+}
+onBeforeUnmount(cancel);
+watch(expanded, (open) => {
+    if (open) {
+        void login("autofill");
+    } else {
+        cancel();
+        handle.value = "";
+        password.value = "";
+        error.value = "";
+        loginButton.value?.focus();
+    }
+}, { flush: "post" });
+
+async function credentials(mode: Mode, current: number) {
+    if (mode === "password") return { handle: handle.value, password: password.value };
+
+    if (mode === "immediate") {
+        const capabilities = await window.PublicKeyCredential?.getClientCapabilities?.();
+        if (!capabilities?.immediateGet) return;
+    }
+    if (mode === "autofill" && !(await browserSupportsWebAuthnAutofill())) return;
+
+    if (current !== attempt) return;
+    const optionsJSON = await fetchFromSelf("/app/webauthn/authenticate/challenge", {}, false);
+    if (current !== attempt) return;
+    if (mode !== "immediate") {
+        return startAuthentication({ optionsJSON, useBrowserAutofill: mode === "autofill" });
+    }
+
+    // SimpleWebAuthn's standard picker only handles passkeys.
+    const options = {
+        publicKey: { challenge: base64URLStringToBuffer(optionsJSON.challenge) },
+        password: true,
+        uiMode: "immediate",
+        signal: WebAuthnAbortService.createNewAbortSignal(),
+    };
+    const saved = await navigator.credentials.get(options);
+    if (saved instanceof PublicKeyCredential) return saved.toJSON();
+    if (saved && "password" in saved) {
+        handle.value = saved.id;
+        return { handle: saved.id, password: saved.password };
+    }
+}
+
+async function login(mode: Mode) {
+    const current = cancel();
+    loggingIn.value = mode !== "autofill";
+    if (mode !== "autofill") error.value = "";
+    let data;
+    try {
+        data = await credentials(mode, current);
+        if (current !== attempt) return;
+        if (!data) {
+            if (mode === "immediate") expanded.value = true;
+            return;
+        }
+        loggingIn.value = true;
+        const isPassword = "password" in data;
+        const { accountId } = await postAuth(
+            isPassword ? "/app/password/login" : "/app/webauthn/authenticate/verify",
+            data,
+        );
+        if (current !== attempt) return;
+        await refreshAccounts(accountId);
+        if (!isPassword) void signalPasskeyHandle(accountId).catch(console.error);
+        emit("success", accountId);
+    } catch (cause) {
+        if (current !== attempt) return;
+        if (mode === "immediate") expanded.value = true;
+        const dismissed = cause instanceof Error && cause.name === "NotAllowedError";
+        if (data || (mode === "passkey" && !dismissed)) {
+            error.value = cause instanceof Error ? cause.message : String(cause);
+        }
+    } finally {
+        if (current === attempt) loggingIn.value = false;
+    }
 }
 </script>
+
+<style scoped>
+form {
+    width: 100%;
+    text-align: left;
+    margin-bottom: 0;
+}
+button.passkey {
+    font-size: 0.9rem;
+    color: var(--pico-primary);
+    text-decoration: underline;
+    background: transparent;
+    border: none;
+    margin-bottom: 0;
+}
+[role="alert"] {
+    color: var(--pico-del-color);
+}
+</style>

@@ -42,6 +42,15 @@ export async function refreshAccounts(accountId?: number) {
   }
 }
 
+// Signup and login never act on the account already selected in this tab.
+export function postAuth(path: string, data: unknown) {
+  return fetchFromSelf(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  }, false);
+}
+
 export async function fetchFromSelf(
   path: string,
   options?: RequestInit | undefined,

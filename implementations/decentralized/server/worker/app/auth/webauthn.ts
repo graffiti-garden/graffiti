@@ -9,20 +9,14 @@ import {
 } from "@simplewebauthn/server";
 import {
   createSessionCookie,
-  createTempSessionCookie,
   deleteSessionCookie,
-  deleteTempSessionCookie,
+  getOrCreateTempSession,
   listSessionAccounts,
   verifySessionCookie,
   verifyTempSessionCookie,
 } from "./session";
-import { HTTPException } from "hono/http-exception";
-import {
-  CHALLENGE_MAX_AGE,
-  getAccountHandle,
-  prepareHandleInsertFromReservation,
-  reserveHandle,
-} from "../handles/registration";
+import { beginRegistration, finishRegistration } from "./registration";
+import { CHALLENGE_MAX_AGE, getAccountHandle } from "../handles/registration";
 import { localNameToHandle } from "../../../shared/did-schemas";
 
 const webauthn = new Hono<{ Bindings: Bindings }>();
@@ -47,30 +41,8 @@ webauthn.post("/register/challenge", async (c) => {
   } else {
     // New accounts choose a local name before creating their passkey.
     const localName = (await c.req.json()).localName;
+    ({ sessionId, accountId } = await beginRegistration(c, localName));
     handle = localNameToHandle(localName, host);
-
-    // Reuse the temporary session when a passkey prompt is cancelled and retried.
-    try {
-      sessionId = (await verifyTempSessionCookie(c)).sessionId;
-    } catch (error) {
-      if (!(error instanceof HTTPException && error.status === 401)) throw error;
-      sessionId = await createTempSessionCookie(c);
-    }
-
-    // Temporarily reserve the handle for this session
-    // so it doesn't get scooped while the person is in the passkey prompt.
-    await reserveHandle(c.env.DB, localName, sessionId);
-
-    // Create a new account ID for this registration attempt.
-    const result = await c.env.DB.prepare(
-      "INSERT INTO accounts (created_at) VALUES (?) RETURNING account_id",
-    )
-      .bind(Date.now())
-      .first<{ account_id: number }>();
-    if (!result) {
-      throw new HTTPException(500, { message: "Failed to create account." });
-    }
-    accountId = result.account_id;
   }
 
   const { rpId } = getRp(c);
@@ -170,56 +142,41 @@ webauthn.post("/register/verify", async (c) => {
     },
   } = verification;
   const credentialId = response.id;
-  const statements = [
-    c.env.DB.prepare(
-      `INSERT INTO passkeys (
-        credential_id,
-        account_id,
-        public_key,
-        counter,
-        credential_type,
-        device_type,
-        backed_up,
-        created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      credentialId,
-      accountId,
-      publicKey,
+  const insertPasskey = c.env.DB.prepare(
+    `INSERT INTO passkeys (
+      credential_id,
+      account_id,
+      public_key,
       counter,
-      // Are the values below necessary?
-      credentialType,
-      credentialDeviceType,
-      credentialBackedUp,
-      Date.now(),
-    ),
-  ];
+      credential_type,
+      device_type,
+      backed_up,
+      created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    credentialId,
+    accountId,
+    publicKey,
+    counter,
+    // Are the values below necessary?
+    credentialType,
+    credentialDeviceType,
+    credentialBackedUp,
+    Date.now(),
+  );
 
   if (creating) {
-    statements.push(
-      prepareHandleInsertFromReservation(c.env.DB, accountId, sessionId),
-    );
+    await finishRegistration(c, sessionId, accountId, insertPasskey);
+  } else {
+    await insertPasskey.run();
+    await createSessionCookie(c, accountId);
   }
-  try {
-    await c.env.DB.batch(statements);
-  } catch (error) {
-    if (
-      creating &&
-      String(error).includes("NOT NULL constraint failed: handles.identifier")
-    ) {
-      return c.text("Handle reservation expired. Please start again.", 409);
-    }
-    throw error;
-  }
-
-  // Store a proper session for the account
-  if (sessionAccountId === -1) await deleteTempSessionCookie(c);
-  await createSessionCookie(c, accountId);
   return c.json({ message: "Passkey registered successfully.", accountId });
 });
 
 webauthn.get("/authenticate/challenge", async (c) => {
-  const sessionId = await createTempSessionCookie(c);
+  // Immediate UI, autofill, and the explicit prompt can run in succession.
+  const sessionId = await getOrCreateTempSession(c);
 
   const { rpId } = getRp(c);
 
@@ -227,7 +184,7 @@ webauthn.get("/authenticate/challenge", async (c) => {
 
   // Store the challenge for later
   await c.env.DB.prepare(
-    `INSERT INTO passkey_authentication_challenges (
+    `INSERT OR REPLACE INTO passkey_authentication_challenges (
       session_id,
       challenge,
       created_at
@@ -304,9 +261,7 @@ webauthn.post("/authenticate/verify", async (c) => {
       .run();
   }
 
-  // Delete the temp cookie
-  await deleteTempSessionCookie(c);
-  await createSessionCookie(c, passkey.account_id);
+  await createSessionCookie(c, passkey.account_id, sessionId);
   return c.json({
     message: "Passkey authenticated successfully.",
     accountId: passkey.account_id,

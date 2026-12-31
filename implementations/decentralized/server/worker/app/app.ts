@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { Bindings } from "../env";
 import webauthn from "./auth/webauthn";
+import password from "./auth/password";
 import oauth from "./auth/oauth";
 import serviceInstanceManagement from "./service-instances/management";
 import handleManagement from "./handles/management";
@@ -16,6 +17,7 @@ app.use("*", async (c, next) => {
 
 // Apply the APIs
 app.route("/webauthn", webauthn);
+app.route("/password", password);
 app.route("/oauth", oauth);
 app.route("/handles", handleManagement);
 app.route("/actors", actorManagement);

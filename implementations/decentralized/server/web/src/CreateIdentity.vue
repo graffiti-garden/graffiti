@@ -5,7 +5,7 @@
     <ol>
         <li>
             <RegisterHandle
-                v-if="!passkeyCreated"
+                v-if="!accountCreated"
                 :onRegister="registerAccount"
                 :onCancel="onCancel"
             />
@@ -15,7 +15,7 @@
                 <StatusIcon status="ok" />
             </template>
         </li>
-        <li v-if="passkeyCreated && !bucketId" v-scroll-into-view>
+        <li v-if="accountCreated && !bucketId" v-scroll-into-view>
             <span v-if="errorString === null">
                 Creating storage bucket...
                 <StatusIcon status="loading" />
@@ -31,7 +31,7 @@
             Created storage bucket
             <StatusIcon status="ok" />
         </li>
-        <li v-if="passkeyCreated && bucketId && !inboxId" v-scroll-into-view>
+        <li v-if="accountCreated && bucketId && !inboxId" v-scroll-into-view>
             <span v-if="errorString === null">
                 Creating inbox...
                 <StatusIcon status="loading" />
@@ -48,7 +48,7 @@
             <StatusIcon status="ok" />
         </li>
         <li
-            v-if="passkeyCreated && bucketId && inboxId && !actor"
+            v-if="accountCreated && bucketId && inboxId && !actor"
             v-scroll-into-view
         >
             <span v-if="errorString === null">
@@ -100,7 +100,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import RegisterHandle from "./handles/RegisterHandle.vue";
-import { fetchFromSelf, refreshAccounts, selectAccount } from "./globals";
+import { fetchFromSelf, postAuth, refreshAccounts, selectAccount } from "./globals";
 import { startRegistration } from "@simplewebauthn/browser";
 import { serviceIdToUrl } from "../../shared/service-urls";
 import StatusIcon from "./utils/StatusIcon.vue";
@@ -137,7 +137,7 @@ const baseHost = window.location.host;
 const errorString = ref<string | null>(null);
 
 const chosenLocalName = ref<string | undefined>(undefined);
-const passkeyCreated = ref(false);
+const accountCreated = ref(false);
 const bucketId = ref<string | undefined>(undefined);
 const inboxId = ref<string | undefined>(undefined);
 const actor = ref<string | undefined>(undefined);
@@ -146,37 +146,29 @@ const progressMessage = computed(() => {
     if (errorString.value) return "Identity creation needs attention.";
     if (inboxId.value) return "Creating actor.";
     if (bucketId.value) return "Creating inbox.";
-    if (passkeyCreated.value) return "Creating storage bucket.";
+    if (accountCreated.value) return "Creating storage bucket.";
     return "Choose a handle to create an identity.";
 });
 
-async function registerAccount(localName: string) {
-    // Account creation uses the temporary session, even when another account
-    // is already selected in this browser.
-    const fetchForNewAccount = (path: string, options?: RequestInit) =>
-        fetchFromSelf(path, options, false);
-
-    const optionsJSON = await fetchForNewAccount("/app/webauthn/register/challenge", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ localName }),
-    });
+async function createPasskey(localName: string) {
+    const optionsJSON = await postAuth("/app/webauthn/register/challenge", { localName });
 
     let response;
     try {
         response = await startRegistration({ optionsJSON });
-    } catch (error) {
-        throw new Error(
-            "Could not create a passkey. Select Continue to try again, or start signup in another browser.",
-            { cause: error },
-        );
+    } catch {
+        // The prompt was dismissed, or this device couldn't create a passkey.
+        return null;
     }
+    return postAuth("/app/webauthn/register/verify", response);
+}
 
-    const { accountId } = await fetchForNewAccount("/app/webauthn/register/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(response),
-    });
+async function registerAccount(localName: string, password?: string) {
+    const account = password === undefined
+        ? await createPasskey(localName)
+        : await postAuth("/app/password/register", { localName, password });
+    if (account === null) return false;
+    const { accountId } = account;
 
     // The account exists now, even if reloading the account list fails.
     selectAccount(accountId);
@@ -187,7 +179,7 @@ async function registerAccount(localName: string) {
     }
 
     chosenLocalName.value = localName;
-    passkeyCreated.value = true;
+    accountCreated.value = true;
     createBucket();
     return true;
 }
