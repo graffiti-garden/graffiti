@@ -5,10 +5,10 @@ import type {
   GraffitiPostObject,
   GraffitiSession,
   GraffitiReadOptions,
+  JSONSchema,
 } from "./2-types.js";
 import { GraffitiBytesJSONSchema } from "./2-types.js";
 import { GraffitiErrorInvalidSchema, GraffitiErrorNotFound } from "./3-errors.js";
-import type { JSONSchema } from "json-schema-to-ts";
 import type Ajv from "ajv";
 
 /**
@@ -235,8 +235,8 @@ let compilerInitialization: Promise<SchemaCompiler> | undefined;
 const compiledSchemas = new Map<string, ReturnType<Ajv["compile"]>>();
 function useSchemaCompiler(): Promise<SchemaCompiler> {
   if (!compilerInitialization) {
-    compilerInitialization = import("ajv")
-      .then(({ default: Ajv }) => {
+    compilerInitialization = Promise.all([import("ajv"), import("ajv-formats")])
+      .then(([{ default: Ajv }, { default: addFormats }]) => {
         // Share the expensive meta-schema validator, but never register query
         // schemas in it. Each cache miss gets an isolated compiler so neither
         // identifiers nor AJV's generated-code references leak across queries.
@@ -247,6 +247,7 @@ function useSchemaCompiler(): Promise<SchemaCompiler> {
           // The shared validator just checked the schema; do not repeat that
           // compilation in the short-lived query compiler.
           const ajv = new Ajv({ strict: false, validateSchema: false });
+          addFormats(ajv, { formats: ["date-time"], keywords: true });
           ajv.addKeyword({
             keyword: "graffitiByteString",
             // Only the registered schema gives this keyword meaning.

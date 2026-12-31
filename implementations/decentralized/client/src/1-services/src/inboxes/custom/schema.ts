@@ -2,8 +2,48 @@ import { GraffitiBytesJSONSchema, type JSONSchema } from "@graffiti-garden/api";
 import { PARTIAL_INDEX_FLAG } from "./compact.js";
 import { transformSchema } from "../../../../0-shared/schema.js";
 
-/** A missing field in a partial index might still be in the object. */
+// The Worker exposes date-time fields in value as milliseconds under
+// timestamps. Keep the other filters on the original strings.
 export function indexSchema(schema: JSONSchema): JSONSchema {
+  if (typeof schema === "boolean") return schema;
+  const value = schema.properties?.value;
+  if (typeof value !== "object" || !value.properties) return objectFilter(schema);
+
+  const properties = { ...value.properties };
+  const timestamps: Record<string, Record<string, number>> = Object.create(null);
+  for (const [name, field] of Object.entries(properties)) {
+    if (typeof field !== "object" || field.format !== "date-time" || name in Object.prototype)
+      continue;
+    const {
+      format,
+      formatMinimum: minimum,
+      formatMaximum: maximum,
+      formatExclusiveMinimum: exclusiveMinimum,
+      formatExclusiveMaximum: exclusiveMaximum,
+      ...rest
+    } = field;
+    properties[name] = rest;
+
+    const bounds = { minimum, maximum, exclusiveMinimum, exclusiveMaximum };
+    for (const [keyword, bound] of Object.entries(bounds)) {
+      const time = bound && Date.parse(bound);
+      // ajv-formats skips comparisons with zero or an unparseable date.
+      if (time) (timestamps[name] ??= {})[keyword] = time;
+    }
+  }
+
+  const filter = objectFilter({
+    ...schema,
+    properties: { ...schema.properties, value: { ...value, properties } },
+  });
+  if (!Object.keys(timestamps).length) return filter;
+  // A partial index can omit a timestamp. Only compare it if present.
+  const range = { properties: { timestamps: { properties: timestamps } } };
+  return { allOf: [filter, range] };
+}
+
+/** A missing field in a partial index might still be in the object. */
+function objectFilter(schema: JSONSchema): JSONSchema {
   const { schema: full } = transformSchema(schema, supportsField);
   if (typeof full === "boolean") return full;
   const { value, ...other } = full.properties ?? {};

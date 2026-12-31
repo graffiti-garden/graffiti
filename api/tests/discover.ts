@@ -91,6 +91,35 @@ export const graffitiDiscoverTests = (
       expect((await continued.next()).done).toBe(true);
     });
 
+    it("discovers objects within a date-time range", async () => {
+      const channels = [randomString()];
+      const start = "2026-01-01T00:00:00Z";
+      const end = "2026-02-01T00:00:00Z";
+      for (const published of [
+        "2025-12-01T00:00:00Z",
+        start,
+        "2026-01-15", // A date alone isn't a date-time.
+        end,
+        "2026-03-01T00:00:00Z",
+      ]) {
+        await graffiti.post({ value: { published }, channels }, session);
+      }
+
+      for (const [range, expected] of [
+        [{ formatMinimum: start, formatExclusiveMaximum: end }, start],
+        [{ formatExclusiveMinimum: start, formatMaximum: end }, end],
+      ] as const) {
+        const published = { type: "string", format: "date-time", ...range } as const;
+        const schema = {
+          properties: { value: { properties: { published }, required: ["published"] } },
+        } as const satisfies JSONSchema;
+        const iterator = graffiti.discover(channels, schema);
+        const object = await nextStreamValue<typeof schema>(iterator);
+        expect(object.value.published).toBe(expected);
+        expect((await iterator.next()).done).toBe(true);
+      }
+    });
+
     it("discover wrong channel", async () => {
       const object = randomPostObject();
       await graffiti.post<{}>(object, session);
