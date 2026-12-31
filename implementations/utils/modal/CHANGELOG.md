@@ -1,5 +1,11 @@
 # @graffiti-garden/modal
 
+## 1.2.1
+
+### Patch Changes
+
+- 59aa004: Show focus outlines when navigating the modal by keyboard and avoid unnecessary outlines after pointer clicks.
+
 ## 1.2.0
 
 ### Minor Changes

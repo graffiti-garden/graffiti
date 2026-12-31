@@ -1,5 +1,22 @@
 # @graffiti-garden/implementation-decentralized
 
+## 0.10.0
+
+### Minor Changes
+
+- 4b4cdb5: Use `format: "date-time"` in a JSON Schema to match RFC 3339 timestamps. Filter by range with `formatMinimum`, `formatMaximum`, `formatExclusiveMinimum` and `formatExclusiveMaximum`.
+- 79fd514: Remove the separate media API. Post files as ordinary objects with `{ value: { file, type: file.type }, channels: [] }`. Use `get` with `fileSchema()` from `@graffiti-garden/helper-files` to read a file and `delete` to remove it. In Vue, use `GraffitiGet` or `useGraffitiGet` with the same schema.
+
+### Patch Changes
+
+- 59aa004: Move “Log in with handle” to the account provider dropdown and remember the selected provider or handle login across visits.
+- Updated dependencies [4b4cdb5]
+- Updated dependencies [59aa004]
+- Updated dependencies [79fd514]
+  - @graffiti-garden/api@2.0.0
+  - @graffiti-garden/modal@1.2.1
+  - @graffiti-garden/wrapper-runtime-types@0.5.0
+
 ## 0.9.1
 
 ### Patch Changes

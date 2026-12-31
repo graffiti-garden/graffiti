@@ -1,5 +1,17 @@
 # @graffiti-garden/helper-streams
 
+## 0.2.0
+
+### Minor Changes
+
+- d2da722: Use version 2 of the Graffiti API. The helper functions are unchanged.
+
+### Patch Changes
+
+- Updated dependencies [4b4cdb5]
+- Updated dependencies [79fd514]
+  - @graffiti-garden/api@2.0.0
+
 ## 0.1.0
 
 ### Minor Changes

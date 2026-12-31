@@ -1,5 +1,18 @@
 # @graffiti-garden/wrapper-data-guard
 
+## 0.6.0
+
+### Minor Changes
+
+- 79fd514: Remove the separate media API. Post files as ordinary objects with `{ value: { file, type: file.type }, channels: [] }`. Use `get` with `fileSchema()` from `@graffiti-garden/helper-files` to read a file and `delete` to remove it. In Vue, use `GraffitiGet` or `useGraffitiGet` with the same schema.
+
+### Patch Changes
+
+- Updated dependencies [4b4cdb5]
+- Updated dependencies [79fd514]
+  - @graffiti-garden/api@2.0.0
+  - @graffiti-garden/wrapper-iframe-rpc@0.6.0
+
 ## 0.5.1
 
 ### Patch Changes
